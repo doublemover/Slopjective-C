@@ -131,5 +131,16 @@ python3 -m scripts.objc3c_toolchain.qualify_linux_capabilities \
 ```
 
 The report records the SDK seal, compiler digest, catalog identity and each
-advertised feature's witness references. Compare the seal with the release
-manifest and review the referenced behavior evidence before publishing claims.
+advertised feature's witness references. For new candidates, clean-install
+qualification runs the same probe outside the source tree as an unprivileged
+consumer. The feature-scope transcript includes the report, and the distribution
+receipt binds that transcript to the archive SHA-256 and SDK seal.
+
+The Linux catalog advertises `defer`, optionals, `result`, and `throws` in
+Objective-C 3 compatibility mode with `-fobjc-version=3`,
+`-fobjc3-profile=compatibility`, and `-fobjc-runtime=gnustep-2.2`. The installed
+evidence pairs these queries with execution of deferred cleanup at `-O0` and
+`-O2`, carrier storage and package boundaries, and managed throws and cleanup.
+The report checks both Objective-C and Objective-C++ with the same catalog.
+The advertised feature set excludes async and actors. Strict profiles and
+full Core conformance have separate acceptance criteria.

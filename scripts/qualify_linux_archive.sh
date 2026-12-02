@@ -127,6 +127,9 @@ python3 -B "$OBJC3C_SDK_ROOT/share/objc3c/source-build/qualify_native_async.py" 
 python3 -B "$OBJC3C_SDK_ROOT/share/objc3c/source-build/qualify_native_async_packages.py" --output-dir ./native-async-package-evidence
 fi
 if [ "$qualification_scope" = full ] || [ "$qualification_scope" = native-features ] || [ "$qualification_scope" = features ]; then
+python3 -B "$OBJC3C_SDK_ROOT/share/objc3c/source-build/qualify_linux_capabilities.py" \
+  --sdk-root "$OBJC3C_SDK_ROOT" --output ./capability-queries.json
+cat ./capability-queries.json
 python3 -B "$OBJC3C_SDK_ROOT/share/objc3c/source-build/run_linux_compiler_witnesses.py" \
   --sdk-root "$OBJC3C_SDK_ROOT" --output-dir ./compiler-witness-evidence
 python3 -B "$OBJC3C_SDK_ROOT/share/objc3c/source-build/qualify_typed_keypath_packages.py" \
