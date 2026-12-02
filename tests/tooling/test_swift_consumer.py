@@ -222,7 +222,10 @@ def test_complete_consumer_protocol_fails_closed_at_real_admission_boundaries(tm
             destination.write_bytes(source.read_bytes())
             destination.with_suffix(destination.suffix+'.json').write_text(json.dumps({'module': {
                 'semantic_fingerprint': tools.digest(source)}}))
-        elif name == 'swift-unmanaged-owned-result-control':
+        elif name == 'swift-unannotated-owned-result-control':
+            status, text = 1, 'Objective-C object results require an explicit objc3.swift-owned-result'
+        elif name in ('swift-unmanaged-owned-result-control', 'swift-nullable-owned-result-control',
+                      'swift-ambiguous-owned-result-control'):
             status, text = 1, 'Swift owned results require a nonnull Objective-C object'
         elif '--emit-c-header' in argv:
             Path(argv[argv.index('--emit-c-header')+1]).write_text('test-only C export')
@@ -297,12 +300,18 @@ def test_complete_consumer_protocol_fails_closed_at_real_admission_boundaries(tm
         with pytest.raises(ValueError, match='changed its interface'):
             suite_results(native_root, 'swift-consumer')
         for field in ('checked_error', 'cancellation', 'pre_cancelled', 'cancelled_after_submit',
-                      'generated_error', 'generated_cancellation', 'generated_checked_error'):
+                      'generated_error', 'generated_cancellation', 'generated_checked_error',
+                      'generated_owned_result'):
             broken = copy.deepcopy(report)
             broken['async_cases'][0]['result'][field] = 1
             (destination / 'qualification.json').write_text(json.dumps(broken))
             with pytest.raises(ValueError, match='Swift async completion'):
                 suite_results(native_root, 'swift-consumer')
+        broken = copy.deepcopy(report)
+        broken['async_cases'][0]['result']['generated_owned_resources_retired'] = 3.0
+        (destination / 'qualification.json').write_text(json.dumps(broken))
+        with pytest.raises(ValueError, match='Swift async completion'):
+            suite_results(native_root, 'swift-consumer')
 
 
 @pytest.mark.parametrize('path', ['native/objc3c/src/clang_foundation/interface_emitter.cpp',

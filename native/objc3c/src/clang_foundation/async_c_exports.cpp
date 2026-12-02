@@ -764,25 +764,28 @@ CExportSource GenerateCExports(clang::ASTContext &context,
       failure = "Duplicate Swift overlay entry " + name.str();
       return false;
     }
+    auto reject = [&](llvm::StringRef reason) {
+      failure = "Cannot generate Swift overlay for " + selection.str() + ": " + reason.str();
+      return false;
+    };
     bool owned_result = false;
     for (const auto *attribute : source->specific_attrs<clang::AnnotateAttr>()) {
-      if (!attribute->getAnnotation().starts_with("objc3.swift-owned-result:"))
-        continue;
+      const auto [kind, contract] = attribute->getAnnotation().split(':');
+      if (kind != "objc3.swift-owned-result") continue;
       if (owned_result || attribute->args_size() ||
-          attribute->getAnnotation() != "objc3.swift-owned-result:objc3_c_object_release" ||
+          contract != "objc3_c_object_release" ||
           !result->isObjCObjectPointerType() ||
-          result->getNullability() != clang::NullabilityKind::NonNull) {
-        failure = "Swift owned results require a nonnull Objective-C object and one objc3_c_object_release contract";
-        return false;
-      }
+          result->getNullability() != clang::NullabilityKind::NonNull)
+        return reject("Swift owned results require a nonnull Objective-C object and one objc3_c_object_release contract");
       owned_result = true;
     }
+    if (!owned_result && result->isObjCObjectPointerType())
+      return reject("Objective-C object results require an explicit objc3.swift-owned-result:objc3_c_object_release contract");
     owns_swift_result |= owned_result;
     if (WriteSwiftEntry(context, swift, swift_module, name, symbol, type_prefix, result, parameters,
                         is_async, actor, owned_result, failure))
       return true;
-    failure = "Cannot generate Swift overlay for " + selection.str() + ": " + failure;
-    return false;
+    return reject(failure);
   };
   auto *tu = context.getTranslationUnitDecl();
   CExportValues values(context, output.interface_exports);
