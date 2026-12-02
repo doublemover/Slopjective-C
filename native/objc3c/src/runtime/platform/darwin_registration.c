@@ -74,10 +74,19 @@ struct class_record {
 
 struct registered_class {
   const struct class_record *metadata;
-  const void *image;
   size_t own_alignment;
   size_t instance_size;
 };
+
+#if defined(__APPLE__) && defined(__MACH__)
+struct registered_image {
+  const void *base;
+  void *loader_reference;
+  struct registered_image *next;
+};
+
+static struct registered_image *registered_images;
+#endif
 
 struct weak_slot {
   void **address;
@@ -330,44 +339,90 @@ static const struct method_record *find_method(const struct method_list *list,
   return NULL;
 }
 
-/* A registered image remains resident for the process lifetime. Class, ivar
- * and method references can escape the runtime without a release operation.
- * Acquire the loader reference before taking the registry lock, because
- * registration itself runs inside dyld initializers. */
-void objc3_darwin_register_v1(const struct class_record *const *classes, size_t count) {
-  if (!classes || !count)
-    registration_error("invalid class registration batch");
-  const void *image = NULL;
 #if defined(__APPLE__) && defined(__MACH__)
+/* Compiler initializers pass tables resident in the image being initialized.
+ * Acquire the loader reference outside the registry lock so dyld and registry
+ * synchronization never nest. The accepted reference pins its dependencies. */
+static struct registered_image *retain_registration_image(const void *table) {
   Dl_info owner;
-  if (!dladdr(classes, &owner) || !owner.dli_fbase || !owner.dli_fname)
-    registration_error("class registration has no owning Mach-O image");
-  image = owner.dli_fbase;
-  for (size_t i = 0; i < count; ++i) {
-    Dl_info record;
-    if (!dladdr(classes[i], &record) || record.dli_fbase != image)
-      registration_error("class registration crosses Mach-O images");
-  }
-  const struct mach_header *header = image;
-  void *hold = NULL;
+  if (!dladdr(table, &owner) || !owner.dli_fbase || !owner.dli_fname || !*owner.dli_fname)
+    registration_error("registration has no owning Mach-O image");
+  const struct mach_header *header = owner.dli_fbase;
+  if (header->magic != MH_MAGIC_64 ||
+      (header->filetype != MH_EXECUTE && header->filetype != MH_DYLIB &&
+       header->filetype != MH_BUNDLE))
+    registration_error("registration has an unsupported Mach-O image");
+  struct registered_image *image = malloc(sizeof(*image));
+  if (!image)
+    registration_error("image registry allocation failed");
+  *image = (struct registered_image){.base = owner.dli_fbase};
   if (header->filetype != MH_EXECUTE) {
-    hold = dlopen(owner.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
-    if (!hold)
+    image->loader_reference = dlopen(owner.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+    if (!image->loader_reference)
       registration_error("could not retain registered Mach-O image");
   }
+  return image;
+}
+
+static void require_image_address(const struct registered_image *image, const void *address) {
+  Dl_info owner;
+  if (!address || !dladdr(address, &owner) || owner.dli_fbase != image->base)
+    registration_error("registration crosses Mach-O images");
+}
+
+/* On success the registry takes ownership. The redundant reference stays
+ * with the caller so releasing it cannot invoke dyld under registry_lock. */
+static struct registered_image *publish_registration_image(struct registered_image *image) {
+  for (const struct registered_image *entry = registered_images; entry; entry = entry->next)
+    if (entry->base == image->base)
+      return image;
+  image->next = registered_images;
+  registered_images = image;
+  return NULL;
+}
+
+static void release_redundant_image(struct registered_image *image) {
+  if (!image)
+    return;
+  if (image->loader_reference)
+    dlclose(image->loader_reference);
+  free(image);
+}
+
+static void check_class_image(const struct registered_image *image,
+                              const struct class_record *cls) {
+  require_image_address(image, cls);
+  require_image_address(image, cls->isa);
+  const struct method_list *lists[] = {cls->methods, cls->isa->methods};
+  for (size_t i = 0; i < sizeof(lists) / sizeof(*lists); ++i) {
+    if (!lists[i])
+      continue;
+    require_image_address(image, lists[i]);
+    check_method_list(lists[i]);
+    for (int j = 0; j < lists[i]->count; ++j)
+      require_image_address(image, (const void *)lists[i]->methods[j].implementation);
+  }
+  if (cls->ivars) {
+    require_image_address(image, cls->ivars);
+    if (cls->ivars->count <= 0 || cls->ivars->stride != sizeof(struct ivar_record))
+      registration_error("invalid Darwin ivar metadata");
+    for (int i = 0; i < cls->ivars->count; ++i)
+      require_image_address(image, cls->ivars->ivars[i].offset);
+  }
+}
+#endif
+
+void objc3_darwin_register_v1(const struct class_record *const *classes, size_t count) {
+  if (!classes || !count || count > SIZE_MAX / sizeof(*registry))
+    registration_error("invalid class registration batch");
+#if defined(__APPLE__) && defined(__MACH__)
+  struct registered_image *image = retain_registration_image(classes);
+  for (size_t i = 0; i < count; ++i)
+    check_class_image(image, classes[i]);
 #endif
   pthread_mutex_lock(&registry_lock);
   if (count > (SIZE_MAX / sizeof(*registry)) - class_count)
     registration_error("invalid class registration batch");
-#if defined(__APPLE__) && defined(__MACH__)
-  // The first batch owns the image's process-lifetime reference.
-  int already_retained = 0;
-  for (size_t i = 0; hold && i < class_count; ++i)
-    if (registry[i].image == image) {
-      already_retained = 1;
-      break;
-    }
-#endif
   struct registered_class *updated = realloc(registry, (class_count + count) * sizeof(*registry));
   if (!updated)
     registration_error("class registry allocation failed");
@@ -377,12 +432,14 @@ void objc3_darwin_register_v1(const struct class_record *const *classes, size_t 
     if (find_class(classes[i]->name))
       registration_error("duplicate class name");
     registry[class_count++] =
-        (struct registered_class){.metadata = classes[i], .image = image, .own_alignment = alignment};
+        (struct registered_class){.metadata = classes[i], .own_alignment = alignment};
   }
+#if defined(__APPLE__) && defined(__MACH__)
+  image = publish_registration_image(image);
+#endif
   pthread_mutex_unlock(&registry_lock);
 #if defined(__APPLE__) && defined(__MACH__)
-  if (already_retained)
-    dlclose(hold);
+  release_redundant_image(image);
 #endif
 }
 
@@ -405,6 +462,8 @@ const struct class_record *objc3_darwin_object_class_v1(const void *object) {
 const struct class_record *objc3_darwin_superclass_v1(const struct class_record *cls) {
   pthread_mutex_lock(&registry_lock);
   const struct class_record *parent = class_is_registered(cls) ? cls->superclass : NULL;
+  if (parent && !class_is_registered(parent))
+    parent = NULL;
   pthread_mutex_unlock(&registry_lock);
   return parent;
 }

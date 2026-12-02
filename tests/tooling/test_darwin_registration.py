@@ -269,6 +269,8 @@ int main(int argc, char **argv) {
     objc3_darwin_allocate_v1(&root);
   const struct class_record *child_batch[] = {&child};
   objc3_darwin_register_v1(child_batch, 1);
+  if (objc3_darwin_superclass_v1(&child))
+    return 16;
   if (strcmp(control, "missing-superclass") == 0)
     objc3_darwin_class_v1("Child");
   if (strcmp(control, "cyclic-superclass") == 0) {
@@ -360,6 +362,7 @@ int main(int argc, char **argv) {
   if (instances || objc3_darwin_allocate_v1(NULL))
     return 7;
   if (objc3_darwin_class_v1("Child") != &child ||
+      objc3_darwin_superclass_v1(&child) != &root ||
       objc3_darwin_lookup_v1(&child, &selector)(&child, &selector) != 42)
     return 8;
   void *derived = objc3_darwin_allocate_v1(&child);
