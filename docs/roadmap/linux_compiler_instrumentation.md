@@ -158,3 +158,31 @@ selected tests are verified again. Every invocation writes a fresh evidence tree
 
 No ordinary SDK archive was rebuilt or promoted. Automated cadence and required
 check acceptance remain tracked by #8283.
+
+## Relocatable Linux developer runtime
+
+`scripts.objc3c_toolchain.linux_runtime_bundle` transports an existing passing
+runtime profile as a developer overlay for the exact sealed native SDK whose
+compiler produced it. It supports the combined ASan/UBSan profile and the TSan
+profile. The archive contains the instrumented service archive, the matching
+GNUstep library, the compiler-rt link files selected by Clang, the resource
+and public headers, the symbolizer, and the producer receipts. The installed
+overlay can move independently of the ordinary SDK.
+
+```sh
+python -B -m scripts.objc3c_toolchain.linux_runtime_bundle pack \
+  --sdk "$sdk" --resource "$resource" --receipt "$runtime_receipt" \
+  --profile-sha256 "$runtime_receipt_digest" --output "$bundle"
+python -B -m scripts.objc3c_toolchain.linux_runtime_bundle install \
+  --sdk "$sdk" --archive "$bundle" --archive-sha256 "$archive_digest" \
+  --prefix "$developer_runtime"
+python -B -m scripts.objc3c_toolchain.linux_runtime_bundle qualify \
+  --sdk "$sdk" --prefix "$developer_runtime" --seal "$runtime_seal" \
+  --output "$evidence"
+```
+
+The pack result supplies the transport digest and seal. Qualification rebuilds
+the bundled C17, C++20 and Objective-C++20 clients from installed headers and
+records the selected linker inputs, loaded GNUstep build ID and native API
+outcomes in `qualification.json`. The overlay has its own install command and
+receipt. Shipping SDK archives use the ordinary runtime.
