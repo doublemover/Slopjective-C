@@ -8,6 +8,7 @@ import sys
 import pytest
 
 from scripts.objc3c_toolchain import darwin_sdk_portable_services as portable
+from scripts.objc3c_toolchain import darwin_sdk_task_services as tasks
 from scripts.objc3c_toolchain.darwin_bootstrap import verify_macho
 from scripts.objc3c_toolchain.package import _file_hash, inventory, normalize_permissions
 
@@ -96,3 +97,73 @@ def test_cold_cpp_example_uses_only_installed_headers_and_the_two_real_services(
     run(*linker, prefix / portable.LIBRARY, '-o', 'example', cwd=project)
     execution = run(project / 'example', cwd=project)
     assert execution.stdout.strip() == portable.WITNESS and not execution.stderr
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='the portable installed-source check here uses a Linux C++ host')
+def test_relocated_c_task_example_drains_public_services(tmp_path):
+    tools = pinned_tools('clang', 'llvm-ar', 'ld.lld')
+    prefix = tmp_path / 'Relocated task SDK'
+    archive = prefix / tasks.LIBRARY
+    archive.parent.mkdir(parents=True)
+    for relative, original in ((tasks.HEADER, tasks.NATIVE / 'runtime/public/objc3_runtime_services.h'),
+                               (tasks.EXAMPLE, tasks.SOURCE)):
+        path = prefix / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(original, path)
+    clang = tools / 'clang'
+    objects = []
+    for name, source in tasks.INPUTS.items():
+        obj = tmp_path / name
+        run(clang, '--driver-mode=g++', '-std=c++20', '-O2', '-DOBJC3_VALUE_ONLY_SERVICE_RUNTIME',
+            '-I', tasks.NATIVE, '-c', source, '-o', obj, cwd=tmp_path)
+        objects.append(obj)
+    run(tools / 'llvm-ar', 'rcs', archive, *objects, cwd=tmp_path)
+    project = tmp_path / 'Fresh C consumer'
+    project.mkdir()
+    run(clang, '-std=c17', '-O2', '-Wall', '-Wextra', '-Werror', '-I', prefix / 'include',
+        '-c', prefix / tasks.EXAMPLE, '-o', 'example.o', cwd=project)
+    run(clang, '--driver-mode=g++', '--ld-path=' + str(tools / 'ld.lld'), '-pthread',
+        'example.o', archive, '-o', 'example', cwd=project)
+    execution = run(project / 'example', cwd=project)
+    assert execution.stdout.strip() == tasks.WITNESS and not execution.stderr
+
+
+def test_task_link_map_binds_real_macho_archive_members(tmp_path):
+    tools = pinned_tools('clang', 'llvm-ar', 'ld64.lld')
+    archive = tmp_path / 'Relocated task SDK' / tasks.LIBRARY
+    archive.parent.mkdir(parents=True)
+    project = tmp_path / tasks.DIRECTORY
+    project.mkdir()
+    symbols = [Path(name).stem for name in sorted(tasks.REQUIRED_LINK_MEMBERS)]
+    objects = []
+    for symbol in symbols:
+        source = tmp_path / (symbol + '.c')
+        source.write_text(f'int {symbol}(void) {{ return 0; }}\n')
+        obj = source.with_suffix('.o')
+        run(tools / 'clang', '--target=arm64-apple-macos15.0', '-c', source, '-o', obj, cwd=project)
+        objects.append(obj)
+    run(tools / 'llvm-ar', '--format=darwin', 'rcs', archive, *objects, cwd=project)
+    source, obj = project / 'example.c', project / 'example.o'
+    source.write_text(''.join(f'int {symbol}(void);\n' for symbol in symbols)
+                      + 'int main(void) { return ' + ' + '.join(symbol + '()' for symbol in symbols) + '; }\n')
+    run(tools / 'clang', '--target=arm64-apple-macos15.0', '-c', source, '-o', obj, cwd=project)
+    link_map = project / tasks.LINK_MAP
+    run(tools / 'ld64.lld', '-arch', 'arm64', '-platform_version', 'macos', '15.0', '15.5',
+        '-e', '_main', '-map', link_map, '-o', project / 'example', obj, archive, cwd=project)
+    assert set(tasks.linked_members(link_map, archive, obj)) == tasks.REQUIRED_LINK_MEMBERS
+    with pytest.raises(ValueError, match='installed archive and C object'):
+        tasks.linked_members(link_map, tmp_path / 'different SDK' / tasks.LIBRARY, obj)
+
+
+def test_task_payload_binds_installed_header_and_example_to_the_producer():
+    inputs = {source.relative_to(tasks.ROOT).as_posix(): _file_hash(source)
+              for source in (*tasks.INPUTS.values(), tasks.PUBLIC_HEADER, tasks.SOURCE)}
+    files = {tasks.LIBRARY: 'a' * 64, tasks.HEADER: _file_hash(tasks.PUBLIC_HEADER),
+             tasks.EXAMPLE: _file_hash(tasks.SOURCE)}
+    manifest = {tasks.KEY: {'schema': tasks.SCHEMA, 'abi': tasks.ABI,
+                            'inputs': inputs, 'objects': dict.fromkeys(tasks.INPUTS, 'b' * 64),
+                            'files': files}, 'files': {name: {'sha256': sha} for name, sha in files.items()}}
+    assert tasks.manifest_files(manifest) == files.keys()
+    files[tasks.HEADER] = manifest['files'][tasks.HEADER]['sha256'] = 'c' * 64
+    with pytest.raises(ValueError, match='differs from the sealed payload'):
+        tasks.manifest_files(manifest)
