@@ -269,28 +269,9 @@ bool HasEffectfulTemplateProjection(const clang::NamedDecl *declaration,
   return finder.HasCallableEffects;
 }
 
-clang::Expr *CheckedKeyPathApplicationSyntax(clang::PseudoObjectExpr *expression) {
-  auto *checked = llvm::dyn_cast<clang::ObjC3TryExpr>(expression->getSyntacticForm());
-  if (!checked)
-    return nullptr;
-  const auto *call = llvm::dyn_cast<clang::CallExpr>(checked->getOperand()->IgnoreParenImpCasts());
-  clang::ObjC3KeyPathApplicationInfo application;
-  return clang::getObjC3KeyPathApplication(call, application) ? checked : nullptr;
-}
-
 clang::Expr *KeyPathSubscriptSyntax(clang::PseudoObjectExpr *expression) {
-  auto *syntax=expression->getSyntacticForm()->IgnoreParenImpCasts();
-  auto *base=syntax;
-  if (auto *assignment=llvm::dyn_cast<clang::BinaryOperator>(base);
-      assignment && assignment->isAssignmentOp())
-    base=assignment->getLHS()->IgnoreParenImpCasts();
-  if (auto *increment=llvm::dyn_cast<clang::UnaryOperator>(base);
-      increment && increment->isIncrementDecrementOp())
-    base=increment->getSubExpr()->IgnoreParenImpCasts();
-  clang::ObjC3KeyPathInfo info;
-  auto *subscript=llvm::dyn_cast<clang::ObjCSubscriptRefExpr>(base);
-  return subscript && clang::getObjC3KeyPathInfo(subscript->getKeyExpr()->getType(),info)
-      ? syntax : nullptr;
+  auto *syntax = expression->getSyntacticForm()->IgnoreParenImpCasts();
+  return clang::getObjC3KeyPathSubscript(syntax) ? syntax : nullptr;
 }
 
 
@@ -1542,8 +1523,14 @@ public:
         if (!TraverseStmt(const_cast<clang::Expr *>(argument))) return false;
       return true;
     }
-    if (auto *syntax = CheckedKeyPathApplicationSyntax(expression))
-      return TraverseStmt(syntax);
+    if (const auto *checked = clang::getObjC3CheckedKeyPathSyntax(expression)) {
+      if (clang::getObjC3KeyPathSubscript(checked->getOperand())) {
+        Add("checked-keypath-subscript:" +
+            std::to_string(static_cast<unsigned>(checked->getKind())));
+        Add(ExpressionType(expression->getType()));
+      }
+      return TraverseStmt(const_cast<clang::ObjC3TryExpr *>(checked));
+    }
     if (auto *syntax=KeyPathSubscriptSyntax(expression)) {
       Add("keypath-subscript");Add(ExpressionType(expression->getType()));
       return TraverseStmt(syntax);
@@ -3556,6 +3543,8 @@ bool ReadInterfaceDeclarationIdentity(
     identity.canonical_type_identity += ";keypath-resource-values:v2;";
   if (HasDeclarationCheckedKeyPathAccess(representative))
     identity.canonical_type_identity += ";keypath-checked-access:v1;";
+  if (HasDeclarationCheckedKeyPathSubscript(representative))
+    identity.canonical_type_identity += ";keypath-checked-subscripts:v1;";
   if (HasDeclarationNullableKeyPathWrite(representative))
     identity.canonical_type_identity += ";keypath-nullable-writes:v1;";
   if (HasDeclarationConcept(representative) && !llvm::isa<clang::ConceptDecl>(representative))

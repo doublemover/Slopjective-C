@@ -1,3 +1,6 @@
+#ifdef __cplusplus
+@protocol Error @end
+#endif
 @import objc3.keypath;
 #include <objc/runtime.h>
 #include <objc/objc-arc.h>
@@ -128,3 +131,103 @@ WritableKeyPath<PackagePathRoot *, PackagePathPair> package_checked_record_path(
 inline int package_checked_read(PackagePathRoot *_Nonnull root) {
   return KeyPathGet(@keypath(PackagePathRoot, next.count), root);
 }
+
+#ifdef __cplusplus
+#include <assert.h>
+
+static unsigned checked_opened, checked_closed, checked_gets, checked_sets;
+static int checked_stored = 13;
+static unsigned checked_fault;
+static __unsafe_unretained id<Error> checked_error;
+static bool checked_active[64];
+
+void package_path_close(int handle) noexcept {
+  if (handle == -1)
+    return;
+  assert(handle > 0 && handle < 64 && checked_active[handle]);
+  checked_active[handle] = false;
+  ++checked_closed;
+}
+typedef int PackagePathHandle __attribute__((objc_requires_cleanup(package_path_close),
+    objc_resource_family(PackagePathHandles), objc_invalid(-1)));
+
+struct PackagePathOwner {
+  PackagePathHandle handle;
+  int value;
+  explicit PackagePathOwner(int);
+  PackagePathOwner(const PackagePathOwner &);
+  PackagePathOwner(PackagePathOwner &&) noexcept;
+  ~PackagePathOwner() noexcept;
+};
+
+PackagePathOwner::PackagePathOwner(int initial) : handle(++checked_opened), value(initial) {
+  assert(handle < 64);
+  checked_active[handle] = true;
+}
+PackagePathOwner::PackagePathOwner(const PackagePathOwner &source) : PackagePathOwner(source.value) {}
+PackagePathOwner::PackagePathOwner(PackagePathOwner &&source) noexcept
+    : handle(source.handle), value(source.value) {
+  source.handle = -1;
+}
+PackagePathOwner::~PackagePathOwner() noexcept { package_path_close(handle); }
+
+struct PackagePathOwners {
+  PackagePathOwner first, second;
+};
+
+@interface PackageCheckedPathError : PackagePathRoot <Error>
+@end
+@implementation PackageCheckedPathError
+@end
+
+@interface PackageCheckedPathRoot : PackagePathRoot {
+  __unsafe_unretained PackageCheckedPathRoot *_checkedNext;
+}
+@property(nonatomic, assign) PackageCheckedPathRoot *_Nullable checkedNext;
+@property(nonatomic) PackagePathOwners owners;
+- (PackagePathOwners)owners throws(id<Error>);
+- (void)setOwners:(PackagePathOwners)value throws(id<Error>);
+@end
+@implementation PackageCheckedPathRoot
+@synthesize checkedNext = _checkedNext;
+- (PackagePathOwners)owners throws(id<Error>) {
+  ++checked_gets;
+  PackagePathOwners snapshot{PackagePathOwner(checked_stored), PackagePathOwner(32)};
+  if (checked_fault == 1)
+    throwError(checked_error);
+  return snapshot;
+}
+- (void)setOwners:(PackagePathOwners)value throws(id<Error>) {
+  ++checked_sets;
+  assert(checked_opened == checked_closed + 4 && value.second.value == 32);
+  if (checked_fault == 2)
+    throwError(checked_error);
+  checked_stored = value.first.value;
+}
+@end
+
+void package_checked_path_fault(unsigned fault, id<Error> _Nullable error) {
+  checked_fault = fault;
+  checked_error = error;
+}
+
+struct PackageCheckedPathState {
+  unsigned opened, closed, gets, sets;
+  int stored;
+};
+
+PackageCheckedPathState package_checked_path_state(void) {
+  return {checked_opened, checked_closed, checked_gets, checked_sets, checked_stored};
+}
+
+inline int package_write_checked_resource(PackageCheckedPathRoot *_Nonnull root, int value)
+    throws(id<Error>) {
+  auto path = @keypath(PackageCheckedPathRoot, checkedNext.owners.first.value);
+  return tryValue(root[path] = value);
+}
+
+inline int package_read_checked_resource(PackageCheckedPathRoot *_Nonnull root)
+    throws(id<Error>) {
+  return tryValue(root[@keypath(PackageCheckedPathRoot, owners.first.value)]);
+}
+#endif

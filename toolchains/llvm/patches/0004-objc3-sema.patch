@@ -4512,7 +4512,7 @@ diff --git a/clang/lib/Sema/SemaObjC3Propagation.cpp b/clang/lib/Sema/SemaObjC3P
 new file mode 100644
 --- /dev/null
 +++ b/clang/lib/Sema/SemaObjC3Propagation.cpp
-@@ -0,0 +1,327 @@
+@@ -0,0 +1,365 @@
 +//===--- SemaObjC3Propagation.cpp - ObjC3 typed propagation semantics -----===//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 +// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -4526,6 +4526,7 @@ new file mode 100644
 +#include "clang/AST/ObjC3Async.h"
 +#include "clang/AST/ObjC3KeyPath.h"
 +#include "clang/Sema/Lookup.h"
++#include "clang/Sema/SemaPseudoObject.h"
 +#include "clang/AST/ExprObjC.h"
 +#include "clang/AST/Stmt.h"
 +#include "clang/Basic/DiagnosticSema.h"
@@ -4654,6 +4655,43 @@ new file mode 100644
 +      return PseudoObjectExpr::Create(
 +          Context, Syntax, Semantics, Checked.get()->getType()->isVoidType()
 +                                          ? PseudoObjectExpr::NoResult : CallIndex);
++    }
++    Expr *Written = Pseudo->getSyntacticForm()->IgnoreParenImpCasts();
++    if (getObjC3KeyPathSubscript(Written)) {
++      const bool Read = isa<ObjCSubscriptRefExpr>(Written);
++      const auto *Assignment = dyn_cast<BinaryOperator>(Written);
++      if (!Read && (!Assignment || Assignment->getOpcode() != BO_Assign)) {
++        Diag(KeywordLoc, getDiagnostics().getDiagnosticIDs()->getCustomDiagID(
++            DiagnosticIDs::Error,
++            "checked key-path subscripts require a read or simple assignment"));
++        return ExprError();
++      }
++      if (!Read && Kind == static_cast<unsigned>(ObjC3TryExpr::Kind::Optionalize)) {
++        Diag(KeywordLoc, getDiagnostics().getDiagnosticIDs()->getCustomDiagID(
++            DiagnosticIDs::Error,
++            "checked key-path subscript assignment requires tryValue or tryForce"));
++        return ExprError();
++      }
++      // The outer pseudo-object binds the receiver, key and assignment value.
++      // The inner one performs the native typed call using those bindings.
++      const unsigned CallIndex =
++          Read ? Pseudo->getResultExprIndex() : Pseudo->getNumSemanticExprs() - 1;
++      ExprResult Checked = ActOnObjC3TryExpr(
++          Kind, KeywordLoc, LParenLoc, Pseudo->getSemanticExpr(CallIndex),
++          RParenLoc);
++      if (Checked.isInvalid())
++        return ExprError();
++      SmallVector<Expr *, 4> Semantics(Pseudo->semantics());
++      Semantics[CallIndex] = Checked.get();
++      QualType Type = Read ? Checked.get()->getType() : Pseudo->getType();
++      Expr *Syntax = ObjC3TryExpr::Create(
++          Context, static_cast<ObjC3TryExpr::Kind>(Kind),
++          PseudoObject().recreateSyntacticForm(Pseudo), Type, KeywordLoc,
++          LParenLoc, RParenLoc);
++      // A setter reports failure before the enclosing pseudo-object can
++      // publish the captured assignment result.
++      return PseudoObjectExpr::Create(
++          Context, Syntax, Semantics, Pseudo->getResultExprIndex());
 +    }
 +  }
 +  // Preserve a property's receiver mappings while placing the checked form
@@ -6163,10 +6201,12 @@ index 11cd159c0..2117adb3f 100644
  }
  
  template<typename Derived>
-@@ -13699,6 +13917,19 @@ ExprResult TreeTransform<Derived>::TransformRecoveryExpr(RecoveryExpr *E) {
+@@ -13699,6 +13917,21 @@ ExprResult TreeTransform<Derived>::TransformRecoveryExpr(RecoveryExpr *E) {
  template<typename Derived>
  ExprResult
  TreeTransform<Derived>::TransformPseudoObjectExpr(PseudoObjectExpr *E) {
++  if (const auto *Checked = getObjC3CheckedKeyPathSyntax(E))
++    return getDerived().TransformExpr(const_cast<ObjC3TryExpr *>(Checked));
 +  ObjC3KeyPathApplicationInfo KeyPath;
 +  if (getObjC3KeyPathApplication(E, KeyPath)) {
 +    SmallVector<Expr *, 3> Args;
@@ -6183,7 +6223,7 @@ index 11cd159c0..2117adb3f 100644
    // Rebuild the syntactic form.  The original syntactic form has
    // opaque-value expressions in it, so strip those away and rebuild
    // the result.  This is a really awful way of doing this, but the
-@@ -13965,6 +14196,30 @@ TreeTransform<Derived>::TransformOMPIteratorExpr(OMPIteratorExpr *E) {
+@@ -13965,6 +14198,30 @@ TreeTransform<Derived>::TransformOMPIteratorExpr(OMPIteratorExpr *E) {
  template<typename Derived>
  ExprResult
  TreeTransform<Derived>::TransformCallExpr(CallExpr *E) {
@@ -6214,7 +6254,7 @@ index 11cd159c0..2117adb3f 100644
    // Transform the callee.
    ExprResult Callee = getDerived().TransformExpr(E->getCallee());
    if (Callee.isInvalid())
-@@ -14566,6 +14821,156 @@ TreeTransform<Derived>::TransformStmtExpr(StmtExpr *E) {
+@@ -14566,6 +14823,156 @@ TreeTransform<Derived>::TransformStmtExpr(StmtExpr *E) {
                                        E->getRParenLoc(), NewDepth);
  }
  
@@ -6371,7 +6411,7 @@ index 11cd159c0..2117adb3f 100644
  template<typename Derived>
  ExprResult
  TreeTransform<Derived>::TransformChooseExpr(ChooseExpr *E) {
-@@ -17672,10 +18077,31 @@ TreeTransform<Derived>::TransformBlockExpr(BlockExpr *E) {
+@@ -17672,10 +18079,31 @@ TreeTransform<Derived>::TransformBlockExpr(BlockExpr *E) {
  
    auto epi = exprFunctionType->getExtProtoInfo();
    epi.ExtParameterInfos = extParamInfos.getPointerOrNull(paramTypes.size());
@@ -6403,7 +6443,7 @@ index 11cd159c0..2117adb3f 100644
  
    // Set the parameters on the block decl.
    if (!params.empty())
-@@ -17686,6 +18112,26 @@ TreeTransform<Derived>::TransformBlockExpr(BlockExpr *E) {
+@@ -17686,6 +18114,26 @@ TreeTransform<Derived>::TransformBlockExpr(BlockExpr *E) {
      blockScope->ReturnType = exprResultType;
    }
  

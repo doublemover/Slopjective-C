@@ -991,6 +991,21 @@ bool HasDeclarationCheckedKeyPathAccess(const clang::NamedDecl *declaration) {
   });
 }
 
+bool HasDeclarationCheckedKeyPathSubscript(const clang::NamedDecl *declaration) {
+  return HasPublishedExpression(declaration, [](const clang::Stmt *statement) {
+    struct Subscripts : clang::DynamicRecursiveASTVisitor {
+      bool found = false;
+      bool VisitPseudoObjectExpr(clang::PseudoObjectExpr *expression) override {
+        const auto *checked = clang::getObjC3CheckedKeyPathSyntax(expression);
+        found |= checked && clang::getObjC3KeyPathSubscript(checked->getOperand());
+        return true;
+      }
+    } visitor;
+    visitor.TraverseStmt(const_cast<clang::Stmt *>(statement));
+    return visitor.found;
+  });
+}
+
 bool HasDeclarationNullableKeyPathWrite(const clang::NamedDecl *declaration) {
   return HasPublishedExpression(declaration,[](const clang::Stmt *statement) {
     struct Literals : clang::DynamicRecursiveASTVisitor {

@@ -24,9 +24,15 @@ else:
 
 MODULE = 'fixture.TypedKeyPaths'
 SEMANTIC = 'objc3.typed-keypaths.v2'
+CHECKED_RESOURCE_SEMANTICS = {'objc3.keypath-checked-access.v1',
+    'objc3.keypath-checked-subscripts.v1', 'objc3.keypath-resource-values.v2'}
 CXX_OPERATIONS = ('read', 'write', 'readonly', 'metadata', 'packed_read', 'all_read', 'all_write',
     'braced_write', 'literal_count_path', 'literal_read_count', 'literal_checked_path',
     'typed_read', 'typed_write', 'typed_narrow', 'typed_make')
+CHECKED_RESOURCE_EXPORTS = ('PackagePathHandle', 'PackagePathOwner', 'PackagePathOwners',
+    'Error', 'PackageCheckedPathError', 'PackageCheckedPathRoot', 'PackageCheckedPathState',
+    'package_path_close', 'package_checked_path_fault', 'package_checked_path_state',
+    'package_write_checked_resource', 'package_read_checked_resource')
 
 
 def prepare_workspace(sdk, root, language, standard, ownership, fixtures=None):
@@ -37,6 +43,7 @@ def prepare_workspace(sdk, root, language, standard, ownership, fixtures=None):
         document = json.loads(package.read_text())
         document['exports'] += ['PackageDependentPaths::' + name
             for name in (*CXX_OPERATIONS, 'TypedHolder')]
+        document['exports'] += CHECKED_RESOURCE_EXPORTS
         packages.write_json(package, document)
     return workspace
 
@@ -45,6 +52,9 @@ def check_metadata(metadata: dict, *, dependent_applications=False) -> None:
     if SEMANTIC not in metadata['required_semantics']:
         raise ValueError('typed key-path interface lost its required semantic')
     declarations = {row['qualified_name']: row for row in metadata['declarations']}
+    checked_resources = CHECKED_RESOURCE_SEMANTICS & set(metadata['required_semantics'])
+    if checked_resources != (CHECKED_RESOURCE_SEMANTICS if dependent_applications else set()):
+        raise ValueError('typed key-path interface changed its checked resource capabilities')
     for name in ('PackagePathRoot', 'PackagePathPair', 'PackagePathBits'):
         if name not in declarations:
             raise ValueError('typed key-path interface lost public type: ' + name)
@@ -71,6 +81,10 @@ def check_metadata(metadata: dict, *, dependent_applications=False) -> None:
             name = 'PackageDependentPaths::'+operation
             if declarations.get(name, {}).get('kind') != 'FunctionTemplate':
                 raise ValueError('typed key-path interface lost dependent application: '+name)
+        for name in ('package_write_checked_resource', 'package_read_checked_resource'):
+            identity = declarations.get(name, {}).get('canonical_type_identity', '')
+            if ';keypath-checked-subscripts:v1;' not in identity:
+                raise ValueError('typed key-path interface lost checked subscript body: ' + name)
 
 
 def configurations():
@@ -80,6 +94,22 @@ def configurations():
         for ownership in ('arc', 'mrc'):
             for optimization in ('O0', 'O2'):
                 yield language, standard, ownership, optimization
+
+
+def require_consumer_rejection(sdk, package, signature, application, consumer,
+                               original_object, diagnostic, destination):
+    try:
+        packages.consume(sdk, package, signature, application, consumer)
+    except subprocess.CalledProcessError:
+        log = consumer / 'command-0.log'
+        if diagnostic not in log.read_text():
+            raise ValueError('typed key-path package rejection changed its native diagnostic')
+        if ((consumer / 'consumer-report.json').exists() or
+                packages.digest(consumer / 'application.o') != original_object):
+            raise ValueError('failed typed key-path consumer retained success or replaced its object')
+        shutil.copyfile(log, destination)
+        return packages.digest(destination)
+    raise ValueError('source-free key-path import erased its static contract')
 
 
 def qualify_case(sdk: Path, output: Path, language: str, standard: str,
@@ -124,27 +154,26 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str,
         client_source.write_text('@import objc3.keypath;\n@import fixture.TypedKeyPaths;\n'
             'void rejected_set(PackagePathRoot *root) {\n'
             '  KeyPathSet(package_identity_path(), root, 1);\n}\n')
-        try:
-            packages.consume(sdk, package, publication['content_sha256'],
-                             application, consumer)
-        except subprocess.CalledProcessError:
-            log = consumer / 'command-0.log'
-            text = log.read_text()
-            if 'KeyPathSet requires a WritableKeyPath value' not in text:
-                raise ValueError('readonly package rejection lost its native diagnostic')
-            if ((consumer / 'consumer-report.json').exists() or
-                    packages.digest(consumer / 'application.o') != original_object):
-                raise ValueError('failed readonly consumer retained success or replaced its object')
-            rejection_sha = packages.digest(log)
-            shutil.copyfile(log, output / (label + '-readonly-rejected.log'))
-        else:
-            raise ValueError('source-free key-path import erased its readonly contract')
-        return {'language': language, 'standard': standard, 'ownership': ownership,
+        rejection_sha = require_consumer_rejection(
+            sdk, package, publication['content_sha256'], application, consumer,
+            original_object, 'KeyPathSet requires a WritableKeyPath value',
+            output / (label + '-readonly-rejected.log'))
+        result = {'language': language, 'standard': standard, 'ownership': ownership,
                 'optimization': optimization, 'provider_source_removed': True,
                 'provider_compilations': 0, 'interface_sha256': interface_sha,
                 'package_sha256': publication['content_sha256'],
                 'readonly_rejection_log_sha256': rejection_sha,
                 'source_graph': first, 'reused_graph': repeated, 'consumer': consumed}
+        if '++' in language:
+            client_source.write_text('@import objc3.keypath;\n'
+                '@import fixture.TypedKeyPaths;\n'
+                'void rejected_write(PackageCheckedPathRoot *_Nonnull root) {\n'
+                '  root[@keypath(PackageCheckedPathRoot, owners.first.value)] = 1;\n}\n')
+            result['unchecked_rejection_log_sha256'] = require_consumer_rejection(
+                sdk, package, publication['content_sha256'], application, consumer,
+                original_object, 'throwing call requires an explicit tryValue',
+                output / (label + '-unchecked-rejected.log'))
+        return result
 
 
 def qualify(sdk: Path, output: Path, *, jobs: int = 1,
@@ -178,7 +207,9 @@ def qualify(sdk: Path, output: Path, *, jobs: int = 1,
             raise ValueError('typed key-path package fixtures changed during qualification')
         report = {'schema': 'objc3c.typed-keypath-packages.v1', 'status': 'PASS',
                   'sdk_seal': manifest['seal_sha256'], 'executions': 3 * len(cases),
-                  'cases': cases, 'rejections': len(cases), 'required_semantic': SEMANTIC,
+                  'cases': cases,
+                  'rejections': len(cases) + sum('unchecked_rejection_log_sha256' in row for row in cases),
+                  'required_semantic': SEMANTIC,
                   'fixture_hashes': before}
     except Exception as error:
         packages.write_json(receipt, {'schema': 'objc3c.typed-keypath-packages.v1',

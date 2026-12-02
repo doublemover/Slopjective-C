@@ -112,33 +112,49 @@ static void keypath_checked_resource_writeback(RuntimeResourcePathNode *_Nonnull
     assert(path_resource_gets == gets && path_resource_sets == sets);
     assert(path_resource_stored == 81 && path_resource_live == 0);
     assert(path_resource_opened == opened + 2 && path_resource_closed == closed + 2);
+    opened = path_resource_opened;
+    closed = path_resource_closed;
+    tryForce(node[whole] = (PathResourcePair{PathResourceValue(82), PathResourceValue(32)}));
+    assert(path_resource_gets == gets && path_resource_sets == sets);
+    assert(path_resource_stored == 81 && path_resource_live == 0);
+    assert(path_resource_opened == opened + 2 && path_resource_closed == closed + 2);
 
     node.resourceNext = node;
-    for (int failure = 1; failure <= 2; ++failure) {
-      path_resource_checked_fault = failure;
-      gets = path_resource_gets;
-      sets = path_resource_sets;
-      opened = path_resource_opened;
-      closed = path_resource_closed;
-      bool caught = false;
-      handle {
-        tryValue(KeyPathSet(nested, node, 83));
-        assert(false);
-      } catch (id<Error> candidate) {
-        assert(candidate == error);
-        caught = true;
+    for (unsigned route = 0; route != 2; ++route) {
+      for (int failure = 1; failure <= 2; ++failure) {
+        path_resource_checked_fault = failure;
+        gets = path_resource_gets;
+        sets = path_resource_sets;
+        opened = path_resource_opened;
+        closed = path_resource_closed;
+        bool caught = false;
+        handle {
+          if (route == 1)
+            (void)tryValue(node[nested] = 83);
+          else
+            tryValue(KeyPathSet(nested, node, 83));
+          assert(false);
+        } catch (id<Error> candidate) {
+          assert(candidate == error);
+          caught = true;
+        }
+        assert(caught && path_resource_stored == 81);
+        assert(path_resource_gets == gets + 1);
+        assert(path_resource_sets == sets + (failure == 2));
+        const int expected = failure == 1 ? 2 : 4;
+        assert(path_resource_opened == opened + expected);
+        assert(path_resource_closed == closed + expected && path_resource_live == 0);
       }
-      assert(caught && path_resource_stored == 81);
-      assert(path_resource_gets == gets + 1);
-      assert(path_resource_sets == sets + (failure == 2));
-      const int expected = failure == 1 ? 2 : 4;
-      assert(path_resource_opened == opened + expected);
-      assert(path_resource_closed == closed + expected && path_resource_live == 0);
     }
     path_resource_checked_fault = 0;
     tryForce(KeyPathSet(nested, node, 84));
     assert(tryForce(KeyPathGet(KeyPathAsReadOnly(nested), node)) == 84);
-    assert(path_resource_stored == 84 && path_resource_live == 0);
+    assert(tryForce(node[nested] = 85) == 85);
+    assert(tryForce(node[KeyPathAsReadOnly(nested)]) == 85);
+    assert(hasValue(tryOptional(node[nested])));
+    path_resource_checked_fault = 1;
+    assert(!hasValue(tryOptional(node[nested])));
+    assert(path_resource_stored == 85 && path_resource_live == 0);
     assert(path_resource_opened == path_resource_closed);
     node.resourceNext = nil;
     path_resource_checked_error = nil;

@@ -81,7 +81,18 @@ independent write value once and destroys its resources.
 Published inline bodies that use checked key paths require
 `objc3.keypath-checked-access.v1`. Source-free replay reconstructs the
 accessors from the published method effects and the written key-path
-operations. The qualified source form uses inferred paths within functions
-and explicit `KeyPathGet` and `KeyPathSet`. Public spellings for checked path
-types, checked subscripts and checked object-routing accessors are follow-up
-work. Actor hops remain a separate change.
+operations. Use inferred paths with `KeyPathGet`, `KeyPathSet`, or typed
+subscripts. Checked reads support `tryValue`, `tryForce` and `tryOptional`.
+Simple subscript assignments use `tryValue(root[path] = value)` or
+`tryForce(root[path] = value)`, preserving the established assignment result
+after a successful setter or a nullable skip.
+
+Source-free checked subscript bodies also require
+`objc3.keypath-checked-subscripts.v1`. The installed package fixture runs
+the published read and write bodies from a relocated provider interface
+and object. It checks the original error identity, resource counts and
+stored fields and verifies that a bare checked write fails after import.
+
+Public spellings for checked path types, checked compound mutations and
+checked object-routing accessors are follow-up work. Actor hops remain a
+separate change.

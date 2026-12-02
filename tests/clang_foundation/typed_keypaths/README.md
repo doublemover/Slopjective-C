@@ -62,3 +62,7 @@ The checked resource witness loads the written accessor effects from
 error identity at both the getter and setter failure boundaries, preservation
 of the stored field, and a nullable write that skips both checked accessors
 while still evaluating and releasing its independent argument.
+
+Checked subscript reads exercise force and optional handling. Simple
+subscript writes exercise value propagation and the same original-error and
+resource-count checks as the explicit setter operation.
