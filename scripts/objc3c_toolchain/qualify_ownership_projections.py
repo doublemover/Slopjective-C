@@ -222,7 +222,7 @@ def qualify_cxx_projection(sdk: Path, output: Path, standard: str, ownership: st
                 'inline_rejected': True, 'different_abi_rejected': True}
 
 
-def qualify(sdk: Path, output: Path, jobs: int = 1) -> dict:
+def qualify(sdk: Path, output: Path, jobs: int = 1, *, cxx_abi_only: bool = False) -> dict:
     sdk, output = sdk.resolve(strict=True), output.resolve()
     packages.disjoint(output, sdk)
     if jobs not in range(1, 5):
@@ -230,7 +230,7 @@ def qualify(sdk: Path, output: Path, jobs: int = 1) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     receipt = output / 'qualification.json'
     receipt.unlink(missing_ok=True)
-    modes = [('objective-c', 'c17'), ('objective-c++', 'c++20'), ('objective-c++', 'c++23')]
+    modes = [] if cxx_abi_only else [('objective-c', 'c17'), ('objective-c++', 'c++20'), ('objective-c++', 'c++23')]
     configurations = [(language, standard, ownership, opt) for language, standard in modes
                       for ownership in ('arc', 'mrc') for opt in ('O0', 'O2')]
     cross_modes = [(standard, ownership) for standard in ('c++20', 'c++23') for ownership in ('arc', 'mrc')]
@@ -256,6 +256,7 @@ def qualify(sdk: Path, output: Path, jobs: int = 1) -> dict:
         if fingerprints.setdefault(mode, current) != current:
             failures.append({'configuration': mode, 'error': 'projection identity changed with optimization'})
     report = {'schema': 'objc3c.ownership-projection-qualification.v1',
+              'scope': 'closed-c-abi' if cxx_abi_only else 'full',
               'status': 'FAIL' if failures else 'PASS', 'outside_checkout': True,
               'executions': sum(row['source_executions'] + row['binary_executions'] for row in cases),
               'source_executions': sum(row['source_executions'] for row in cases),
@@ -275,9 +276,10 @@ def main():
     parser.add_argument('--sdk-root', type=Path)
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--jobs', type=int, choices=range(1, 5), default=2)
+    parser.add_argument('--cxx-abi-only', action='store_true', help='Replay the complete closed C ABI matrix')
     args = parser.parse_args()
     sdk = args.sdk_root or Path(__file__).resolve().parents[3]
-    report = qualify(sdk, args.output_dir, args.jobs)
+    report = qualify(sdk, args.output_dir, args.jobs, cxx_abi_only=args.cxx_abi_only)
     print(json.dumps({'status': report['status'], 'ownership_projection_executions': report['executions'],
                       'ownership_projection_rejections': report['rejections']}))
 
