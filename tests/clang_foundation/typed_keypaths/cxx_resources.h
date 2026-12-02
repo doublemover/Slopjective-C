@@ -9,6 +9,9 @@ static int path_resource_union_stored;
 static int path_resource_throw_handle;
 static __unsafe_unretained id<Error> path_resource_checked_error;
 static int path_resource_checked_fault;
+static __unsafe_unretained id<RuntimePathReadError> path_resource_read_error;
+static __unsafe_unretained id<RuntimePathWriteError> path_resource_write_error;
+static int path_resource_arithmetic;
 static void path_resource_close(int handle) noexcept {
   if(handle==-1)return;
   assert(handle>0 && handle<4096 && path_resource_active[handle]);
@@ -29,6 +32,10 @@ struct PathResourceValue {
   PathResourceValue(PathResourceValue &&other) noexcept:handle(other.handle),value(other.value) {other.handle=-1;}
   ~PathResourceValue() noexcept {path_resource_close(handle);}
 };
+static PathResourceValue operator+(const PathResourceValue &value, int amount) {
+  ++path_resource_arithmetic;
+  return PathResourceValue(value.value + amount);
+}
 struct PathThrowingResource : PathResourceValue {
   using PathResourceValue::PathResourceValue;
   PathThrowingResource(const PathThrowingResource &) = default;
@@ -56,6 +63,10 @@ union PathResourceUnion {
   int value() const {return owns_resource()?owned.value:plain.value;}
 };
 @implementation RuntimePathResourceError
+@end
+@implementation RuntimePathReadFailure
+@end
+@implementation RuntimePathWriteFailure
 @end
 @implementation RuntimeResourcePathNode
 @synthesize resourceNext=_resourceNext;
@@ -91,6 +102,19 @@ union PathResourceUnion {
   if (path_resource_checked_fault == 2)
     throwError(path_resource_checked_error);
   path_resource_stored = value.first.value;
+}
+- (PathResourceValue)splitResource __objc3_throws(id<RuntimePathReadError>) {
+  ++path_resource_gets;
+  PathResourceValue snapshot(path_resource_stored);
+  if (path_resource_checked_fault == 1)
+    throwError(path_resource_read_error);
+  return snapshot;
+}
+- (void)setSplitResource:(PathResourceValue)value __objc3_throws(id<RuntimePathWriteError>) {
+  ++path_resource_sets;
+  if (path_resource_checked_fault == 2)
+    throwError(path_resource_write_error);
+  path_resource_stored = value.value;
 }
 - (void)setResources:(PathResourcePair)value {
   ++path_resource_sets;if(path_resource_set_fault)throw 712;path_resource_stored=value.first.value;
@@ -155,6 +179,13 @@ static void keypath_checked_resource_writeback(RuntimeResourcePathNode *_Nonnull
     path_resource_checked_fault = 1;
     assert(!hasValue(tryOptional(node[nested])));
     assert(path_resource_stored == 85 && path_resource_live == 0);
+    path_resource_checked_fault = 0;
+    assert(tryForce(node[nested] += 2) == 87);
+    assert(tryForce(node[nested]++) == 87);
+    assert(tryForce(++node[nested]) == 89);
+    assert(tryForce(node[nested]--) == 89);
+    assert(tryForce(--node[nested]) == 87);
+    assert(path_resource_stored == 87 && path_resource_live == 0);
     assert(path_resource_opened == path_resource_closed);
     node.resourceNext = nil;
     path_resource_checked_error = nil;
@@ -163,6 +194,60 @@ static void keypath_checked_resource_writeback(RuntimeResourcePathNode *_Nonnull
 #endif
   }
 }
+static void keypath_checked_split_update(RuntimeResourcePathNode *_Nonnull node) {
+  @autoreleasepool {
+    RuntimePathReadFailure *read = [RuntimePathReadFailure newWithCount:0];
+    RuntimePathWriteFailure *write = [RuntimePathWriteFailure newWithCount:0];
+    path_resource_read_error = read;
+    path_resource_write_error = write;
+    const int initial = path_resource_stored;
+    auto path = @keypath(RuntimeResourcePathNode, splitResource);
+    for (int failure = 0; failure <= 2; ++failure) {
+      path_resource_checked_fault = failure;
+      int order = 0, caught = 0;
+      const int gets = path_resource_gets, sets = path_resource_sets;
+      const int opened = path_resource_opened, closed = path_resource_closed;
+      const int arithmetic = path_resource_arithmetic;
+      auto root = [&]() -> RuntimeResourcePathNode *_Nonnull {
+        assert(order++ == 0);
+        return node;
+      };
+      auto key = [&]() {
+        assert(order++ == 1);
+        return path;
+      };
+      auto amount = [&]() {
+        assert(order++ == 2);
+        return 2;
+      };
+      handle {
+        tryValue(root()[key()] += amount());
+      } catch (id<RuntimePathReadError> candidate) {
+        assert(candidate == read);
+        caught = 1;
+      } catch (id<RuntimePathWriteError> candidate) {
+        assert(candidate == write);
+        caught = 2;
+      }
+      assert(order == 3 && caught == failure);
+      assert(path_resource_stored == initial + 2);
+      assert(path_resource_gets == gets + 1);
+      assert(path_resource_sets == sets + (failure != 1));
+      assert(path_resource_arithmetic == arithmetic + (failure != 1));
+      const int temporaries = failure == 1 ? 1 : 3;
+      assert(path_resource_opened == opened + temporaries);
+      assert(path_resource_closed == closed + temporaries && path_resource_live == 0);
+    }
+    path_resource_checked_fault = 0;
+    path_resource_read_error = nil;
+    path_resource_write_error = nil;
+#if !__has_feature(objc_arc)
+    objc_release(read);
+    objc_release(write);
+#endif
+  }
+}
+
 static void keypath_cxx_resource_contract() {
   assert(!path_resource_live);
   @autoreleasepool {
@@ -276,6 +361,7 @@ static void keypath_cxx_resource_contract() {
       assert(path_resource_stored==71 && path_resource_live==1);
     }
     keypath_checked_resource_writeback(node);
+    keypath_checked_split_update(node);
     assert(!path_resource_live && path_resource_opened==path_resource_closed);
 #if !__has_feature(objc_arc)
     objc_release(node);

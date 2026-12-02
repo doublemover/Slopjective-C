@@ -25,14 +25,16 @@ else:
 MODULE = 'fixture.TypedKeyPaths'
 SEMANTIC = 'objc3.typed-keypaths.v2'
 CHECKED_RESOURCE_SEMANTICS = {'objc3.keypath-checked-access.v1',
-    'objc3.keypath-checked-subscripts.v1', 'objc3.keypath-resource-values.v2'}
+    'objc3.keypath-checked-subscripts.v1', 'objc3.keypath-checked-updates.v1',
+    'objc3.keypath-resource-values.v2'}
 CXX_OPERATIONS = ('read', 'write', 'readonly', 'metadata', 'packed_read', 'all_read', 'all_write',
     'braced_write', 'literal_count_path', 'literal_read_count', 'literal_checked_path',
     'typed_read', 'typed_write', 'typed_narrow', 'typed_make')
 CHECKED_RESOURCE_EXPORTS = ('PackagePathHandle', 'PackagePathOwner', 'PackagePathOwners',
     'Error', 'PackageCheckedPathError', 'PackageCheckedPathRoot', 'PackageCheckedPathState',
     'package_path_close', 'package_checked_path_fault', 'package_checked_path_state',
-    'package_write_checked_resource', 'package_read_checked_resource')
+    'package_write_checked_resource', 'package_read_checked_resource',
+    'package_update_checked_resource')
 
 
 def prepare_workspace(sdk, root, language, standard, ownership, fixtures=None):
@@ -81,10 +83,13 @@ def check_metadata(metadata: dict, *, dependent_applications=False) -> None:
             name = 'PackageDependentPaths::'+operation
             if declarations.get(name, {}).get('kind') != 'FunctionTemplate':
                 raise ValueError('typed key-path interface lost dependent application: '+name)
-        for name in ('package_write_checked_resource', 'package_read_checked_resource'):
+        for name in ('package_write_checked_resource', 'package_read_checked_resource',
+                     'package_update_checked_resource'):
             identity = declarations.get(name, {}).get('canonical_type_identity', '')
             if ';keypath-checked-subscripts:v1;' not in identity:
                 raise ValueError('typed key-path interface lost checked subscript body: ' + name)
+            if (';keypath-checked-updates:v1;' in identity) != (name == 'package_update_checked_resource'):
+                raise ValueError('typed key-path interface changed checked update body: ' + name)
 
 
 def configurations():

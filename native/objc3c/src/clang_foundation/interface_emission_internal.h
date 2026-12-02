@@ -234,7 +234,8 @@ bool HasDeclarationCppCarrierComposition(const clang::NamedDecl *declaration);
 bool HasDeclarationCppCarrierCall(const clang::NamedDecl *declaration);
 bool HasDeclarationResourceKeyPathValue(const clang::NamedDecl *declaration);
 bool HasDeclarationCheckedKeyPathAccess(const clang::NamedDecl *declaration);
-bool HasDeclarationCheckedKeyPathSubscript(const clang::NamedDecl *declaration);
+bool HasDeclarationCheckedKeyPathSubscript(const clang::NamedDecl *declaration,
+                                           bool require_update = false);
 bool HasDeclarationNullableKeyPathWrite(const clang::NamedDecl *declaration);
 bool HasDeclarationCheckedKeyPathRead(const clang::NamedDecl *declaration);
 bool HasDeclarationDependentKeyPathLiteral(const clang::NamedDecl *declaration);

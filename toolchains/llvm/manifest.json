@@ -43,7 +43,7 @@
     },
     {
       "file": "0004-objc3-ownership.patch",
-      "sha256": "fb63b4dc8da8d5771f0f1b920bac8129e11ae2d2d5258b9c55f30b0a3c8aee7d"
+      "sha256": "b4df995ebc68434e24878d23f334cd137887d33359b6cdaadec5174aabdd51cc"
     },
     {
       "file": "0004-objc3-parser.patch",
@@ -51,7 +51,7 @@
     },
     {
       "file": "0004-objc3-sema.patch",
-      "sha256": "49055aa4a4f843de1dd0348c56ca63bc9a806e114adb51b1f64b385c0f412981"
+      "sha256": "b82af976ae6d58acda6205c23de6f3eec8e2f9b5407b6df912d33dc7ae5e428f"
     },
     {
       "file": "0004-objc3-sema-tests.patch",

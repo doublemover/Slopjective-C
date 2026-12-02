@@ -71,6 +71,7 @@ llvm::ArrayRef<llvm::StringRef> SupportedSemanticInterfaceCapabilities() {
     kResourceKeyPathValueSemantic,
     kCheckedKeyPathAccessSemantic,
     kCheckedKeyPathSubscriptSemantic,
+    kCheckedKeyPathUpdateSemantic,
     kNullableKeyPathWriteSemantic,
     kCheckedKeyPathReadSemantic,
     kDependentKeyPathLiteralSemantic,
@@ -974,6 +975,14 @@ llvm::Error ValidateForEncoding(
   if (checked_subscripts != checked_subscript_capability ||
       (checked_subscripts && (!subscript_capability || !checked_keypath_access)))
     return Invalid("checked key-path subscript identity and required capabilities must agree");
+  const bool checked_updates = std::any_of(
+      sidecar.declarations.begin(), sidecar.declarations.end(), HasCheckedKeyPathUpdateIdentity);
+  const bool checked_update_capability = std::find(
+      sidecar.required_semantics.begin(), sidecar.required_semantics.end(),
+      kCheckedKeyPathUpdateSemantic) != sidecar.required_semantics.end();
+  if (checked_updates != checked_update_capability ||
+      (checked_updates && !checked_subscripts))
+    return Invalid("checked key-path update identity and required capabilities must agree");
   const bool nullable_writes = std::any_of(sidecar.declarations.begin(),sidecar.declarations.end(),HasNullableKeyPathWriteIdentity);
   const bool nullable_write_capability = std::find(sidecar.required_semantics.begin(),sidecar.required_semantics.end(),kNullableKeyPathWriteSemantic)!=sidecar.required_semantics.end();
   const bool nullable_write_paths = std::find(sidecar.required_semantics.begin(),sidecar.required_semantics.end(),"objc3.typed-keypaths.v2")!=sidecar.required_semantics.end();

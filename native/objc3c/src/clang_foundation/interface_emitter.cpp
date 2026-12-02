@@ -1251,6 +1251,8 @@ InterfaceEmissionArtifact EmitSemanticInterface(
       sidecar.required_semantics.push_back(kCheckedKeyPathAccessSemantic);
     if (HasCheckedKeyPathSubscriptIdentity(declaration))
       sidecar.required_semantics.push_back(kCheckedKeyPathSubscriptSemantic);
+    if (HasCheckedKeyPathUpdateIdentity(declaration))
+      sidecar.required_semantics.push_back(kCheckedKeyPathUpdateSemantic);
     if (HasNullableKeyPathWriteIdentity(declaration))
       sidecar.required_semantics.push_back(kNullableKeyPathWriteSemantic);
     if (!declaration.spi_group.empty())

@@ -510,6 +510,10 @@ inline constexpr const char *kCheckedKeyPathSubscriptSemantic = "objc3.keypath-c
 inline bool HasCheckedKeyPathSubscriptIdentity(const InterfaceDeclarationIdentity &d) {
   return d.canonical_type_identity.find(";keypath-checked-subscripts:v1;") != std::string::npos;
 }
+inline constexpr const char *kCheckedKeyPathUpdateSemantic = "objc3.keypath-checked-updates.v1";
+inline bool HasCheckedKeyPathUpdateIdentity(const InterfaceDeclarationIdentity &d) {
+  return d.canonical_type_identity.find(";keypath-checked-updates:v1;") != std::string::npos;
+}
 inline constexpr const char *kNullableKeyPathWriteSemantic = "objc3.keypath-nullable-writes.v1";
 inline bool HasNullableKeyPathWriteIdentity(const InterfaceDeclarationIdentity &d) {
   return d.canonical_type_identity.find(";keypath-nullable-writes:v1;") != std::string::npos;

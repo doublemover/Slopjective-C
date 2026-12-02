@@ -41,6 +41,28 @@ static void check_package_checked_resources(void) {
   assert(tryForce(package_write_checked_resource(root, 42)) == 42);
   assert(tryForce(package_read_checked_resource(root)) == 42);
   assert(tryForce(root[@keypath(PackageCheckedPathRoot, owners.first.value)]) == 42);
+  assert(tryForce(package_update_checked_resource(root, 2)) == 44);
+  assert(tryForce(root[@keypath(PackageCheckedPathRoot, owners.first.value)]++) == 44);
+  assert(tryForce(package_read_checked_resource(root)) == 45);
+  for (unsigned failure = 1; failure <= 2; ++failure) {
+    package_checked_path_fault(failure, error);
+    before = package_checked_path_state();
+    bool caught = false;
+    handle {
+      (void)tryValue(package_update_checked_resource(root, 2));
+      assert(false);
+    } catch (id<Error> caught_error) {
+      assert(caught_error == error);
+      caught = true;
+    }
+    after = package_checked_path_state();
+    const unsigned temporaries = failure == 1 ? 2 : 6;
+    assert(caught && after.stored == before.stored);
+    assert(after.gets == before.gets + failure && after.sets == before.sets + (failure == 2));
+    assert(after.opened == before.opened + temporaries);
+    assert(after.closed == before.closed + temporaries && after.opened == after.closed);
+  }
+  package_checked_path_fault(0, nil);
   root.checkedNext = nil;
 #if !__has_feature(objc_arc)
   objc_release(error);

@@ -3545,6 +3545,8 @@ bool ReadInterfaceDeclarationIdentity(
     identity.canonical_type_identity += ";keypath-checked-access:v1;";
   if (HasDeclarationCheckedKeyPathSubscript(representative))
     identity.canonical_type_identity += ";keypath-checked-subscripts:v1;";
+  if (HasDeclarationCheckedKeyPathSubscript(representative, /*require_update=*/true))
+    identity.canonical_type_identity += ";keypath-checked-updates:v1;";
   if (HasDeclarationNullableKeyPathWrite(representative))
     identity.canonical_type_identity += ";keypath-nullable-writes:v1;";
   if (HasDeclarationConcept(representative) && !llvm::isa<clang::ConceptDecl>(representative))

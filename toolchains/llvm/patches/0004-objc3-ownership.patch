@@ -10994,10 +10994,9 @@ new file mode 100644
 +}
 diff --git a/clang/lib/Sema/SemaObjC3KeyPath.h b/clang/lib/Sema/SemaObjC3KeyPath.h
 new file mode 100644
-index 000000000..43084cdf3
 --- /dev/null
 +++ b/clang/lib/Sema/SemaObjC3KeyPath.h
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,18 @@
 +//===--- SemaObjC3KeyPath.h - Private key-path expression building -*- C++ -*-===//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 +// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -11008,7 +11007,9 @@ index 000000000..43084cdf3
 +#include "llvm/ADT/ArrayRef.h"
 +#include "llvm/ADT/SmallVector.h"
 +namespace clang {
++class ObjC3TryExpr;
 +class Sema;
++ExprResult buildObjC3CheckedKeyPathMutation(Sema &, ObjC3TryExpr *);
 +ExprResult captureObjC3KeyPathOperand(Sema &, Expr *, llvm::SmallVectorImpl<Expr *> &);
 +ExprResult buildObjC3CapturedKeyPathApplication(Sema &, unsigned,
 +    llvm::ArrayRef<Expr *>, SourceLocation, SourceLocation, Expr **SetValue = nullptr);

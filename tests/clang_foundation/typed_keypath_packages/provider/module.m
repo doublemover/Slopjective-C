@@ -230,4 +230,9 @@ inline int package_read_checked_resource(PackageCheckedPathRoot *_Nonnull root)
     throws(id<Error>) {
   return tryValue(root[@keypath(PackageCheckedPathRoot, owners.first.value)]);
 }
+
+inline int package_update_checked_resource(PackageCheckedPathRoot *_Nonnull root, int amount)
+    throws(id<Error>) {
+  return tryValue(root[@keypath(PackageCheckedPathRoot, owners.first.value)] += amount);
+}
 #endif

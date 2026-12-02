@@ -93,6 +93,17 @@ the published read and write bodies from a relocated provider interface
 and object. It checks the original error identity, resource counts and
 stored fields and verifies that a bare checked write fails after import.
 
-Public spellings for checked path types, checked compound mutations and
-checked object-routing accessors are follow-up work. Actor hops remain a
-separate change.
+Checked compound assignments and prefix/postfix updates support
+`tryValue` and `tryForce`. Each accessor carries its own checked error
+type. A getter failure stops the update before arithmetic or writeback.
+A setter failure releases the live values without returning an assignment
+result. Root, key and right-hand-side operands still evaluate once in that
+order. Compound updates follow the established missing-receiver read
+policy at the getter. Plain nullable writes retain their skip behavior.
+
+Published checked update bodies require `objc3.keypath-checked-updates.v1`
+in addition to the checked subscript capability. The package witnesses
+exercise the published update on success and at both failure boundaries.
+
+Public spellings for checked path types and checked object-routing
+accessors are follow-up work. Actor hops remain a separate change.
