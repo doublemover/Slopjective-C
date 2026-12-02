@@ -80,6 +80,30 @@ hashes, path admission, wrong-architecture files, and host prerequisites. The
 cold Apple Silicon compiler build, package, install, and execution remain the
 platform acceptance gate. [Package owner](../../scripts/objc3c_toolchain/darwin_sdk.py)
 
+## Build a CMake application
+
+Use CMake 4.0 or later and Ninja with the installed toolchain file. It selects
+the SDK's compiler for C and Objective-C. The compiler selects the admitted
+Apple architecture, deployment target, sysroot, and private runtime. Leave
+those settings to the installed driver. Use a fresh CMake build directory after
+moving the SDK or switching a managed SDK to a new version.
+
+```sh
+sdk="$PWD/Objective-C 3 Experimental SDK"
+cmake -G Ninja -S "$sdk/share/objc3c/examples/cmake" -B "$PWD/app-build" \
+  -DCMAKE_TOOLCHAIN_FILE="$sdk/share/objc3c/cmake/ObjC3DarwinToolchain.cmake" \
+  -DCMAKE_INSTALL_PREFIX="$PWD/Installed app"
+cmake --build "$PWD/app-build"
+cmake --install "$PWD/app-build"
+"$PWD/Installed app/bin/objc3-sample"
+```
+
+Use your project's source directory in place of the example path to build
+ordinary C and Objective-C targets. This example uses the shared runtime, so
+keep the SDK at the prefix selected during the build. Qualification copies the
+example to an independent source tree, builds and installs it, moves the
+application away from its build tree, and verifies the runtime loaded by dyld.
+
 ## Managed SDK root
 
 Use `--root` to keep a stable `current` SDK path. A repeat command verifies and
