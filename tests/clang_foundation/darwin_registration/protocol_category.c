@@ -3,17 +3,26 @@
 #include <sys/resource.h>
 
 static const struct selector_record answer = {"answer", "i16@0:8"};
+static const struct selector_record other_answer = {"otherAnswer", "i16@0:8"};
 static const struct protocol_method_list requirements = {
-    1, sizeof(struct protocol_method_record), {{&answer, "i16@0:8"}}};
+    2, sizeof(struct protocol_method_record), {{&answer, "i16@0:8"}, {&other_answer, "i16@0:8"}}};
+static const struct protocol_method_list reordered_requirements = {
+    2, sizeof(struct protocol_method_record), {{&other_answer, "i16@0:8"}, {&answer, "i16@0:8"}}};
 static const struct protocol_record readable = {
     .abi = (const void *)4, .name = "Readable", .methods = {&requirements}};
 static const struct protocol_record readable_copy = {
-    .abi = (const void *)4, .name = "Readable", .methods = {&requirements}};
+    .abi = (const void *)4, .name = "Readable", .methods = {&reordered_requirements}};
 static const struct protocol_record readable_conflict = {.abi = (const void *)4, .name = "Readable"};
-static const struct protocol_list inherited = {NULL, 1, {&readable_copy}};
+static const struct protocol_record extra_reference = {.name = "Extra"};
+static const struct protocol_record extra = {.abi = (const void *)4, .name = "Extra"};
+static const struct protocol_list inherited = {NULL, 2, {&readable_copy, &extra_reference}};
+static const struct protocol_list reordered_inherited = {NULL, 2, {&extra_reference, &readable_copy}};
 static const struct protocol_record decorated = {
     .abi = (const void *)4, .name = "Decorated", .parents = &inherited};
+static const struct protocol_record decorated_copy = {
+    .abi = (const void *)4, .name = "Decorated", .parents = &reordered_inherited};
 static const struct protocol_list adoption = {NULL, 1, {&decorated}};
+static const struct protocol_list direct_adoption = {NULL, 1, {&readable_copy}};
 
 static int base_answer(const void *receiver, const struct selector_record *selector) {
   return receiver && selector ? 9 : -1;
@@ -35,7 +44,7 @@ static const struct category_record overlapping = {
 static const struct class_record metaclass = {.flags = 1};
 static const struct class_record root = {.isa = &metaclass, .name = "Root", .methods = &base_methods};
 static const struct class_record derived = {.isa = &metaclass, .superclass = &root, .name = "Derived"};
-static const struct class_record direct = {.isa = &metaclass, .name = "Direct", .protocols = &inherited};
+static const struct class_record direct = {.isa = &metaclass, .name = "Direct", .protocols = &direct_adoption};
 
 int main(int argc, char **argv) {
   struct rlimit no_core = {0, 0};
@@ -59,6 +68,13 @@ int main(int argc, char **argv) {
   assert(objc3_darwin_class_conforms_v1(&direct, &readable));
   assert(!objc3_darwin_class_conforms_v1(&direct, &decorated));
   assert(!objc3_darwin_class_conforms_v1(&direct, &readable_copy));
+  assert(!objc3_darwin_protocol_v1("Extra"));
+  const struct protocol_record *deferred[] = {&extra, &decorated_copy};
+  objc3_darwin_register_records_v1(NULL, 0, deferred, 2, NULL, 0);
+  assert(objc3_darwin_protocol_v1("Decorated") == &decorated);
+  assert(objc3_darwin_protocol_v1("Extra") == &extra);
+  assert(objc3_darwin_class_conforms_v1(&derived, &extra));
+  assert(!objc3_darwin_class_conforms_v1(&direct, &extra));
   void *instance = objc3_darwin_allocate_v1(&derived);
   const struct super_record start = {instance, &root};
   assert(objc3_darwin_lookup_v1(instance, &answer)(instance, &answer) == 23);

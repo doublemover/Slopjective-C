@@ -129,6 +129,16 @@ The admitted source surface covers named method-only categories and protocols
 with method declarations. It uses the existing typed dispatch and lifecycle
 rules.
 
+Declared protocol adoptions can refer to an image that loads later. The
+compiler emits a local name reference for a forward declaration. The registry
+resolves it when a provider publishes the definition. Equivalent protocol
+definitions share identity across different declaration orders. The relocated
+SDK builds separate class, category and protocol images with only the owned
+runtime as their common project dependency. The native probe loads them in
+both orders, checks a live instance before and after the category attaches,
+then calls the saved methods after application handles close. A separate
+process checks that conflicting category selectors are rejected across images.
+
 The installed late-load witness compares the parent and child protocol and
 category addresses with their Mach-O owners. The child image's `@protocol`
 lookup returns the parent's canonical definition after duplicate registration.

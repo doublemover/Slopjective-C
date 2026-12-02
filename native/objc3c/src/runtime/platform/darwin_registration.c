@@ -85,6 +85,8 @@ struct protocol_record {
   const struct protocol_method_list *methods[4];
 };
 
+enum { protocol_reference = 0, protocol_definition = 4 };
+
 struct category_record {
   const char *name;
   const char *class_name;
@@ -421,11 +423,16 @@ static void check_protocol_list(const struct protocol_list *list) {
     const struct protocol_record *protocol = list->protocols[i];
     if (!protocol || !protocol->name || !*protocol->name)
       registration_error("invalid adopted protocol");
+    const uintptr_t abi = (uintptr_t)protocol->abi;
+    if (abi != protocol_definition &&
+        (abi != protocol_reference || protocol->parents || protocol->methods[0] ||
+         protocol->methods[1] || protocol->methods[2] || protocol->methods[3]))
+      registration_error("invalid adopted protocol reference");
   }
 }
 
 static void check_protocol(const struct protocol_record *protocol) {
-  if (!protocol || (uintptr_t)protocol->abi != 4 || !protocol->name || !*protocol->name)
+  if (!protocol || (uintptr_t)protocol->abi != protocol_definition || !protocol->name || !*protocol->name)
     registration_error("invalid protocol record");
   check_protocol_list(protocol->parents);
   for (size_t i = 0; i < 4; ++i) {
@@ -444,22 +451,45 @@ static void check_protocol(const struct protocol_record *protocol) {
   }
 }
 
+static int includes_adoptions(const struct protocol_list *list,
+                              const struct protocol_list *required) {
+  const size_t count = protocol_list_size(list);
+  for (size_t i = 0; i < protocol_list_size(required); ++i) {
+    const char *name = required->protocols[i]->name;
+    size_t j = 0;
+    while (j < count && strcmp(list->protocols[j]->name, name))
+      ++j;
+    if (j == count)
+      return 0;
+  }
+  return 1;
+}
+
+static int includes_requirements(const struct protocol_method_list *list,
+                                const struct protocol_method_list *required) {
+  const int count = list ? list->count : 0;
+  for (int i = 0; required && i < required->count; ++i) {
+    const struct protocol_method_record *method = &required->methods[i];
+    int j = 0;
+    for (; j < count; ++j)
+      if (same_selector(list->methods[j].selector, method->selector) &&
+          !strcmp(list->methods[j].extended_type, method->extended_type))
+        break;
+    if (j == count)
+      return 0;
+  }
+  return 1;
+}
+
 static int same_protocol_definition(const struct protocol_record *left,
                                     const struct protocol_record *right) {
-  if (protocol_list_size(left->parents) != protocol_list_size(right->parents))
+  if (!includes_adoptions(left->parents, right->parents) ||
+      !includes_adoptions(right->parents, left->parents))
     return 0;
-  for (size_t i = 0; i < protocol_list_size(left->parents); ++i)
-    if (strcmp(left->parents->protocols[i]->name, right->parents->protocols[i]->name))
-      return 0;
   for (size_t i = 0; i < 4; ++i) {
     const struct protocol_method_list *a = left->methods[i], *b = right->methods[i];
-    int count = a ? a->count : 0;
-    if (count != (b ? b->count : 0))
+    if (!includes_requirements(a, b) || !includes_requirements(b, a))
       return 0;
-    for (int j = 0; j < count; ++j)
-      if (!same_selector(a->methods[j].selector, b->methods[j].selector) ||
-          strcmp(a->methods[j].extended_type, b->methods[j].extended_type))
-        return 0;
   }
   return 1;
 }

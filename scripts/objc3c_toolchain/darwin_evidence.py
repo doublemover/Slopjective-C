@@ -28,7 +28,7 @@ from .darwin_registration import (
 )
 from .darwin_sdk import (
     API_HEADER, ARCHIVE_NAME, ARCHIVE_ROOT, DEMO, DRIVER, HOST_PAIRS, LIBRARY, PAYLOAD_SCHEMA, PROFILE, RECEIPT_SCHEMA,
-    SDK_VERSION,
+    REGISTRY_ORDER_IMAGES, REGISTRY_ORDER_SOURCES, REGISTRY_ORDER_WITNESSES, SDK_VERSION,
     SYSTEM, WITNESS, XCODE, _host_requirements,
 )
 from .package import MANIFEST, _digest
@@ -655,6 +655,7 @@ def installed_services(path: Path, manifest: dict, runtime: dict, packed: dict, 
 
 def package(root: Path, runtime: dict, revision: str, *, require_sanitizers: bool) -> dict:
     from . import darwin_sdk_debug
+    from . import darwin_sdk_cmake
 
     path = root / 'runtime/sdk'
     packed = info(path, 'package/package.json')
@@ -722,6 +723,7 @@ def package(root: Path, runtime: dict, revision: str, *, require_sanitizers: boo
                for row in qualified['commands']):
         raise ValueError('Darwin SDK omitted execution of its installed objc3c driver')
     installed_arc(path, manifest, qualified)
+    darwin_sdk_cmake.verify_retained(path, manifest, qualified)
     installed_services(path, manifest, runtime, packed, qualified)
     task_services.verify_retained(path, manifest, packed, qualified)
     sanitizer_consumers(path, manifest, packed, qualified, selected=require_sanitizers)
@@ -761,6 +763,30 @@ def package(root: Path, runtime: dict, revision: str, *, require_sanitizers: boo
         names = sorted({line.removeprefix('_') for line in rows[0]['stdout'].splitlines()})
         if names != qualified['late_registration_imports'].get(name) or not required <= set(names):
             raise ValueError(f'Darwin SDK installed protocol/category imports differ: {name}')
+    for source in REGISTRY_ORDER_SOURCES:
+        if payload[f'{DEMO}/{source}']['sha256'] != runtime['fixtures'][source]:
+            raise ValueError(f'Darwin installed registry source differs from the producer: {source}')
+    probe = artifacts['registry-order']
+    require_macho(path, consumer + 'registry-order', probe, 'executable')
+    dependencies = {SYSTEM, '@rpath/' + runtime_image}
+    if set(probe['load_paths']) != dependencies:
+        raise ValueError('Darwin independent registry probe has unexpected dependencies')
+    images = []
+    for name in REGISTRY_ORDER_IMAGES:
+        artifact = artifacts[name]
+        require_macho(path, consumer + name, artifact, 'dynamic_library')
+        if set(artifact['load_paths']) != (dependencies | {'@rpath/' + name}):
+            raise ValueError(f'Darwin registry image has a peer dependency: {name}')
+        images.append(artifact['path'])
+    for mode, witness in REGISTRY_ORDER_WITNESSES.items():
+        rows = [row for row in qualified['commands']
+                if row['argv'] == [probe['path'], mode, *images] and row['exit_status'] == 0 and
+                row['stdout'].strip() == witness]
+        traced = mode != 'duplicate'
+        expected_loaded = [loaded_images[runtime_image], *images[:-1]]
+        if len(rows) != 1 or (traced and (not rows[0].get('dyld_print_libraries') or
+                not all(sdk_arc.recorded_library(rows[0]['stderr'], Path(image)) for image in expected_loaded))):
+            raise ValueError(f'Darwin SDK omitted installed independent registry execution: {mode}')
     for family, sources, witness, flags in (
             ('typed-method', TYPED_METHOD_SOURCES, TYPED_METHOD_WITNESS, set()),
             ('managed-layout', MANAGED_LAYOUT_SOURCES, MANAGED_LAYOUT_WITNESS, set()),

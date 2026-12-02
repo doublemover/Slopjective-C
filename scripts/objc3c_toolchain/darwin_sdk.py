@@ -27,6 +27,7 @@ from .darwin_registration import (
     TYPED_METHOD_SOURCES, TYPED_METHOD_WITNESS, late_registration_imports, libcxx_header_tree, xcode_cxx_headers,
 )
 from . import darwin_sdk_arc as arc_consumer
+from . import darwin_sdk_cmake as cmake_consumer
 from . import darwin_sdk_driver as installed_driver
 from . import darwin_sdk_portable_services as portable_services
 from . import darwin_sdk_sanitizers as sanitizers
@@ -45,9 +46,18 @@ DRIVER = 'bin/objc3c'
 LIBRARY = 'libobjc3darwin'
 SYSTEM = '/usr/lib/libSystem.B.dylib'
 DEMO = 'share/objc3c/examples/registration'
+REGISTRY_ORDER_SOURCES = ('registry_order_api.h', 'registry_order_target.m', 'registry_order_category.m',
+                          'registry_order_protocol.m', 'registry_order_probe.c')
+REGISTRY_ORDER_IMAGES = ('libregistry-target.dylib', 'libregistry-category.dylib',
+                         'libregistry-protocol.dylib', 'libregistry-conflict.dylib')
+REGISTRY_ORDER_WITNESSES = {
+    'category-first': 'Darwin registry category first: PASS',
+    'target-first': 'Darwin registry target first: PASS',
+    'duplicate': 'Darwin registry cross-image duplicate rejected: PASS',
+}
 DEMO_FILES = ('api.h', 'provider.m', 'main.m', 'late.m', 'late_api.h', 'late_parent.m', *arc_consumer.SOURCES,
               *TYPED_METHOD_SOURCES, *MANAGED_LAYOUT_SOURCES, *BLOCK_SOURCES,
-              *TYPED_ERROR_SOURCES, *CARRIER_DISPATCH_SOURCES)
+              *TYPED_ERROR_SOURCES, *CARRIER_DISPATCH_SOURCES, *REGISTRY_ORDER_SOURCES)
 API_HEADER = 'include/objc3_darwin.h'
 WITNESS = REGISTRATION_WITNESS
 MAX_ENTRIES = 10000
@@ -263,6 +273,8 @@ def _validate_manifest(data, host):
     if task_services.KEY in data:
         required.update(task_services.manifest_files(data))
     files = {name for name, row in data['files'].items() if row['kind'] == 'file'}
+    if files & cmake_consumer.PAYLOAD.keys():
+        required.update(cmake_consumer.PAYLOAD)
     if not required <= files or any(not name.startswith(resource + '/include/') for name in files - required):
         raise ValueError('the Darwin SDK payload inventory differs from the experimental profile')
     return resource
@@ -397,6 +409,8 @@ def package_registration(clang: Path, llvm_source: Path, bootstrap_report: Path,
             _copied_file(_checked_file(fixture, registration['fixtures'][name]), prefix / DEMO / name)
             _checked_file(prefix / DEMO / name, registration['fixtures'][name])
         _copied_file(_checked_file(RUNTIME_HEADER, registration['runtime_header_sha256']), prefix / API_HEADER)
+        for relative, fixture in cmake_consumer.PAYLOAD.items():
+            _copied_file(fixture, prefix / relative)
         for project in ('llvm', 'clang', 'compiler-rt'):
             relative = f'{project}/LICENSE.TXT'
             source_license = _checked_file(llvm_source / relative, compiler_seal['files'][relative]['sha256'])
@@ -621,6 +635,36 @@ def relocated_clang_arguments(prefix: Path, sdk_path: Path, resource: Path) -> l
             '-isysroot', sdk_path, '-resource-dir', resource, '-I', prefix / 'include']
 
 
+def _qualify_registry_order(native, defaults, objc, link, project, source, runtime, rpath, host, commands):
+    artifacts = {}
+    images = [project / name for name in REGISTRY_ORDER_IMAGES]
+    otool = host['tools']['otool']['path']
+    dependencies = [SYSTEM, '@rpath/' + runtime.name]
+    warnings = ['-Wall', '-Wextra', '-Werror']
+    for image, unit in zip(images, ('target', 'category', 'protocol', 'category'), strict=True):
+        obj = image.with_suffix('.o')
+        mode = ['-DDARWIN_REGISTRY_DUPLICATE'] if image == images[-1] else []
+        native(*objc, *warnings, *mode, '-c', source / ('registry_order_' + unit + '.m'), '-o', obj)
+        identifier = '@rpath/' + image.name
+        native(*link, '-dynamiclib', obj, runtime, '-Wl,-install_name,' + identifier,
+               '-Wl,-rpath,' + rpath, '-o', image)
+        artifacts[image.name] = verify_macho(image, 'dynamic_library')
+        artifacts[image.name]['load_paths'] = _load_paths(otool, image, [*dependencies, identifier], commands)
+    probe = project / 'registry-order'
+    obj = probe.with_suffix('.o')
+    native(*defaults, '-std=c17', *warnings, '-UNDEBUG', '-c', source / 'registry_order_probe.c', '-o', obj)
+    native(*link, obj, runtime, '-Wl,-rpath,' + rpath, '-o', probe)
+    artifacts[probe.name] = verify_macho(probe, 'executable')
+    artifacts[probe.name]['load_paths'] = _load_paths(otool, probe, dependencies, commands)
+    for mode, expected in REGISTRY_ORDER_WITNESSES.items():
+        if native(probe, mode, *images, trace_libraries=(mode != 'duplicate')) != expected:
+            raise ValueError(f'installed independent Darwin registry witness failed: {mode}')
+        if mode != 'duplicate':
+            for image in (runtime, *images[:-1]):
+                arc_consumer.loaded_library(commands[-1]['stderr'], image, str(image))
+    return artifacts
+
+
 def qualify(archive: Path, expected_sha256: str, output: Path) -> dict:
     from . import darwin_sdk_debug
 
@@ -701,6 +745,8 @@ def qualify(archive: Path, expected_sha256: str, output: Path) -> dict:
         }
         report['late_registration_imports'] = late_registration_imports(
             lambda *args, label: native(*args), {name: project / name for name in LATE_REGISTRATION_IMPORTS})
+        reports.update(_qualify_registry_order(native, defaults, objc, link, project, prefix / DEMO,
+                                               runtime, rpath, host, commands))
         for family, sources, witness, flags in (
                 ('typed-method', TYPED_METHOD_SOURCES, TYPED_METHOD_WITNESS, []),
                 ('managed-layout', MANAGED_LAYOUT_SOURCES, MANAGED_LAYOUT_WITNESS, []),
@@ -724,6 +770,8 @@ def qualify(archive: Path, expected_sha256: str, output: Path) -> dict:
                 raise ValueError(f'installed Darwin {family} witness failed')
             reports[family]['loaded_runtime'] = arc_consumer.loaded_runtime(commands[-1]['stderr'], runtime)
         report['arc'] = arc_consumer.qualify_consumer(prefix, manifest, host, output / arc_consumer.DIRECTORY, commands)
+        report['cmake_project'] = cmake_consumer.qualify(
+            prefix, manifest, host, output / cmake_consumer.DIRECTORY, commands)
         if portable_services.KEY in manifest:
             report[portable_services.KEY] = portable_services.qualify_consumer(
                 prefix, manifest, host, output / portable_services.DIRECTORY, commands)
