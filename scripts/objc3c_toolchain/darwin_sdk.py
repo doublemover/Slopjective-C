@@ -21,9 +21,10 @@ from . import darwin_compiler_cache
 from .darwin_bootstrap import DEPLOYMENT_TARGET, HOST_PAIRS, ROOT, SDK_VERSION, XCODE, require_apple_silicon, verify_macho
 from .darwin_registration import (
     BLOCK_SOURCES, BLOCK_WITNESS, CARRIER_DISPATCH_SOURCES, CARRIER_DISPATCH_WITNESS,
+    LATE_REGISTRATION_IMPORTS, LATE_REGISTRATION_WITNESS,
     MANAGED_LAYOUT_SOURCES, MANAGED_LAYOUT_WITNESS,
-    RUNTIME_HEADER, TYPED_ERROR_SOURCES, TYPED_ERROR_WITNESS, TYPED_METHOD_SOURCES, TYPED_METHOD_WITNESS,
-    libcxx_header_tree, xcode_cxx_headers,
+    REGISTRATION_WITNESS, RUNTIME_HEADER, TYPED_ERROR_SOURCES, TYPED_ERROR_WITNESS,
+    TYPED_METHOD_SOURCES, TYPED_METHOD_WITNESS, late_registration_imports, libcxx_header_tree, xcode_cxx_headers,
 )
 from . import darwin_sdk_arc as arc_consumer
 from . import darwin_sdk_driver as installed_driver
@@ -48,7 +49,7 @@ DEMO_FILES = ('api.h', 'provider.m', 'main.m', 'late.m', 'late_api.h', 'late_par
               *TYPED_METHOD_SOURCES, *MANAGED_LAYOUT_SOURCES, *BLOCK_SOURCES,
               *TYPED_ERROR_SOURCES, *CARRIER_DISPATCH_SOURCES)
 API_HEADER = 'include/objc3_darwin.h'
-WITNESS = 'owned Objective-C 3 Darwin registration: PASS\nowned Objective-C 3 Darwin instances: PASS'
+WITNESS = REGISTRATION_WITNESS
 MAX_ENTRIES = 10000
 MAX_PAYLOAD_BYTES = 1024 ** 3
 HEX_SHA = re.compile(r'[a-f0-9]{64}')
@@ -692,8 +693,11 @@ def qualify(archive: Path, expected_sha256: str, output: Path) -> dict:
                 reports[name]['deployment'] = _deployment(host['tools']['otool']['path'], artifact, commands,
                                                            sdk_version=host['sdk_version'])
         reports['debug'] = verify_macho(debug_file, 'debug_info')
-        if native(project / 'static') != WITNESS or native(project / 'dynamic', project / 'liblate.dylib') != WITNESS:
+        if (native(project / 'static') != WITNESS or
+                native(project / 'dynamic', project / 'liblate.dylib') != LATE_REGISTRATION_WITNESS):
             raise ValueError('cold relocated compiler/runtime witness failed')
+        report['late_registration_imports'] = late_registration_imports(
+            lambda *args, label: native(*args), {name: project / name for name in LATE_REGISTRATION_IMPORTS})
         for family, sources, witness, flags in (
                 ('typed-method', TYPED_METHOD_SOURCES, TYPED_METHOD_WITNESS, []),
                 ('managed-layout', MANAGED_LAYOUT_SOURCES, MANAGED_LAYOUT_WITNESS, []),

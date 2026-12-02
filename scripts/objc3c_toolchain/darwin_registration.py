@@ -39,6 +39,13 @@ PORTABLE_HEADERS = (
 TYPED_METHOD_WITNESS = 'owned Objective-C 3 Darwin typed methods: PASS'
 TYPED_METHOD_SOURCES = ('typed_method_api.h', 'typed_method_base.m', 'typed_method_child.m', 'typed_method_main.m')
 MANAGED_LAYOUT_WITNESS = 'owned Objective-C 3 Darwin managed layout: PASS'
+REGISTRATION_WITNESS = 'owned Objective-C 3 Darwin registration: PASS\nowned Objective-C 3 Darwin instances: PASS'
+LATE_REGISTRATION_WITNESS = REGISTRATION_WITNESS + '\nowned Objective-C 3 Darwin runtime protocols and categories: PASS'
+LATE_REGISTRATION_IMPORTS = {
+    'dynamic': {'objc3_darwin_protocol_v1', 'objc3_darwin_protocol_name_v1', 'objc3_darwin_class_conforms_v1'},
+    'liblate.dylib': {'objc3_darwin_register_records_v1', 'objc3_darwin_protocol_v1'},
+    'liblate-parent.dylib': {'objc3_darwin_register_records_v1'},
+}
 MANAGED_LAYOUT_SOURCES = ('managed_layout_api.h', 'managed_layout_base.m', 'managed_layout_child.m', 'managed_layout_main.m')
 MANAGED_LAYOUT_IMPORTS = {
     'lib/libmanaged-layout-child.dylib': {'objc3_darwin_super_dealloc_v1', 'objc3_darwin_arc_store_strong_v1'},
@@ -556,9 +563,14 @@ def _exercise(run, clang: Path, llvm_root: Path, sdk: str, linker: str, output: 
         if sorted(dependencies) != sorted([*library_paths, '/usr/lib/libSystem.B.dylib']):
             raise ValueError(f'unexpected owned-runtime link dependencies of {path}: {dependencies}')
         artifacts[relative]['load_paths'] = dependencies
-    expected = 'owned Objective-C 3 Darwin registration: PASS\nowned Objective-C 3 Darwin instances: PASS'
-    if run(layout / 'bin/static') != expected or run(layout / 'bin/dynamic', layout / 'lib/liblate.dylib') != expected:
+    if (run(layout / 'bin/static') != REGISTRATION_WITNESS or
+            run(layout / 'bin/dynamic', layout / 'lib/liblate.dylib') != LATE_REGISTRATION_WITNESS):
         raise ValueError('the registered native consumers did not return the runtime success witness')
+    report['late_registration_imports'] = late_registration_imports(run, {
+        'dynamic': layout / 'bin/dynamic',
+        'liblate.dylib': layout / 'lib/liblate.dylib',
+        'liblate-parent.dylib': layout / 'lib/liblate-parent.dylib',
+    })
     for family, witness in hierarchy_witnesses.items():
         for route in ('static', 'dynamic'):
             label = f'{family}-{route}'
@@ -676,6 +688,15 @@ def _owned_objc_imports(run, path: Path, label: str) -> list[str]:
            for name in names):
         raise ValueError(f'Darwin artifact has a foreign Objective-C runtime import: {path}')
     return names
+
+
+def late_registration_imports(run, images: dict[str, Path]) -> dict[str, list[str]]:
+    imports = {}
+    for name, required in LATE_REGISTRATION_IMPORTS.items():
+        imports[name] = _owned_objc_imports(run, images[name], name + '-registry-imports')
+        if not required <= set(imports[name]):
+            raise ValueError(f'Darwin late registration omitted owned protocol/category imports: {name}')
+    return imports
 
 
 def _exercise_arc(run, defaults, runtime_flag: str, link, stages: Path,

@@ -196,6 +196,23 @@ def test_portable_services_link_current_sources_and_run_after_relocation(monkeyp
 
 
 @pytest.mark.skipif(sys.platform != 'linux' or not shutil.which('cc'), reason='LP64 C registry control uses Linux cc')
+def test_owned_protocol_category_registration(tmp_path):
+    binary = tmp_path / 'protocol-category'
+    subprocess.run(['cc', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread', '-I',
+                    darwin_registration.RUNTIME.parent, darwin_registration.FIXTURES / 'protocol_category.c',
+                    '-o', binary], check=True)
+    subprocess.run([binary], check=True)
+    for argument, diagnostic in (
+        ('protocol', 'conflicting protocol definition'),
+        ('category', 'duplicate category name on a class'),
+        ('selector', 'duplicate category selector on a class'),
+    ):
+        result = subprocess.run([binary, argument], capture_output=True, text=True)
+        assert result.returncode == -signal.SIGABRT
+        assert diagnostic in result.stderr
+
+
+@pytest.mark.skipif(sys.platform != 'linux' or not shutil.which('cc'), reason='LP64 C registry control uses Linux cc')
 def test_owned_registry_lookup_and_negative_metadata_controls(tmp_path):
     harness = tmp_path / 'harness.c'
     harness.write_text('''

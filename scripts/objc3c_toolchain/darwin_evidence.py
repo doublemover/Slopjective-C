@@ -19,6 +19,7 @@ from .darwin_bootstrap import DEPLOYMENT_TARGET, ROOT, TOOLS, verify_macho
 from .darwin_registration import (
     BLOCK_CAPTURE_IMPORTS, BLOCK_SOURCES, BLOCK_WITNESS, CARRIER_DISPATCH_IMPORTS, CARRIER_DISPATCH_SOURCES,
     CARRIER_DISPATCH_WITNESS, CARRIER_METHOD_DIAGNOSTIC,
+    LATE_REGISTRATION_IMPORTS, LATE_REGISTRATION_WITNESS,
     MANAGED_LAYOUT_IMPORTS, MANAGED_LAYOUT_SOURCES, MANAGED_LAYOUT_WITNESS,
     NATIVE, PORTABLE_HEADERS, PORTABLE_SERVICES, RUNTIME, RUNTIME_HEADER,
     TYPED_ERROR_IMPORTS, TYPED_ERROR_SOURCES, TYPED_ERROR_WITNESS,
@@ -369,8 +370,21 @@ def registration(root: Path, first: dict, revision: str, *, require_arc: bool) -
             [cxx['hash_probe']['path'], 'stable-hash-input', 'stable-hash-input']):
         raise ValueError('Darwin registration omitted the native Xcode libc++ link and execution preflight')
     for name in ('bin/static', 'bin/dynamic'):
+        witness = WITNESS if name == 'bin/static' else LATE_REGISTRATION_WITNESS
         executable_witness(path, 'Relocated install/' + name, report['artifacts'][name],
-                           labels.get(Path(name).name, []), WITNESS)
+                           labels.get(Path(name).name, []), witness)
+    for name, required in LATE_REGISTRATION_IMPORTS.items():
+        relative = 'bin/dynamic' if name == 'dynamic' else 'lib/' + name
+        artifact = report['artifacts'][relative]
+        require_macho(path, 'Relocated install/' + relative, artifact,
+                      'executable' if name == 'dynamic' else 'dynamic_library')
+        rows = labels.get(name + '-registry-imports', [])
+        if len(rows) != 1 or rows[0]['argv'] != ['/usr/bin/nm', '-u', '-j', artifact['path']]:
+            raise ValueError(f'Darwin registration omitted retained protocol/category imports: {name}')
+        log = retained(path, rows[0]['log'], allow_empty=True).read_text()
+        names = sorted({line.removeprefix('_') for line in log.splitlines()})
+        if names != report['late_registration_imports'].get(name) or not required <= set(names):
+            raise ValueError(f'Darwin registration protocol/category imports differ: {name}')
     if profile.get('inheritance') == 'stateless-super-v1':
         if not any(row.get('expected_diagnostic') for row in labels.get('missing-superclass-at-load', [])):
             raise ValueError('Darwin inheritance omitted the missing strong parent control')
@@ -718,10 +732,20 @@ def package(root: Path, runtime: dict, revision: str, *, require_sanitizers: boo
     ):
         require_macho(path, consumer + relative, qualified['artifacts'][name], kind)
     for name in ('static', 'dynamic'):
+        witness = WITNESS if name == 'static' else LATE_REGISTRATION_WITNESS
         if not any(row['argv'][0] == qualified['artifacts'][name]['path'] and
-                   row['exit_status'] == 0 and row['stdout'].strip() == WITNESS
+                   row['exit_status'] == 0 and row['stdout'].strip() == witness
                    for row in qualified['commands']):
             raise ValueError(f'Darwin SDK omitted cold native execution: {name}')
+    for name, required in LATE_REGISTRATION_IMPORTS.items():
+        artifact = qualified['artifacts'][name]
+        rows = [row for row in qualified['commands']
+                if row['argv'] == ['/usr/bin/nm', '-u', '-j', artifact['path']] and row['exit_status'] == 0]
+        if len(rows) != 1:
+            raise ValueError(f'Darwin SDK omitted installed protocol/category imports: {name}')
+        names = sorted({line.removeprefix('_') for line in rows[0]['stdout'].splitlines()})
+        if names != qualified['late_registration_imports'].get(name) or not required <= set(names):
+            raise ValueError(f'Darwin SDK installed protocol/category imports differ: {name}')
     for family, sources, witness, flags in (
             ('typed-method', TYPED_METHOD_SOURCES, TYPED_METHOD_WITNESS, set()),
             ('managed-layout', MANAGED_LAYOUT_SOURCES, MANAGED_LAYOUT_WITNESS, set()),

@@ -100,10 +100,13 @@ fixtures and outputs. The
 native fixtures cover a stateless root class with Objective-C 3 `defer`, two
 live instances, same-named class and instance methods, a nil send and nested
 `self` dispatch. The provider's sibling class registers from the same archive
-member. A late-loaded dylib adds a class to the same runtime. The registry owns
-one dyld reference to each registered image for the process lifetime. The
-consumer exercises a live instance and saved method entry after closing and
-reopening its own reference. Both executables run after
+member. Late-loaded parent and child dylibs register in the same runtime. The
+registry owns one dyld reference to each registered image until process exit,
+including images that publish only protocols or categories. A child exposes
+its superclass once the parent's registration is published. The consumer keeps
+the same live child instance through repeated caller closes and reopens. It
+checks the child and parent addresses, invokes saved method entries from both
+images, and reads and writes the inherited ivar. Both executables run after
 moving the install tree. The `stateless-super-v1` fixture covers inherited
 class and instance selectors, the most-derived override, and explicit
 `super` sends. Its static link places child metadata before base metadata.
@@ -112,6 +115,29 @@ dylib. The controls check a missing runtime at link and load, the prior
 GNUstep driver guard, a subclass with an added ivar, a root bit-field,
 variadic methods, carrier arguments, Apple runtime linking, and a wrong
 architecture.
+
+The owned Mach-O initializer can publish a class, protocol and category batch.
+Protocol lookup returns the first canonical record. Repeated definitions with
+matching adoption and method tables share its identity. Conflicting definitions
+are rejected. Class conformance walks the registered class ancestry, category
+adoptions and protocol inheritance. Category records attach by registered class
+name, even when the target class publishes later. A category method takes
+precedence over a class method at that level of the hierarchy. Category names
+must be unique per target. Competing category methods with the same selector
+and type encoding are rejected separately for instance and class dispatch.
+The admitted source surface covers named method-only categories and protocols
+with method declarations. It uses the existing typed dispatch and lifecycle
+rules.
+
+The installed late-load witness compares the parent and child protocol and
+category addresses with their Mach-O owners. The child image's `@protocol`
+lookup returns the parent's canonical definition after duplicate registration.
+Both the installed consumer and the plugin resolve the same owned runtime.
+The receipt binds the native result and exact `nm` imports from the consumer,
+child dylib and parent dylib. The Linux C control exercises category-before-class
+registration, selector precedence, conformance, duplicate rejection and ARC
+ownership of canonical protocol references. Native Apple Silicon qualification
+of the expanded witness is pending.
 
 The one- and two-argument fixtures use separate parent and child dylibs. Class
 and instance overrides pass signed arguments through `super`. The two-argument
@@ -213,8 +239,7 @@ retargeted to x86-64 Linux and linked to the owned C runtime under ASan and
 UBSan.
 
 Both hosted rows have experimental native execution receipts. The receipts
-carry `support_truth: false`. Loaded experimental libraries must remain
-resident for the lifetime of their registered class records.
+carry `support_truth: false` and predate the expanded late-load witness.
 
 The first hosted runtime build reached `clang-tblgen` and failed at link.
 The compiler used upstream LLVM's bundled libc++ headers, which requested

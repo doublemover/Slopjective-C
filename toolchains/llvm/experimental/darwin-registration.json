@@ -5,6 +5,6 @@
   "compiler_runtime_flag": "-fobjc-runtime=gnustep-2.99",
   "runtime_abi": "objc3-darwin-registration-v1",
   "inheritance": "stateless-super-v1",
-  "patch_sha256": "d77830b4c16151ea4f925fbb6f43c60c8ea65b561c7e50c6da7c3b92a1d1393d",
+  "patch_sha256": "47d6645977c4b234e49108d0d98172954e9a1ff63a0b82f8f93279cbd74e42ac",
   "layout": "fixed-root-int-v1"
 }

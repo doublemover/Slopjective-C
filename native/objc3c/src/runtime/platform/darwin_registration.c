@@ -60,6 +60,39 @@ struct method_list {
   struct method_record methods[];
 };
 
+struct protocol_list {
+  const struct protocol_list *next;
+  size_t count;
+  const struct protocol_record *protocols[];
+};
+
+struct protocol_method_record {
+  const struct selector_record *selector;
+  const char *extended_type;
+};
+
+struct protocol_method_list {
+  int count;
+  int stride;
+  struct protocol_method_record methods[];
+};
+
+struct protocol_record {
+  const void *abi;
+  const char *name;
+  const struct protocol_list *parents;
+  /* Required instance/class methods, then optional instance/class methods. */
+  const struct protocol_method_list *methods[4];
+};
+
+struct category_record {
+  const char *name;
+  const char *class_name;
+  const struct method_list *instance_methods;
+  const struct method_list *class_methods;
+  const struct protocol_list *protocols;
+};
+
 /* The GNUstep-v2 metadata prefix emitted by the pinned compiler. */
 struct class_record {
   const struct class_record *isa;
@@ -70,6 +103,12 @@ struct class_record {
   long instance_size;
   const struct ivar_list *ivars;
   const struct method_list *methods;
+  const void *dispatch_table;
+  method_address cxx_construct;
+  method_address cxx_destruct;
+  const struct class_record *subclasses;
+  const struct class_record *siblings;
+  const struct protocol_list *protocols;
 };
 
 struct registered_class {
@@ -118,6 +157,12 @@ struct super_record {
 _Static_assert(offsetof(struct class_record, methods) == 56, "arm64 class ABI");
 _Static_assert(offsetof(struct method_list, methods) == 24, "arm64 method list ABI");
 _Static_assert(sizeof(struct method_record) == 24, "arm64 method ABI");
+_Static_assert(offsetof(struct class_record, protocols) == 104, "arm64 class adoption ABI");
+_Static_assert(offsetof(struct protocol_list, protocols) == 16, "arm64 protocol list ABI");
+_Static_assert(offsetof(struct protocol_record, methods) == 24, "arm64 protocol ABI");
+_Static_assert(offsetof(struct protocol_method_list, methods) == 8, "arm64 protocol method list ABI");
+_Static_assert(sizeof(struct protocol_method_record) == 16, "arm64 protocol method ABI");
+_Static_assert(offsetof(struct category_record, protocols) == 32, "arm64 category ABI");
 _Static_assert(sizeof(int) == 4, "arm64 signed int dispatch ABI");
 _Static_assert(offsetof(struct fixed_root_object, value) == 8, "arm64 fixed ivar ABI");
 _Static_assert(sizeof(struct fixed_root_object) == 16, "arm64 fixed instance ABI");
@@ -131,6 +176,10 @@ _Static_assert(sizeof(struct super_record) == 16, "arm64 super dispatch ABI");
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct registered_class *registry;
 static size_t class_count;
+static const struct protocol_record **protocols;
+static size_t protocol_count;
+static const struct category_record **categories;
+static size_t category_count;
 static struct instance_record *instances;
 static _Thread_local struct autorelease_pool *current_pool;
 
@@ -174,6 +223,25 @@ static const struct class_record *find_class(const char *name) {
     if (strcmp(registry[i].metadata->name, name) == 0)
       return registry[i].metadata;
   return NULL;
+}
+
+static const struct protocol_record *find_protocol(const char *name) {
+  for (size_t i = 0; i < protocol_count; ++i)
+    if (strcmp(protocols[i]->name, name) == 0)
+      return protocols[i];
+  return NULL;
+}
+
+static int protocol_is_registered(const void *protocol) {
+  for (size_t i = 0; i < protocol_count; ++i)
+    if (protocols[i] == protocol)
+      return 1;
+  return 0;
+}
+
+static int same_selector(const struct selector_record *left,
+                         const struct selector_record *right) {
+  return strcmp(left->name, right->name) == 0 && strcmp(left->type, right->type) == 0;
 }
 
 static const char int_method_encoding[] = "i16@0:8";
@@ -276,6 +344,10 @@ static int class_is_registered(const void *cls) {
   return find_registration(cls) != NULL;
 }
 
+static int is_immortal(const void *object) {
+  return class_is_registered(object) || protocol_is_registered(object);
+}
+
 /* Constructors may run child-first. Resolve offsets root-first on first use
  * so a separately compiled child includes all of its parent's private fields. */
 static size_t check_class_lineage(const struct class_record *cls) {
@@ -332,11 +404,101 @@ static const struct method_record *find_method(const struct method_list *list,
                                                const struct selector_record *selector) {
   for (int i = 0; list && i < list->count; ++i) {
     const struct method_record *method = &list->methods[i];
-    if (strcmp(method->selector->name, selector->name) == 0 &&
-        strcmp(method->selector->type, selector->type) == 0)
+    if (same_selector(method->selector, selector))
       return method;
   }
   return NULL;
+}
+
+static size_t protocol_list_size(const struct protocol_list *list) {
+  return list ? list->count : 0;
+}
+
+static void check_protocol_list(const struct protocol_list *list) {
+  if (list && list->next)
+    registration_error("invalid protocol adoption list");
+  for (size_t i = 0; i < protocol_list_size(list); ++i) {
+    const struct protocol_record *protocol = list->protocols[i];
+    if (!protocol || !protocol->name || !*protocol->name)
+      registration_error("invalid adopted protocol");
+  }
+}
+
+static void check_protocol(const struct protocol_record *protocol) {
+  if (!protocol || (uintptr_t)protocol->abi != 4 || !protocol->name || !*protocol->name)
+    registration_error("invalid protocol record");
+  check_protocol_list(protocol->parents);
+  for (size_t i = 0; i < 4; ++i) {
+    const struct protocol_method_list *list = protocol->methods[i];
+    if (!list)
+      continue;
+    if (list->count < 0 || list->stride != sizeof(struct protocol_method_record))
+      registration_error("invalid protocol method list");
+    for (int j = 0; j < list->count; ++j) {
+      const struct protocol_method_record *method = &list->methods[j];
+      if (!method->selector || !method->selector->name || !*method->selector->name ||
+          !method->selector->type || !*method->selector->type ||
+          !method->extended_type || !*method->extended_type)
+        registration_error("invalid protocol method");
+    }
+  }
+}
+
+static int same_protocol_definition(const struct protocol_record *left,
+                                    const struct protocol_record *right) {
+  if (protocol_list_size(left->parents) != protocol_list_size(right->parents))
+    return 0;
+  for (size_t i = 0; i < protocol_list_size(left->parents); ++i)
+    if (strcmp(left->parents->protocols[i]->name, right->parents->protocols[i]->name))
+      return 0;
+  for (size_t i = 0; i < 4; ++i) {
+    const struct protocol_method_list *a = left->methods[i], *b = right->methods[i];
+    int count = a ? a->count : 0;
+    if (count != (b ? b->count : 0))
+      return 0;
+    for (int j = 0; j < count; ++j)
+      if (!same_selector(a->methods[j].selector, b->methods[j].selector) ||
+          strcmp(a->methods[j].extended_type, b->methods[j].extended_type))
+        return 0;
+  }
+  return 1;
+}
+
+static void check_category_methods(const struct method_list *list) {
+  check_method_list(list);
+  for (int i = 0; list && i < list->count; ++i) {
+    const char *name = list->methods[i].selector->name;
+    if (name[0] == '.' || !strcmp(name, "load") || !strcmp(name, "initialize") ||
+        !strcmp(name, "dealloc") || !strcmp(name, "retain") || !strcmp(name, "release") ||
+        !strcmp(name, "autorelease") || !strcmp(name, "retainCount"))
+      registration_error("invalid category lifecycle method");
+  }
+}
+
+static int methods_overlap(const struct method_list *left, const struct method_list *right) {
+  for (int i = 0; left && i < left->count; ++i)
+    if (find_method(right, left->methods[i].selector))
+      return 1;
+  return 0;
+}
+
+static void check_category(const struct category_record *category) {
+  if (!category || !category->name || !*category->name ||
+      !category->class_name || !*category->class_name)
+    registration_error("invalid category record");
+  check_category_methods(category->instance_methods);
+  check_category_methods(category->class_methods);
+  check_protocol_list(category->protocols);
+  for (size_t i = 0; i < category_count; ++i) {
+    const struct category_record *other = categories[i];
+    if (strcmp(other->class_name, category->class_name))
+      continue;
+    if (!strcmp(other->name, category->name))
+      registration_error("duplicate category name on a class");
+    if (methods_overlap(other->instance_methods, category->instance_methods) ||
+        methods_overlap(other->class_methods, category->class_methods))
+      registration_error("duplicate category selector on a class");
+  }
 }
 
 #if defined(__APPLE__) && defined(__MACH__)
@@ -389,19 +551,32 @@ static void release_redundant_image(struct registered_image *image) {
   free(image);
 }
 
+static void check_method_image(const struct registered_image *image,
+                               const struct method_list *list) {
+  if (!list)
+    return;
+  require_image_address(image, list);
+  check_method_list(list);
+  for (int i = 0; i < list->count; ++i)
+    require_image_address(image, (const void *)list->methods[i].implementation);
+}
+
+static void check_protocol_list_image(const struct registered_image *image,
+                                      const struct protocol_list *list) {
+  if (!list)
+    return;
+  require_image_address(image, list);
+  for (size_t i = 0; i < list->count; ++i)
+    require_image_address(image, list->protocols[i]);
+}
+
 static void check_class_image(const struct registered_image *image,
                               const struct class_record *cls) {
   require_image_address(image, cls);
   require_image_address(image, cls->isa);
-  const struct method_list *lists[] = {cls->methods, cls->isa->methods};
-  for (size_t i = 0; i < sizeof(lists) / sizeof(*lists); ++i) {
-    if (!lists[i])
-      continue;
-    require_image_address(image, lists[i]);
-    check_method_list(lists[i]);
-    for (int j = 0; j < lists[i]->count; ++j)
-      require_image_address(image, (const void *)lists[i]->methods[j].implementation);
-  }
+  check_method_image(image, cls->methods);
+  check_method_image(image, cls->isa->methods);
+  check_protocol_list_image(image, cls->protocols);
   if (cls->ivars) {
     require_image_address(image, cls->ivars);
     if (cls->ivars->count <= 0 || cls->ivars->stride != sizeof(struct ivar_record))
@@ -410,29 +585,91 @@ static void check_class_image(const struct registered_image *image,
       require_image_address(image, cls->ivars->ivars[i].offset);
   }
 }
+
+static void check_protocol_image(const struct registered_image *image,
+                                 const struct protocol_record *protocol) {
+  require_image_address(image, protocol);
+  check_protocol_list_image(image, protocol->parents);
+  for (size_t i = 0; i < 4; ++i)
+    if (protocol->methods[i])
+      require_image_address(image, protocol->methods[i]);
+}
+
+static void check_category_image(const struct registered_image *image,
+                                 const struct category_record *category) {
+  require_image_address(image, category);
+  check_method_image(image, category->instance_methods);
+  check_method_image(image, category->class_methods);
+  check_protocol_list_image(image, category->protocols);
+}
 #endif
 
-void objc3_darwin_register_v1(const struct class_record *const *classes, size_t count) {
-  if (!classes || !count || count > SIZE_MAX / sizeof(*registry))
-    registration_error("invalid class registration batch");
+static void *grow_registry(void *table, size_t size, size_t incoming, size_t stride) {
+  if (!incoming)
+    return table;
+  if (incoming > SIZE_MAX / stride - size)
+    registration_error("invalid registration batch size");
+  void *updated = realloc(table, (size + incoming) * stride);
+  if (!updated)
+    registration_error("registration table allocation failed");
+  return updated;
+}
+
+void objc3_darwin_register_records_v1(
+    const struct class_record *const *classes, size_t classes_count,
+    const struct protocol_record *const *protocol_records, size_t protocols_count,
+    const struct category_record *const *category_records, size_t categories_count) {
+  if ((!classes_count && !protocols_count && !categories_count) ||
+      (classes_count && !classes) || (protocols_count && !protocol_records) ||
+      (categories_count && !category_records) ||
+      classes_count > SIZE_MAX / sizeof(*registry) ||
+      protocols_count > SIZE_MAX / sizeof(*protocols) ||
+      categories_count > SIZE_MAX / sizeof(*categories))
+    registration_error("invalid registration batch");
 #if defined(__APPLE__) && defined(__MACH__)
-  struct registered_image *image = retain_registration_image(classes);
-  for (size_t i = 0; i < count; ++i)
-    check_class_image(image, classes[i]);
+  const void *anchor = classes_count ? (const void *)classes :
+      protocols_count ? (const void *)protocol_records : (const void *)category_records;
+  struct registered_image *image = retain_registration_image(anchor);
+  if (classes_count) {
+    require_image_address(image, classes);
+    for (size_t i = 0; i < classes_count; ++i)
+      check_class_image(image, classes[i]);
+  }
+  if (protocols_count) {
+    require_image_address(image, protocol_records);
+    for (size_t i = 0; i < protocols_count; ++i)
+      check_protocol_image(image, protocol_records[i]);
+  }
+  if (categories_count) {
+    require_image_address(image, category_records);
+    for (size_t i = 0; i < categories_count; ++i)
+      check_category_image(image, category_records[i]);
+  }
 #endif
   pthread_mutex_lock(&registry_lock);
-  if (count > (SIZE_MAX / sizeof(*registry)) - class_count)
-    registration_error("invalid class registration batch");
-  struct registered_class *updated = realloc(registry, (class_count + count) * sizeof(*registry));
-  if (!updated)
-    registration_error("class registry allocation failed");
-  registry = updated;
-  for (size_t i = 0; i < count; ++i) {
+  registry = grow_registry(registry, class_count, classes_count, sizeof(*registry));
+  protocols = grow_registry(protocols, protocol_count, protocols_count, sizeof(*protocols));
+  categories = grow_registry(categories, category_count, categories_count, sizeof(*categories));
+  for (size_t i = 0; i < protocols_count; ++i) {
+    const struct protocol_record *protocol = protocol_records[i];
+    check_protocol(protocol);
+    const struct protocol_record *existing = find_protocol(protocol->name);
+    if (!existing)
+      protocols[protocol_count++] = protocol;
+    else if (!same_protocol_definition(existing, protocol))
+      registration_error("conflicting protocol definition");
+  }
+  for (size_t i = 0; i < classes_count; ++i) {
     size_t alignment = check_class(classes[i]);
+    check_protocol_list(classes[i]->protocols);
     if (find_class(classes[i]->name))
       registration_error("duplicate class name");
     registry[class_count++] =
         (struct registered_class){.metadata = classes[i], .own_alignment = alignment};
+  }
+  for (size_t i = 0; i < categories_count; ++i) {
+    check_category(category_records[i]);
+    categories[category_count++] = category_records[i];
   }
 #if defined(__APPLE__) && defined(__MACH__)
   image = publish_registration_image(image);
@@ -441,6 +678,72 @@ void objc3_darwin_register_v1(const struct class_record *const *classes, size_t 
 #if defined(__APPLE__) && defined(__MACH__)
   release_redundant_image(image);
 #endif
+}
+
+void objc3_darwin_register_v1(const struct class_record *const *classes, size_t count) {
+  objc3_darwin_register_records_v1(classes, count, NULL, 0, NULL, 0);
+}
+
+const struct protocol_record *objc3_darwin_protocol_v1(const char *name) {
+  pthread_mutex_lock(&registry_lock);
+  const struct protocol_record *protocol = name ? find_protocol(name) : NULL;
+  pthread_mutex_unlock(&registry_lock);
+  return protocol;
+}
+
+const char *objc3_darwin_protocol_name_v1(const struct protocol_record *protocol) {
+  pthread_mutex_lock(&registry_lock);
+  const char *name = protocol_is_registered(protocol) ? protocol->name : NULL;
+  pthread_mutex_unlock(&registry_lock);
+  return name;
+}
+
+struct protocol_search {
+  const struct protocol_record **queue;
+  size_t count;
+};
+
+static void enqueue_protocols(struct protocol_search *search, const struct protocol_list *list) {
+  for (size_t i = 0; i < protocol_list_size(list); ++i) {
+    const struct protocol_record *protocol = find_protocol(list->protocols[i]->name);
+    if (!protocol)
+      continue;
+    size_t seen = 0;
+    while (seen < search->count && search->queue[seen] != protocol)
+      ++seen;
+    if (seen == search->count)
+      search->queue[search->count++] = protocol;
+  }
+}
+
+int objc3_darwin_class_conforms_v1(const struct class_record *cls,
+                                  const struct protocol_record *target) {
+  pthread_mutex_lock(&registry_lock);
+  if (!class_is_registered(cls) || !protocol_is_registered(target)) {
+    pthread_mutex_unlock(&registry_lock);
+    return 0;
+  }
+  struct protocol_search search = {malloc(protocol_count * sizeof(*search.queue)), 0};
+  if (!search.queue)
+    registration_error("protocol conformance allocation failed");
+  for (size_t depth = 0; class_is_registered(cls) && depth < class_count;
+       ++depth, cls = cls->superclass) {
+    enqueue_protocols(&search, cls->protocols);
+    for (size_t i = 0; i < category_count; ++i)
+      if (!strcmp(categories[i]->class_name, cls->name))
+        enqueue_protocols(&search, categories[i]->protocols);
+  }
+  int conforms = 0;
+  for (size_t i = 0; i < search.count; ++i) {
+    if (search.queue[i] == target) {
+      conforms = 1;
+      break;
+    }
+    enqueue_protocols(&search, search.queue[i]->parents);
+  }
+  pthread_mutex_unlock(&registry_lock);
+  free(search.queue);
+  return conforms;
 }
 
 const struct class_record *objc3_darwin_class_v1(const char *name) {
@@ -571,7 +874,7 @@ void objc3_darwin_deallocate_v1(void *receiver) {
 }
 
 static int retain_locked(void *object) {
-  if (!object || class_is_registered(object))
+  if (!object || is_immortal(object))
     return 1;
   struct instance_record *instance = *find_instance(object);
   if (!instance)
@@ -599,7 +902,7 @@ void objc3_darwin_arc_release_v1(void *object) {
   if (!object)
     return;
   pthread_mutex_lock(&registry_lock);
-  if (!class_is_registered(object)) {
+  if (!is_immortal(object)) {
     struct instance_record **link = find_instance(object);
     if (!*link) {
       pthread_mutex_unlock(&registry_lock);
@@ -637,7 +940,7 @@ static void check_weak_slot(void **address) {
 }
 
 static void register_weak_locked(void **address, void *object) {
-  if (object && !class_is_registered(object)) {
+  if (object && !is_immortal(object)) {
     struct instance_record *instance = *find_instance(object);
     if (!instance)
       registration_error("ARC weak initialization requires a live object");
@@ -656,7 +959,7 @@ static void register_weak_locked(void **address, void *object) {
 
 static void unregister_weak_locked(void **address) {
   void *object = *address;
-  if (!object || class_is_registered(object))
+  if (!object || is_immortal(object))
     return;
   struct instance_record *instance = *find_instance(object);
   if (!instance)
@@ -755,7 +1058,7 @@ void *objc3_darwin_arc_autorelease_v1(void *object) {
   if (!object)
     return NULL;
   pthread_mutex_lock(&registry_lock);
-  int immortal = class_is_registered(object);
+  int immortal = is_immortal(object);
   if (!immortal) {
     const struct instance_record *instance = *find_instance(object);
     if (instance && !instance->references)
@@ -812,6 +1115,20 @@ static int nil_two_int_args_method(const void *receiver, const struct selector_r
   return 0;
 }
 
+static const struct method_record *find_category_method(
+    const struct class_record *cls, const struct selector_record *selector, int class_send) {
+  for (size_t i = 0; i < category_count; ++i) {
+    const struct category_record *category = categories[i];
+    if (strcmp(category->class_name, cls->name))
+      continue;
+    const struct method_record *method = find_method(
+        class_send ? category->class_methods : category->instance_methods, selector);
+    if (method)
+      return method;
+  }
+  return NULL;
+}
+
 static method_address lookup(const void *receiver, const struct selector_record *selector,
                              const struct super_record *super, const char *encoding) {
   if (!receiver)
@@ -846,7 +1163,9 @@ static method_address lookup(const void *receiver, const struct selector_record 
 
   for (; dispatch_class; dispatch_class = dispatch_class->superclass) {
     const struct method_list *list = class_send ? dispatch_class->isa->methods : dispatch_class->methods;
-    const struct method_record *method = find_method(list, selector);
+    const struct method_record *method = find_category_method(dispatch_class, selector, class_send);
+    if (!method)
+      method = find_method(list, selector);
     if (method) {
       pthread_mutex_unlock(&registry_lock);
       return method->implementation;
