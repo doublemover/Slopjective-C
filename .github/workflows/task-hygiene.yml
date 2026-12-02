@@ -131,6 +131,7 @@ jobs:
           tests/tooling/test_module_names_collision_debugger_qualification.py
           tests/tooling/test_structured_runtime_qualification.py
           tests/tooling/test_structured_runtime_sanitizers.py
+          tests/tooling/test_runtime_instrumentation_profiles.py
           tests/tooling/test_task_coroutine_qualification.py
           tests/tooling/test_native_async_qualification.py
           tests/tooling/test_async_c_abi_qualification.py
