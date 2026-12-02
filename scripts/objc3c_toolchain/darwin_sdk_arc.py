@@ -31,14 +31,28 @@ REQUIRED_IMPORTS = {'objc3_darwin_allocate_v1', 'objc3_darwin_arc_release_v1',
                     'objc3_darwin_arc_load_weak_retained_v1', 'objc3_darwin_arc_pool_push_v1'}
 
 
-def loaded_library(transcript: str, library: Path, description: str) -> str:
+def traced_library_paths(transcript: str, name: str) -> list[Path]:
     paths = []
     for line in transcript.splitlines():
         entry = re.fullmatch(r'dyld\[\d+\]:\s+(?:<[^>]+>\s+)?(/.+)', line)
-        if entry and Path(entry[1]).name == library.name:
-            paths.append(Path(entry[1]).resolve(strict=True))
+        if entry and Path(entry[1]).name == name:
+            paths.append(Path(entry[1]))
+    return paths
+
+
+def recorded_library(transcript: str, library: Path) -> bool:
+    """Check a retained dyld trace whose paths belong to a different host."""
+    paths = [Path(os.path.normpath(path)) for path in traced_library_paths(transcript, library.name)]
+    accepted = {library}
+    if str(library).startswith(('/private/var/', '/private/tmp/')):
+        accepted.add(Path(str(library).removeprefix('/private')))
+    return len(paths) == 1 and paths[0] in accepted
+
+
+def loaded_library(transcript: str, library: Path, description: str) -> str:
+    paths = [path.resolve(strict=True) for path in traced_library_paths(transcript, library.name)]
     if paths != [library.resolve(strict=True)]:
-        raise ValueError('ARC executable did not load the exact ' + description)
+        raise ValueError('Darwin executable did not load the exact ' + description)
     return str(paths[0])
 
 

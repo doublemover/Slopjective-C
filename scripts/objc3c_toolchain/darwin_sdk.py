@@ -622,6 +622,8 @@ def relocated_clang_arguments(prefix: Path, sdk_path: Path, resource: Path) -> l
 
 
 def qualify(archive: Path, expected_sha256: str, output: Path) -> dict:
+    from . import darwin_sdk_debug
+
     require_apple_silicon()
     output = output.resolve()
     output.mkdir(parents=True)
@@ -671,12 +673,6 @@ def qualify(archive: Path, expected_sha256: str, output: Path) -> dict:
         native(*link, '-dynamiclib', 'late.o', 'liblate-parent.dylib', runtime, '-Wl,-install_name,@rpath/liblate.dylib',
                '-Wl,-rpath,@loader_path', '-Wl,-rpath,' + rpath, '-o', 'liblate.dylib')
         native(driver, 'main.o', 'libprovider.a', '-o', 'dynamic')
-        debug = project / 'static.dSYM'
-        native(host['tools']['dsymutil']['path'], 'static', '-o', debug)
-        debug_file = debug / 'Contents/Resources/DWARF/static'
-        native(dwarf, '--verify', debug_file)
-        if 'DW_TAG_compile_unit' not in native(dwarf, '--debug-info', debug_file):
-            raise ValueError('relocated compiler output lacks native DWARF compilation units')
         reports = {}
         for name, kind, dependencies in (
                 ('provider.o', 'object', None), ('static', 'executable', [SYSTEM]),
@@ -692,10 +688,17 @@ def qualify(archive: Path, expected_sha256: str, output: Path) -> dict:
                 reports[name]['rpaths'] = _rpaths(host['tools']['otool']['path'], artifact, expected_rpaths[name], commands)
                 reports[name]['deployment'] = _deployment(host['tools']['otool']['path'], artifact, commands,
                                                            sdk_version=host['sdk_version'])
-        reports['debug'] = verify_macho(debug_file, 'debug_info')
+        reports['debug'] = darwin_sdk_debug.qualify(
+            native, dwarf, host['tools']['dsymutil']['path'], project, prefix / DEMO)
         if (native(project / 'static') != WITNESS or
-                native(project / 'dynamic', project / 'liblate.dylib') != LATE_REGISTRATION_WITNESS):
+                native(project / 'dynamic', project / 'liblate.dylib', trace_libraries=True) !=
+                LATE_REGISTRATION_WITNESS):
             raise ValueError('cold relocated compiler/runtime witness failed')
+        dynamic_trace = commands[-1]['stderr']
+        reports['dynamic']['loaded_images'] = {
+            library.name: arc_consumer.loaded_library(dynamic_trace, library, str(library))
+            for library in (runtime, project / 'liblate.dylib', project / 'liblate-parent.dylib')
+        }
         report['late_registration_imports'] = late_registration_imports(
             lambda *args, label: native(*args), {name: project / name for name in LATE_REGISTRATION_IMPORTS})
         for family, sources, witness, flags in (

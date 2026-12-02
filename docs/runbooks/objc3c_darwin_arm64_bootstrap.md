@@ -272,10 +272,14 @@ Choose a fresh prefix under a writable parent for each installation. Use a
 new prefix for each newer experimental archive. The installer preserves an
 existing path even if its SDK files are incomplete or damaged. Qualification
 installs into a separate relocated directory, recompiles the packaged
-consumers, checks their Mach-O load paths and DWARF, and runs the linked
-executables. Its receipt records rejection of a wrong archive digest and a
-different required Apple linker digest, and compares the destination hashes
-before and after attempts to reuse incomplete and damaged prefixes. Package
+consumers, and runs the installed driver's static and dynamic links. It
+verifies each linked executable's UUID against its dSYM, resolves the actual
+`main` address to a line in the installed source, and checks the DWARF units
+in the original objects. The dynamic run records the exact installed runtime
+and the two loaded registration dylibs. The receipt records rejection of a
+wrong archive digest and a different required Apple linker digest, and
+compares the destination hashes before and after attempts to reuse incomplete
+and damaged prefixes. Package
 and qualification receipts carry `support_truth: false`.
 
 The installed `bin/objc3c` selects the same target, linker, SDK, resources and

@@ -654,6 +654,8 @@ def installed_services(path: Path, manifest: dict, runtime: dict, packed: dict, 
 
 
 def package(root: Path, runtime: dict, revision: str, *, require_sanitizers: bool) -> dict:
+    from . import darwin_sdk_debug
+
     path = root / 'runtime/sdk'
     packed = info(path, 'package/package.json')
     qualified = info(path, 'qualification/qualification.json')
@@ -728,15 +730,28 @@ def package(root: Path, runtime: dict, revision: str, *, require_sanitizers: boo
         ('provider.o', 'provider.o', 'object'), ('static', 'static', 'executable'),
         ('dynamic', 'dynamic', 'executable'), ('liblate.dylib', 'liblate.dylib', 'dynamic_library'),
         ('liblate-parent.dylib', 'liblate-parent.dylib', 'dynamic_library'),
-        ('debug', 'static.dSYM/Contents/Resources/DWARF/static', 'debug_info'),
     ):
         require_macho(path, consumer + relative, qualified['artifacts'][name], kind)
-    for name in ('static', 'dynamic'):
-        witness = WITNESS if name == 'static' else LATE_REGISTRATION_WITNESS
-        if not any(row['argv'][0] == qualified['artifacts'][name]['path'] and
-                   row['exit_status'] == 0 and row['stdout'].strip() == witness
-                   for row in qualified['commands']):
-            raise ValueError(f'Darwin SDK omitted cold native execution: {name}')
+    darwin_sdk_debug.verify_retained(path, consumer, qualified)
+    artifacts = qualified['artifacts']
+    static = artifacts['static']['path']
+    dynamic = artifacts['dynamic']['path']
+    late = artifacts['liblate.dylib']['path']
+    runtime_image = LIBRARY + '.dylib'
+    loaded_images = {runtime_image: str(Path(installed['prefix']) / 'lib' / runtime_image),
+                     **{name: str(Path(dynamic).with_name(name))
+                        for name in ('liblate.dylib', 'liblate-parent.dylib')}}
+    if not any(row['argv'] == [static] and row['exit_status'] == 0 and row['stdout'].strip() == WITNESS
+               for row in qualified['commands']):
+        raise ValueError('Darwin SDK omitted cold native static execution')
+    if (late != loaded_images['liblate.dylib'] or
+            artifacts['liblate-parent.dylib']['path'] != loaded_images['liblate-parent.dylib'] or
+            artifacts['dynamic']['loaded_images'] != loaded_images or
+            not any(row['argv'] == [dynamic, late] and row['exit_status'] == 0 and
+                    row.get('dyld_print_libraries') is True and row['stdout'].strip() == LATE_REGISTRATION_WITNESS and
+                    all(sdk_arc.recorded_library(row['stderr'], Path(library)) for library in loaded_images.values())
+                    for row in qualified['commands'])):
+        raise ValueError('Darwin SDK omitted cold dynamic execution with its exact runtime and registration images')
     for name, required in LATE_REGISTRATION_IMPORTS.items():
         artifact = qualified['artifacts'][name]
         rows = [row for row in qualified['commands']
