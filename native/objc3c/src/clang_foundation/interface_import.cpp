@@ -538,11 +538,14 @@ std::vector<std::string> BuildInterfaceASTArguments(
   // Retain complete semantic options, using the driver's own operand arity.
   // Dependency/output options must not consume a later header-root option or
   // publish files while a provider interface is reparsed.
+  // A consumer PCH belongs to its own translation unit. Loading it here
+  // would apply the consumer's serialized state to every provider replay.
   llvm::SmallVector<const char *,32> input;
   for(const auto &argument:user_arguments)input.push_back(argument.c_str());
   unsigned missing_index=0,missing_count=0;
   auto parsed=clang::getDriverOptTable().ParseArgs(input,missing_index,missing_count,
       llvm::opt::Visibility(clang::options::ClangOption));
+  bool skip_forwarded_pch_path = false;
   for(const auto *argument:parsed) {
     const auto &option=argument->getOption();
     using namespace clang::options;
@@ -550,12 +553,22 @@ std::vector<std::string> BuildInterfaceASTArguments(
     // which otherwise misinterpret an absolute POSIX executable path.
     // Preserve normal diagnostics for unknown GNU option spellings.
     if(option.matches(OPT_UNKNOWN) && !argument->getSpelling().starts_with("-"))continue;
+    if (option.matches(OPT_Xclang)) {
+      if (skip_forwarded_pch_path) {
+        skip_forwarded_pch_path = false;
+        continue;
+      }
+      if (llvm::StringRef(argument->getValue()) == "-include-pch") {
+        skip_forwarded_pch_path = true;
+        continue;
+      }
+    }
     if(option.matches(OPT_INPUT) || option.matches(OPT_Action_Group) ||
        option.matches(OPT_M_Group) || option.matches(OPT_o) ||
        option.matches(OPT_x) || option.matches(OPT_target) ||
        option.matches(OPT__serialize_diags) || option.matches(OPT_save_temps_EQ) ||
        option.matches(OPT_ftime_trace) || option.matches(OPT_ftime_trace_EQ) ||
-       option.matches(OPT_dependency_file))continue;
+       option.matches(OPT_dependency_file) || option.matches(OPT_include_pch))continue;
     llvm::opt::ArgStringList rendered;argument->render(parsed,rendered);
     for(const char *value:rendered)args.emplace_back(value);
   }

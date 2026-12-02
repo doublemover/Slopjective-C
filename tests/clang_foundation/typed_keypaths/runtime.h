@@ -103,6 +103,12 @@ union PathResourceUnion;
 
 @interface RuntimePathResourceError : RuntimePathNode <Error>
 @end
+@protocol RuntimePathReadError <Error> @end
+@protocol RuntimePathWriteError <Error> @end
+@interface RuntimePathReadFailure : RuntimePathNode <RuntimePathReadError>
+@end
+@interface RuntimePathWriteFailure : RuntimePathNode <RuntimePathWriteError>
+@end
 @interface RuntimeResourcePathNode : RuntimePathNode {
   __unsafe_unretained RuntimeResourcePathNode *_resourceNext;
 }
@@ -112,6 +118,9 @@ union PathResourceUnion;
 @property(nonatomic) PathResourcePair checkedResources;
 - (PathResourcePair)checkedResources __objc3_throws(id<Error>);
 - (void)setCheckedResources:(PathResourcePair)value __objc3_throws(id<Error>);
+@property(nonatomic) PathResourceValue splitResource;
+- (PathResourceValue)splitResource __objc3_throws(id<RuntimePathReadError>);
+- (void)setSplitResource:(PathResourceValue)value __objc3_throws(id<RuntimePathWriteError>);
 @property(nonatomic) PathResourceUnion activeResource;
 @property(nonatomic,assign) RuntimeResourcePathNode * _Nullable resourceNext;
 @end

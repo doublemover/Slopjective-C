@@ -62,3 +62,13 @@ The checked resource witness loads the written accessor effects from
 error identity at both the getter and setter failure boundaries, preservation
 of the stored field, and a nullable write that skips both checked accessors
 while still evaluating and releasing its independent argument.
+
+Checked subscript reads exercise force and optional handling. Simple
+subscript writes exercise value propagation and the same original-error and
+resource-count checks as the explicit setter operation.
+
+Checked compound assignments and prefix/postfix updates preserve the
+assignment result on success. The overloaded resource update verifies
+distinct getter and setter error types and object identities, one evaluation
+of each written operand, suppression of arithmetic on getter failure, and
+exact cleanup at each failure boundary.

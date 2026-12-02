@@ -12,11 +12,17 @@ import subprocess
 import tempfile
 
 if __package__:
+    from . import binary_packages as packages
     from .diagnostic_termination import require_diagnostic_exit
-    from .sdk_example import dependencies
+    from .sdk_example import dependencies, digest, environment, runtime_link_flags, write_json
 else:
+    import binary_packages as packages
     from diagnostic_termination import require_diagnostic_exit
-    from sdk_example import dependencies
+    from sdk_example import dependencies, digest, environment, runtime_link_flags, write_json
+
+
+LOCKED_TRANSPORT_MODE = ('objective-c++', 'c++20', 'arc', 'O2')
+LOCKED_DIAMOND = ['fixture.Leaf', 'fixture.Left', 'fixture.Right', 'fixture.Top']
 
 
 def require_private_visibility_exit(wrapper: subprocess.CompletedProcess, outcome: Path,
@@ -28,6 +34,178 @@ def require_private_visibility_exit(wrapper: subprocess.CompletedProcess, outcom
     except ValueError as error:
         raise ValueError(f'private visibility rejection failed; see {log}; {error}') from error
     return code
+
+
+def locked_pch(sdk: Path, output: Path, root: Path, sources: Path, build: Path, graph: dict) -> dict:
+    """Replay the native application with a PCH and the exact source import argv."""
+    output.mkdir()
+    work = root / 'PCH consumer'
+    work.mkdir()
+    pch, application, obj, depfile, native = (work / name for name in
+        ('locked.pch', 'main.mm', 'main.o', 'main.d', 'native-dependencies.json'))
+    original = graph['nodes']['@application']['argv']
+    command = list(original)
+    command[1] = str(application)
+    for flag, path in (('--emit-object', obj), ('--emit-dependency-record', native), ('-MF', depfile)):
+        command[command.index(flag) + 1] = str(path)
+    command.extend(('-include-pch', str(pch)))
+    original_application = Path(original[1]).read_text()
+    program = ('#ifndef OBJC3_LOCKED_PACKAGE_PCH\n#error unavailable package PCH\n#endif\n' +
+               original_application + '\nObjC3LockedPackageValue pch_type_probe = 42;\n')
+    application.write_text(program)
+    env = environment(sdk)
+    rows = []
+
+    def run(label, argv, diagnostic=None, source_line=None, *, clean_loader=False):
+        argv = list(map(str, argv))
+        log = output / (label + '.log')
+        child_env = {key: value for key, value in env.items()
+                     if not clean_loader or key != 'LD_LIBRARY_PATH'}
+        with log.open('w') as stream:
+            result = subprocess.run(argv, cwd=work, env=child_env, stdout=stream, stderr=subprocess.STDOUT)
+        if diagnostic is None:
+            result.check_returncode()
+        else:
+            text = log.read_text(errors='replace')
+            require_diagnostic_exit(result.returncode, text, diagnostic)
+            if source_line is not None and f'{source_line}:' not in text:
+                raise ValueError('package rejection lost its exact source location: ' + label)
+        rows.append({'name': label, 'argv': argv, 'exit_code': result.returncode, 'log_sha256': digest(log)})
+
+    flags = ['--target=' + graph['target'], '-fobjc-version=3', '-fobjc-runtime=gnustep-2.2', '-fobjc-arc',
+             *original[original.index('--') + 1:original.index('-MD')]]
+    run('emit-pch', [sdk / 'bin/clang', '-x', 'objective-c++-header', *flags,
+                     sources / 'pch/locked-consumer.h', '-o', pch])
+    pch_sha256 = digest(pch)
+    run('compile-with-pch', command)
+    result = json.loads(native.read_bytes())
+    visible = set(result.get('visible_modules', []))
+    if (result.get('schema') != 'objc3c.dependency-record.v2' or result.get('target') != graph['target'] or
+            visible != {'fixture.Leaf', 'fixture.Left', 'fixture.Top'} or
+            set(result.get('dependency_order', [])) != set(LOCKED_DIAMOND) or
+            any(row['fingerprint'] != graph['modules'][row['name']]['semantic_fingerprint'] or
+                row['package'] != graph['modules'][row['name']]['package_identity'] for row in result['modules'])):
+        raise ValueError('PCH client changed the native package locks or visibility')
+    shutil.copyfile(native, output / 'native-dependencies.json')
+    executable = work / 'application'
+    run('link-with-pch', [sdk / 'bin/clang++', '--no-default-config', '--target=' + graph['target'],
+        '-fuse-ld=lld', obj, *(build / 'modules' / name / 'module.o' for name in graph['order']),
+        '-L' + str(sdk / 'lib'), *runtime_link_flags(sdk), '-Wl,-rpath,' + str(sdk / 'lib'), '-o', executable])
+    run('execute-with-pch', [executable], clean_loader=True)
+    original_digest = digest(obj)
+    run('replay-with-pch', command)
+    if (digest(obj) != original_digest or digest(pch) != pch_sha256 or
+            json.loads(native.read_bytes()) != result):
+        raise ValueError('locked package application did not reproduce its PCH and objects')
+
+    changed_lock = list(command)
+    changed_lock[changed_lock.index('--import-module') + 3] = 'stale-top-lock'
+    import_line = next(line for line, text in enumerate(program.splitlines(), 1) if text == '@import fixture.Top;')
+    run('reject-wrong-pch-lock', changed_lock, "source import resolution failed for 'fixture.Top'",
+        f'{application}:{import_line}')
+    application.write_text(program + 'int use_private_pch(void) { return @fixture.Right.right(); }\n')
+    run('reject-private-pch-import', command, "refers to a module that is not imported",
+        f'{application}:{len(program.splitlines()) + 1}')
+    if digest(obj) != original_digest or json.loads(native.read_bytes()) != result:
+        raise ValueError('rejected PCH import replaced verified native products')
+
+    declaration = work / 'provider.mm'
+    declaration.write_text('@module fixture.Leaf;\nint leaf(void) { return 40; }\n')
+    syntax = [sdk / 'bin/clang', '-fsyntax-only', '-x', 'objective-c++', *flags, declaration]
+    run('reject-unselected-module', syntax, "requires a selected package module", f'{declaration}:1')
+    run('reject-mismatched-module', [*syntax, '-fmodule-name=fixture.Other'],
+        "does not match the selected package module 'fixture.Other'", f'{declaration}:1')
+    declaration.write_text('@module fixture.;\nint leaf(void) { return 40; }\n')
+    run('reject-malformed-module', [*syntax, '-fmodule-name=fixture.Leaf'], 'expected identifier', f'{declaration}:1')
+    return {'status': 'PASS', 'pch_sha256': pch_sha256, 'object_sha256': original_digest,
+            'executable_sha256': digest(executable), 'commands': rows}
+
+
+def frozen_package(sdk: Path, root: Path, sources: Path, build: Path) -> tuple[Path, Path, str]:
+    published = packages.publish(sdk, build, root / 'publication')
+    signature = published['content_sha256']
+    archive = root / 'locked.zip'
+    packages.export_archive(Path(published['package']), signature, archive)
+    config = json.loads((sources / 'workspace.json').read_bytes())['application']
+    client = root / 'source-free client'
+    shutil.copytree(sources / config['root'], client)
+    application = client / 'application.json'
+    packages.write_json(application, {'schema': packages.CONSUMER,
+        **{key: config[key] for key in ('source', *packages.MODE, 'dependencies')}})
+    return archive, application, signature
+
+
+def relocated_package(sdk: Path, output: Path, root: Path, sources: Path, frozen: tuple[Path, Path, str],
+                      graph: dict) -> dict:
+    archive, application, signature = frozen
+    shutil.rmtree(sources)
+    shutil.rmtree(root / 'publication')
+    selected = [('fixture.Top', graph['modules']['fixture.Top']['package_identity'])]
+    command = [sdk / 'bin/objc3c-package', 'inspect', '--package', archive, '--content-sha256', signature,
+               '--module', *selected[0]]
+    inspected = subprocess.check_output(command, cwd=root, env=environment(sdk))
+    installed = packages.install(archive, signature, root / 'install')
+    archive_sha256 = digest(archive)
+    archive.unlink()
+    relocated = root / 'relocated packages'
+    (root / 'install').rename(relocated)
+    package = relocated / Path(installed['package']).name
+    command[3] = package
+    if subprocess.check_output(command, cwd=root, env=environment(sdk)) != inspected:
+        raise ValueError('inspection changed after removing the archive and relocating the installation')
+    command[-1] = 'stale-top-lock'
+    rejected = subprocess.run(command, cwd=root, env=environment(sdk), capture_output=True, text=True)
+    require_diagnostic_exit(rejected.returncode, rejected.stderr, 'inspection module identity lock cannot be resolved')
+    (output / 'inspect-rejection.log').write_text(rejected.stderr)
+    (output / 'inspection.json').write_bytes(inspected)
+    report = packages.consume(sdk, package, signature, application, root / 'consumer')
+    if (report['modules'] != LOCKED_DIAMOND or report['provider_compilations'] != 0 or
+            report['sdk_seal'] != graph['sdk_seal'] or report['package_content_sha256'] != signature):
+        raise ValueError('relocated package replay did not use the exact inspected provider closure')
+    write_json(output / 'consumer.json', report)
+    return {'status': 'PASS', 'archive_sha256': archive_sha256, 'content_sha256': signature,
+            'producer_sources_removed': True, 'executable_sha256': report['executable_sha256'],
+            'inspection_sha256': digest(output / 'inspection.json'), 'provider_compilations': 0}
+
+
+def verify_locked_transports(output: Path, *, seal: str, plan_sha256: str) -> dict:
+    report = json.loads((output / 'qualification.json').read_bytes())
+    plan = json.loads((output / 'plan.json').read_bytes())
+    canonical = plan.pop('plan_sha256')
+    if (report.get('status') != 'PASS' or report.get('mode') != list(LOCKED_TRANSPORT_MODE) or
+            report.get('sdk_seal') != seal or report.get('workspace_plan_sha256') != plan_sha256 or
+            plan.get('selected') != LOCKED_DIAMOND or canonical != plan_sha256 or
+            hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest() != canonical):
+        raise ValueError('locked module transports differ from the verified workspace or SDK')
+    pch = report['pch']
+    commands = {row['name']: row for row in pch['commands']}
+    positive = {'emit-pch', 'compile-with-pch', 'link-with-pch', 'execute-with-pch', 'replay-with-pch'}
+    rejected = {'reject-wrong-pch-lock', 'reject-private-pch-import', 'reject-unselected-module',
+                'reject-mismatched-module', 'reject-malformed-module'}
+    if (pch.get('status') != 'PASS' or set(commands) != positive | rejected or len(pch['commands']) != len(commands) or
+            any(commands[label]['exit_code'] != (1 if label in rejected else 0) or
+                commands[label]['log_sha256'] != digest(output / 'pch' / (label + '.log')) for label in commands)):
+        raise ValueError('locked module PCH execution or diagnostic evidence is incomplete')
+    native = json.loads((output / 'pch/native-dependencies.json').read_bytes())
+    if (native.get('schema') != 'objc3c.dependency-record.v2' or
+            set(native.get('visible_modules', [])) != set(plan['application']['visible_imports']) or
+            set(native.get('dependency_order', [])) != set(LOCKED_DIAMOND)):
+        raise ValueError('locked module PCH evidence omitted the native visibility and dependency order')
+    replay = report['relocation']
+    consumer = json.loads((output / 'consumer.json').read_bytes())
+    inspected = json.loads((output / 'inspection.json').read_bytes())
+    if (replay.get('status') != 'PASS' or replay.get('producer_sources_removed') is not True or
+            replay.get('provider_compilations') != 0 or consumer.get('provider_compilations') != 0 or
+            consumer.get('status') != 'PASS' or consumer.get('sdk_seal') != seal or
+            consumer.get('modules') != LOCKED_DIAMOND or inspected.get('sdk_seal') != seal or
+            inspected.get('roots') != ['fixture.Top'] or
+            [row['module']['canonical_name'] for row in inspected['modules']] != LOCKED_DIAMOND or
+            inspected.get('content_sha256') != replay.get('content_sha256') or
+            consumer.get('package_content_sha256') != replay.get('content_sha256') or
+            consumer.get('executable_sha256') != replay.get('executable_sha256') or
+            replay.get('inspection_sha256') != digest(output / 'inspection.json')):
+        raise ValueError('locked module relocation evidence omitted its inspected provider closure')
+    return report
 
 
 def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownership: str, optimization: str) -> tuple[list, list]:
@@ -99,6 +277,20 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
             raise ValueError('package installation did not preserve its explicit language mode')
         if cold['installation'] != warm['installation']:
             raise ValueError('unchanged builds did not reproduce the package installation inventory')
+        transport = None
+        if (language, standard, ownership, optimization) == LOCKED_TRANSPORT_MODE:
+            transport = output / (case_prefix + '-locked-transports')
+            plan_bytes = subprocess.check_output([sdk / 'bin/objc3c-build', '--workspace', workspace, '--plan'],
+                                                 cwd=root, env=environment(sdk))
+            plan = json.loads(plan_bytes)
+            if (plan['selected'] != LOCKED_DIAMOND or
+                    plan['plan_sha256'] != cold['workspace_plan_sha256'] or
+                    plan['plan_sha256'] != warm['workspace_plan_sha256']):
+                raise ValueError('the installed builder ran a different workspace than --plan')
+            transport.mkdir()
+            (transport / 'plan.json').write_bytes(plan_bytes)
+            pch = locked_pch(sdk, transport / 'pch', root, sources, build, warm)
+            frozen = frozen_package(sdk, root, sources, build)
         leaf = sources / ('leaf/module' + suffix)
         stamp = leaf.stat()
         leaf.write_bytes(original['leaf/module.m'].replace(b'return 40;', b'volatile int value = 40; return value;'))
@@ -184,6 +376,11 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
                           'prior_object_preserved': True, 'failed_build_record_removed': True,
                           'exit_code': rejected.returncode, 'compiler_exit_code': code,
                           'expected_exit_code': 1, 'expected_termination': 'diagnostic-exit'})
+        if transport is not None:
+            replay = relocated_package(sdk, transport, root, sources, frozen, warm)
+            write_json(transport / 'qualification.json', {'status': 'PASS', 'mode': list(LOCKED_TRANSPORT_MODE),
+                'sdk_seal': warm['sdk_seal'], 'workspace_plan_sha256': warm['workspace_plan_sha256'],
+                'pch': pch, 'relocation': replay})
     return records, negatives
 
 
@@ -208,13 +405,14 @@ def qualify_parallel(sdk: Path, output: Path) -> dict:
             invoke(label, jobs).check_returncode()
             shutil.copyfile(report_path, output / f'{label}.json')
             report = json.loads(report_path.read_text())
-            order = ['fixture.Leaf', 'fixture.Left', 'fixture.Right', 'fixture.Top']
-            if report['jobs'] != jobs or report['order'] != order or set(report['nodes']) != {*order, '@application'}:
+            if (report['jobs'] != jobs or report['order'] != LOCKED_DIAMOND or
+                    set(report['nodes']) != {*LOCKED_DIAMOND, '@application'}):
                 raise ValueError(f'{label}: installed builder lost its worker budget or canonical node order')
             return report
 
         def products(report):
             return (report['order'], report['installation'], report['executable_sha256'],
+                    report['workspace_plan_sha256'],
                     {name: node['outputs'] for name, node in report['nodes'].items()})
 
         serial = run('serial-cold', jobs=1)
@@ -309,6 +507,10 @@ def qualify(sdk: Path, output: Path, jobs: int = 1) -> dict:
     result = {'schema': 'objc3c.source-graph-qualification.v4', 'status': 'PASS',
               'outside_checkout': True, 'paths_with_spaces_and_quotes': True,
               'builds': records, 'rejections': negatives}
+    transport = output / ('-'.join(LOCKED_TRANSPORT_MODE) + '-locked-transports')
+    cold = json.loads((output / ('-'.join(LOCKED_TRANSPORT_MODE) + '-cold.json')).read_bytes())
+    result['locked_transports'] = verify_locked_transports(transport, seal=cold['sdk_seal'],
+                                                           plan_sha256=cold['workspace_plan_sha256'])
     if parallel is not None:
         result['parallel_diamond'] = parallel
     (output / 'qualification.json').write_text(json.dumps(result, indent=2) + '\n')

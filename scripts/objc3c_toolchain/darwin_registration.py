@@ -18,7 +18,7 @@ import tempfile
 
 from .core import ToolchainError, planned_development_identity, prepare
 from . import darwin_compiler_cache
-from .darwin_bootstrap import DEPLOYMENT_TARGET, ROOT, require_apple_silicon, verify_macho
+from .darwin_bootstrap import DEPLOYMENT_TARGET, HOST_PAIRS, ROOT, file_digest, require_apple_silicon, verify_macho
 
 
 PROFILE_DIR = ROOT / 'toolchains/llvm/experimental'
@@ -39,6 +39,13 @@ PORTABLE_HEADERS = (
 TYPED_METHOD_WITNESS = 'owned Objective-C 3 Darwin typed methods: PASS'
 TYPED_METHOD_SOURCES = ('typed_method_api.h', 'typed_method_base.m', 'typed_method_child.m', 'typed_method_main.m')
 MANAGED_LAYOUT_WITNESS = 'owned Objective-C 3 Darwin managed layout: PASS'
+REGISTRATION_WITNESS = 'owned Objective-C 3 Darwin registration: PASS\nowned Objective-C 3 Darwin instances: PASS'
+LATE_REGISTRATION_WITNESS = REGISTRATION_WITNESS + '\nowned Objective-C 3 Darwin runtime protocols and categories: PASS'
+LATE_REGISTRATION_IMPORTS = {
+    'dynamic': {'objc3_darwin_protocol_v1', 'objc3_darwin_protocol_name_v1', 'objc3_darwin_class_conforms_v1'},
+    'liblate.dylib': {'objc3_darwin_register_records_v1', 'objc3_darwin_protocol_v1'},
+    'liblate-parent.dylib': {'objc3_darwin_register_records_v1'},
+}
 MANAGED_LAYOUT_SOURCES = ('managed_layout_api.h', 'managed_layout_base.m', 'managed_layout_child.m', 'managed_layout_main.m')
 MANAGED_LAYOUT_IMPORTS = {
     'lib/libmanaged-layout-child.dylib': {'objc3_darwin_super_dealloc_v1', 'objc3_darwin_arc_store_strong_v1'},
@@ -80,11 +87,6 @@ PROFILE_NAME = 'macos-arm64-registration-experimental'
 ARC_THREAD_WITNESS_TIMEOUT_SECONDS = 60
 
 
-def file_digest(path: Path) -> str:
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
-
-
 def load_profile() -> tuple[dict, Path]:
     profile = json.loads((PROFILE_DIR / 'darwin-registration.json').read_bytes())
     patch = PROFILE_DIR / 'darwin-registration.patch'
@@ -117,6 +119,18 @@ def xcode_cxx_headers(transcript: str, developer_dir: Path) -> Path:
     raise ValueError('Apple Clang did not report libc++ headers from the selected Xcode or Command Line Tools')
 
 
+def libcxx_header_tree(headers: Path, developer_dir: Path) -> str:
+    developer_dir = developer_dir.resolve(strict=True)
+    files = {}
+    for path in sorted(headers.rglob('*')):
+        real = path.resolve(strict=True)
+        if not real.is_relative_to(developer_dir) or (path.is_symlink() and real.is_dir()):
+            raise ValueError(f'libc++ header inventory escapes its selected Xcode tree: {path}')
+        if real.is_file():
+            files[path.relative_to(headers).as_posix()] = file_digest(real)
+    return darwin_compiler_cache.input_key(files)
+
+
 def _qualify_xcode_cxx(run, host: dict, stage0_cxx: Path, target: str, output: Path) -> dict:
     sdk = Path(host['platform_identity']['sdk_path'])
     developer_dir = Path(host['platform_identity']['developer_dir'])
@@ -146,7 +160,7 @@ int main(int argc, char **argv) {
 }
 ''')
     binary = output / 'xcode-cxx-hash'
-    run(stage0_cxx, *target_flags, *flags, '--ld-path=' + linker, '-std=c++17', '-O1', source, '-o', binary,
+    run(stage0_cxx, '--no-default-config', *target_flags, *flags, '--ld-path=' + linker, '-std=c++17', '-O1', source, '-o', binary,
         label='xcode-libcxx-hash-link')
     artifact = verify_macho(binary, 'executable')
     libraries = [line.strip().split(' (', 1)[0]
@@ -157,6 +171,7 @@ int main(int argc, char **argv) {
     if not re.fullmatch(r'Xcode libc\+\+ [0-9]+', version):
         raise ValueError('the native libc++ hash probe did not report its header identity')
     return {'headers': str(headers), 'header_config_sha256': file_digest(headers / '__config'), 'flags': flags,
+            'header_tree_sha256': libcxx_header_tree(headers, developer_dir), 'apple_clang_sha256': file_digest(apple),
             'library_stub': str(library_stub), 'library_stub_sha256': file_digest(library_stub),
             'reported_version': version, 'hash_probe': {**artifact, 'load_paths': libraries}}
 
@@ -170,7 +185,8 @@ def registration_declaration_command(compiler: Path | str, *target_options: str)
 
 
 def qualify(bootstrap_report: Path, output: Path, *, fetch: bool, package_sdk: bool = False,
-            sdk_sanitizers: bool = False, compiler_cache: Path | None = None) -> dict:
+            sdk_sanitizers: bool = False, compiler_cache: Path | None = None,
+            compiler_plan_only: bool = False, expected_compiler_inputs: str | None = None) -> dict:
     if sdk_sanitizers and not package_sdk:
         raise ValueError('--sdk-sanitizers requires --package-sdk')
     require_apple_silicon()
@@ -216,11 +232,27 @@ def qualify(bootstrap_report: Path, output: Path, *, fetch: bool, package_sdk: b
                 host['platform_identity']['sdk_path'] != run('/usr/bin/xcrun', '--sdk', 'macosx', '--show-sdk-path')):
             raise ValueError('experimental Darwin runtime requires a bootstrap receipt from this checkout and host')
         sdk = host['platform_identity']['sdk_path']
+        sdk_version = host['platform_identity']['sdk_version']
+        xcode = host['apple_toolchain']['developer_tools_version']
+        row = HOST_PAIRS.get((xcode, sdk_version))
+        if (row is None or row != host['platform_identity'].get('row') or
+                xcode != run('/usr/bin/xcodebuild', '-version') or
+                sdk_version != run('/usr/bin/xcrun', '--sdk', 'macosx', '--show-sdk-version') or
+                file_digest(Path(sdk) / 'SDKSettings.json') != host['platform_identity'].get('sdk_settings_sha256')):
+            raise ValueError('experimental Darwin compiler requires the exact pinned Xcode and macOS SDK pair')
         linker = host['apple_toolchain']['paths']['ld']
         llvm_root = Path(host['llvm_identity']['root'])
         stage0_c = llvm_root / 'bin/clang'
         stage0_cxx = llvm_root / 'bin/clang++'
         pin = json.loads((ROOT / 'toolchains/llvm/manifest.json').read_bytes())['upstream']
+        apple_hashes = host['apple_toolchain']['sha256']
+        if any(file_digest(Path(path)) != apple_hashes.get(name)
+               for name, path in host['apple_toolchain']['paths'].items()):
+            raise ValueError('Apple tools differ from the native Darwin bootstrap receipt')
+        for tool in host['llvm_identity']['tools'].values():
+            path = Path(tool['path']).resolve(strict=True)
+            if not path.is_relative_to(llvm_root) or file_digest(path) != tool.get('sha256'):
+                raise ValueError('LLVM tools differ from the native Darwin bootstrap receipt')
         for driver in (stage0_c, stage0_cxx):
             if not driver.resolve(strict=True).is_relative_to(llvm_root):
                 raise ValueError(f'Darwin bootstrap compiler escaped its toolchain root: {driver}')
@@ -253,12 +285,13 @@ def qualify(bootstrap_report: Path, output: Path, *, fetch: bool, package_sdk: b
             base = planned_development_identity(ROOT)
             patch_digest = hashlib.sha256(bytes.fromhex(base['patch_digest']) +
                                          bytes.fromhex(profile['patch_sha256'])).hexdigest()
-            cxx_flags = shlex.join(report['cxx_toolchain']['flags'])
+            cxx_flags = shlex.join(['--no-default-config', *report['cxx_toolchain']['flags']])
             linker_flag = shlex.quote('--ld-path=' + linker)
             configure = [
                 '-G', 'Ninja', f'-DCMAKE_MAKE_PROGRAM={ninja}', '-DCMAKE_BUILD_TYPE=Release',
                 f'-DCMAKE_C_COMPILER={stage0_c}', f'-DCMAKE_CXX_COMPILER={stage0_cxx}',
-                f'-DCMAKE_CXX_FLAGS={cxx_flags}', f'-DCMAKE_EXE_LINKER_FLAGS={linker_flag}',
+                '-DCMAKE_C_FLAGS=--no-default-config', f'-DCMAKE_CXX_FLAGS={cxx_flags}',
+                f'-DCMAKE_EXE_LINKER_FLAGS={linker_flag}',
                 f'-DCMAKE_SHARED_LINKER_FLAGS={linker_flag}', f'-DCMAKE_MODULE_LINKER_FLAGS={linker_flag}',
                 '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG', f'-DCMAKE_OSX_SYSROOT={sdk}',
                 '-DCMAKE_OSX_ARCHITECTURES=arm64', f'-DCMAKE_OSX_DEPLOYMENT_TARGET={DEPLOYMENT_TARGET}',
@@ -274,13 +307,25 @@ def qualify(bootstrap_report: Path, output: Path, *, fetch: bool, package_sdk: b
                                         'configuration_sha256': config_digest}
             inputs = {
                 **report['compiler_build'], 'configure': configure,
-                'upstream': pin['commit'], 'xcode': host['apple_toolchain']['developer_tools_version'],
-                'sdk_settings_sha256': file_digest(Path(sdk) / 'SDKSettings.json'),
+                'source': {key: base[key] for key in ('upstream_commit', 'upstream_tag', 'upstream_tag_object')},
+                'patches': [*base['patches'], {'file': patch.relative_to(ROOT).as_posix(),
+                                                'sha256': profile['patch_sha256']}],
+                'target': profile['target'], 'row': row, 'xcode': xcode, 'sdk_version': sdk_version,
+                'sdk_settings_sha256': host['platform_identity']['sdk_settings_sha256'],
+                'bootstrap_tools': {name: tool['sha256'] for name, tool in host['llvm_identity']['tools'].items()},
+                'apple_tools': apple_hashes,
                 'tool_files': {str(tool): file_digest(Path(tool))
                                for tool in (cmake, ninja, stage0_c, stage0_cxx, linker, sys.executable)},
                 'libcxx': {key: report['cxx_toolchain'][key] for key in
-                           ('header_config_sha256', 'library_stub_sha256', 'reported_version')},
+                           ('header_config_sha256', 'header_tree_sha256', 'library_stub_sha256',
+                            'apple_clang_sha256', 'reported_version')},
             }
+            report['compiler_inputs_key'] = darwin_compiler_cache.input_key(inputs)
+            if expected_compiler_inputs is not None and report['compiler_inputs_key'] != expected_compiler_inputs:
+                raise ValueError('Darwin compiler inputs changed after computing the cache key')
+            if compiler_plan_only:
+                report['status'] = 'compiler-inputs-planned'
+                return report
             cached = darwin_compiler_cache.restore(compiler_cache, inputs)
             report['compiler_build']['cache_hit'] = cached is not None
             if cached:
@@ -304,6 +349,15 @@ def qualify(bootstrap_report: Path, output: Path, *, fetch: bool, package_sdk: b
             if (f'ObjC3-patches={patch_digest}' not in version or f'ObjC3-config={config_digest}' not in version or
                     pin['commit'] not in version):
                 raise ValueError('native patched Clang did not report the Darwin compiler source/configuration identity')
+            files = {name: {'kind': 'file', 'mode': 0o644, 'sha256': file_digest(source / name)}
+                     for name in darwin_compiler_cache.LICENSES}
+            files['bin/clang'] = {'kind': 'file', 'mode': 0o755,
+                                  'sha256': report['compiler_build']['artifact']['sha256']}
+            producer = darwin_compiler_cache.make_receipt(inputs, files)
+            if cached and producer != json.loads((cached / 'compiler.json').read_bytes()):
+                raise ValueError('Darwin compiler products changed between cache admission and use')
+            report['compiler_producer'] = producer
+            (output / 'compiler-producer.json').write_text(json.dumps(producer, indent=2) + '\n')
             if compiler_cache is not None and cached is None:
                 darwin_compiler_cache.save(compiler_cache, inputs, clang, source)
             _exercise(run, clang, llvm_root, sdk, linker, output, report)
@@ -509,9 +563,14 @@ def _exercise(run, clang: Path, llvm_root: Path, sdk: str, linker: str, output: 
         if sorted(dependencies) != sorted([*library_paths, '/usr/lib/libSystem.B.dylib']):
             raise ValueError(f'unexpected owned-runtime link dependencies of {path}: {dependencies}')
         artifacts[relative]['load_paths'] = dependencies
-    expected = 'owned Objective-C 3 Darwin registration: PASS\nowned Objective-C 3 Darwin instances: PASS'
-    if run(layout / 'bin/static') != expected or run(layout / 'bin/dynamic', layout / 'lib/liblate.dylib') != expected:
+    if (run(layout / 'bin/static') != REGISTRATION_WITNESS or
+            run(layout / 'bin/dynamic', layout / 'lib/liblate.dylib') != LATE_REGISTRATION_WITNESS):
         raise ValueError('the registered native consumers did not return the runtime success witness')
+    report['late_registration_imports'] = late_registration_imports(run, {
+        'dynamic': layout / 'bin/dynamic',
+        'liblate.dylib': layout / 'lib/liblate.dylib',
+        'liblate-parent.dylib': layout / 'lib/liblate-parent.dylib',
+    })
     for family, witness in hierarchy_witnesses.items():
         for route in ('static', 'dynamic'):
             label = f'{family}-{route}'
@@ -629,6 +688,15 @@ def _owned_objc_imports(run, path: Path, label: str) -> list[str]:
            for name in names):
         raise ValueError(f'Darwin artifact has a foreign Objective-C runtime import: {path}')
     return names
+
+
+def late_registration_imports(run, images: dict[str, Path]) -> dict[str, list[str]]:
+    imports = {}
+    for name, required in LATE_REGISTRATION_IMPORTS.items():
+        imports[name] = _owned_objc_imports(run, images[name], name + '-registry-imports')
+        if not required <= set(imports[name]):
+            raise ValueError(f'Darwin late registration omitted owned protocol/category imports: {name}')
+    return imports
 
 
 def _exercise_arc(run, defaults, runtime_flag: str, link, stages: Path,
@@ -767,16 +835,20 @@ def main(argv=None, *, prog=None, package=False) -> int:
     else:
         parser.add_argument('--profile', choices=(PROFILE_NAME,), required=True)
         parser.add_argument('--package-sdk', action='store_true', help='package the admitted build and qualify a relocated SDK')
+        parser.add_argument('--compiler-plan-only', action='store_true', help='record the exact native compiler cache key')
     parser.add_argument('--bootstrap-report', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--fetch', action='store_true', help='fetch the pinned upstream LLVM Git source')
     parser.add_argument('--sdk-sanitizers', action='store_true', help='qualify the optional SDK ASan and UBSan consumers')
     parser.add_argument('--compiler-cache', type=Path, help='reuse exact verified patched Clang products')
+    parser.add_argument('--expected-compiler-inputs', help='require the planned compiler cache input key')
     args = parser.parse_args(argv)
     try:
         qualify(args.bootstrap_report, args.output_dir, fetch=args.fetch, package_sdk=args.package_sdk,
                 sdk_sanitizers=args.sdk_sanitizers,
-                **({'compiler_cache': args.compiler_cache} if args.compiler_cache is not None else {}))
+                **({'compiler_cache': args.compiler_cache} if args.compiler_cache is not None else {}),
+                **({'compiler_plan_only': True} if getattr(args, 'compiler_plan_only', False) else {}),
+                **({'expected_compiler_inputs': args.expected_compiler_inputs} if args.expected_compiler_inputs else {}))
     except (OSError, ValueError, KeyError, ToolchainError, subprocess.SubprocessError, tarfile.TarError) as error:
         parser.exit(2, f'objc3c Darwin registration: {error}\n')
     print(args.output_dir.resolve() / 'report.json')

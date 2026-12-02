@@ -17,14 +17,17 @@ import tarfile
 import tempfile
 import unicodedata
 
-from .darwin_bootstrap import DEPLOYMENT_TARGET, ROOT, require_apple_silicon, verify_macho
+from . import darwin_compiler_cache
+from .darwin_bootstrap import DEPLOYMENT_TARGET, HOST_PAIRS, ROOT, SDK_VERSION, XCODE, require_apple_silicon, verify_macho
 from .darwin_registration import (
     BLOCK_SOURCES, BLOCK_WITNESS, CARRIER_DISPATCH_SOURCES, CARRIER_DISPATCH_WITNESS,
+    LATE_REGISTRATION_IMPORTS, LATE_REGISTRATION_WITNESS,
     MANAGED_LAYOUT_SOURCES, MANAGED_LAYOUT_WITNESS,
-    RUNTIME_HEADER, TYPED_ERROR_SOURCES, TYPED_ERROR_WITNESS, TYPED_METHOD_SOURCES, TYPED_METHOD_WITNESS,
-    xcode_cxx_headers,
+    REGISTRATION_WITNESS, RUNTIME_HEADER, TYPED_ERROR_SOURCES, TYPED_ERROR_WITNESS,
+    TYPED_METHOD_SOURCES, TYPED_METHOD_WITNESS, late_registration_imports, libcxx_header_tree, xcode_cxx_headers,
 )
 from . import darwin_sdk_arc as arc_consumer
+from . import darwin_sdk_cmake as cmake_consumer
 from . import darwin_sdk_driver as installed_driver
 from . import darwin_sdk_portable_services as portable_services
 from . import darwin_sdk_sanitizers as sanitizers
@@ -39,21 +42,24 @@ PAYLOAD_SCHEMA = 'objc3c.experimental-darwin-sdk-payload.v2'
 RECEIPT_SCHEMA = 'objc3c.experimental-darwin-sdk-package.v1'
 ARCHIVE_ROOT = 'objc3-darwin-sdk'
 ARCHIVE_NAME = ARCHIVE_ROOT + '.tar.gz'
-XCODE = 'Xcode 16.4\nBuild version 16F6'
-SDK_VERSION = '15.5'
-HOST_PAIRS = {
-    (XCODE, SDK_VERSION): 'xcode-16.4-sdk-15.5',
-    ('Xcode 26.3\nBuild version 17C529', '26.2'): 'xcode-26.3-sdk-26.2',
-}
 DRIVER = 'bin/objc3c'
 LIBRARY = 'libobjc3darwin'
 SYSTEM = '/usr/lib/libSystem.B.dylib'
 DEMO = 'share/objc3c/examples/registration'
+REGISTRY_ORDER_SOURCES = ('registry_order_api.h', 'registry_order_target.m', 'registry_order_category.m',
+                          'registry_order_protocol.m', 'registry_order_probe.c')
+REGISTRY_ORDER_IMAGES = ('libregistry-target.dylib', 'libregistry-category.dylib',
+                         'libregistry-protocol.dylib', 'libregistry-conflict.dylib')
+REGISTRY_ORDER_WITNESSES = {
+    'category-first': 'Darwin registry category first: PASS',
+    'target-first': 'Darwin registry target first: PASS',
+    'duplicate': 'Darwin registry cross-image duplicate rejected: PASS',
+}
 DEMO_FILES = ('api.h', 'provider.m', 'main.m', 'late.m', 'late_api.h', 'late_parent.m', *arc_consumer.SOURCES,
               *TYPED_METHOD_SOURCES, *MANAGED_LAYOUT_SOURCES, *BLOCK_SOURCES,
-              *TYPED_ERROR_SOURCES, *CARRIER_DISPATCH_SOURCES)
+              *TYPED_ERROR_SOURCES, *CARRIER_DISPATCH_SOURCES, *REGISTRY_ORDER_SOURCES)
 API_HEADER = 'include/objc3_darwin.h'
-WITNESS = 'owned Objective-C 3 Darwin registration: PASS\nowned Objective-C 3 Darwin instances: PASS'
+WITNESS = REGISTRATION_WITNESS
 MAX_ENTRIES = 10000
 MAX_PAYLOAD_BYTES = 1024 ** 3
 HEX_SHA = re.compile(r'[a-f0-9]{64}')
@@ -121,6 +127,8 @@ def _host(commands=None):
     return {'os': 'macOS', 'arch': 'arm64', 'version': macos, 'xcode': xcode, 'row': row,
             'sdk_version': sdk_version, 'sdk_path': str(sdk), 'developer_dir': str(developer), 'tools': tools,
             'sdk_settings_sha256': _file_hash(sdk / 'SDKSettings.json'),
+            'libcxx_header_tree_sha256': libcxx_header_tree(config.parent, developer),
+            'apple_clang_sha256': _file_hash(clang),
             'libcxx': {'config_relative': config.relative_to(developer).as_posix(),
                        'config_sha256': _file_hash(config), 'stub_sha256': _file_hash(sdk / 'usr/lib/libc++.tbd')}}
 
@@ -246,6 +254,13 @@ def _validate_manifest(data, host):
             data.get('compiler_runtime_flag') != RUNTIME_FLAG or data.get('support_truth') is not False or
             data.get('host_requirements') != _host_requirements(host)):
         raise ValueError('this package does not match the admitted experimental Darwin host and ABI')
+    if 'compiler_producer_seal_sha256' in data:
+        cxx = data.get('compiler_host_libcxx', {})
+        if (not HEX_SHA.fullmatch(data['compiler_producer_seal_sha256']) or
+                not HEX_SHA.fullmatch(data.get('compiler_inputs_key', '')) or
+                cxx.get('header_tree_sha256') != host.get('libcxx_header_tree_sha256') or
+                cxx.get('apple_clang_sha256') != host.get('apple_clang_sha256')):
+            raise ValueError('this package does not match the admitted experimental Darwin compiler and libc++ fingerprints')
     resource = data.get('resource_dir')
     if not isinstance(resource, str) or not re.fullmatch(r'lib/clang/[1-9][0-9]*', resource):
         raise ValueError('the package has an invalid Clang resource path')
@@ -258,6 +273,8 @@ def _validate_manifest(data, host):
     if task_services.KEY in data:
         required.update(task_services.manifest_files(data))
     files = {name for name, row in data['files'].items() if row['kind'] == 'file'}
+    if files & cmake_consumer.PAYLOAD.keys():
+        required.update(cmake_consumer.PAYLOAD)
     if not required <= files or any(not name.startswith(resource + '/include/') for name in files - required):
         raise ValueError('the Darwin SDK payload inventory differs from the experimental profile')
     return resource
@@ -331,6 +348,14 @@ def package_registration(clang: Path, llvm_source: Path, bootstrap_report: Path,
         raise ValueError('package generation requires a matching experimental Darwin registration and bootstrap receipt')
     producer = registration['compiler_build']
     compiler = _checked_file(clang, producer['artifact']['sha256'])
+    compiler_seal = registration['compiler_producer']
+    darwin_compiler_cache.verify_receipt(compiler_seal)
+    producer_inputs = compiler_seal['inputs']
+    if (compiler_seal['input_key'] != registration['compiler_inputs_key'] or
+            compiler_seal['files']['bin/clang']['sha256'] != producer['artifact']['sha256'] or
+            any(producer_inputs[key] != host[key] for key in ('row', 'sdk_version', 'xcode', 'sdk_settings_sha256')) or
+            any(producer_inputs['apple_tools'].get(name) != tool['sha256'] for name, tool in host['tools'].items())):
+        raise ValueError('Darwin package host differs from its sealed compiler producer')
     layout = Path(registration['installation_root']).resolve(strict=True)
     llvm = bootstrap['llvm_identity']
     llvm_root = Path(llvm['root']).resolve(strict=True)
@@ -384,8 +409,12 @@ def package_registration(clang: Path, llvm_source: Path, bootstrap_report: Path,
             _copied_file(_checked_file(fixture, registration['fixtures'][name]), prefix / DEMO / name)
             _checked_file(prefix / DEMO / name, registration['fixtures'][name])
         _copied_file(_checked_file(RUNTIME_HEADER, registration['runtime_header_sha256']), prefix / API_HEADER)
+        for relative, fixture in cmake_consumer.PAYLOAD.items():
+            _copied_file(fixture, prefix / relative)
         for project in ('llvm', 'clang', 'compiler-rt'):
-            _copied_file(llvm_source / project / 'LICENSE.TXT', prefix / 'share/licenses' / project / 'LICENSE.TXT')
+            relative = f'{project}/LICENSE.TXT'
+            source_license = _checked_file(llvm_source / relative, compiler_seal['files'][relative]['sha256'])
+            _copied_file(source_license, prefix / 'share/licenses' / relative)
         _copied_file(ROOT / 'LICENSE', prefix / 'share/licenses/slopjective-c/LICENSE')
         portable_payload = portable_services.stage_payload(prefix, registration, commands)
         task_payload = task_services.stage_payload(prefix, host, commands)
@@ -399,14 +428,17 @@ def package_registration(clang: Path, llvm_source: Path, bootstrap_report: Path,
                 'bootstrap_llvm': {key: llvm[key] for key in ('version', 'revision')},
                 'bootstrap_builtins_sha256': registration['compiler_builtins']['sha256'],
                 'compiler_build': {key: producer[key] for key in ('base_build_id', 'patch_digest', 'configuration_sha256')},
+                'compiler_producer_seal_sha256': compiler_seal['seal_sha256'],
+                'compiler_inputs_key': compiler_seal['input_key'],
                 'host_requirements': _host_requirements(host), 'resource_dir': resource_dir,
                 'files': inventory(prefix), portable_services.KEY: portable_payload, task_services.KEY: task_payload}
-        if cxx := registration.get('cxx_toolchain'):
-            if (cxx['header_config_sha256'] != host['libcxx']['config_sha256'] or
-                    cxx['library_stub_sha256'] != host['libcxx']['stub_sha256']):
-                raise ValueError('Darwin package and compiler build selected different libc++ inputs')
-            data['compiler_host_libcxx'] = {key: cxx[key] for key in
-                                          ('header_config_sha256', 'library_stub_sha256', 'reported_version')}
+        cxx = producer_inputs['libcxx']
+        if (cxx['header_config_sha256'] != host['libcxx']['config_sha256'] or
+                cxx['library_stub_sha256'] != host['libcxx']['stub_sha256'] or
+                cxx['header_tree_sha256'] != host['libcxx_header_tree_sha256'] or
+                cxx['apple_clang_sha256'] != host['apple_clang_sha256']):
+            raise ValueError('Darwin package and compiler build selected different libc++ inputs')
+        data['compiler_host_libcxx'] = cxx
         if sanitizer_payload is not None:
             data[sanitizers.KEY] = sanitizer_payload
         seal = _digest(data)
@@ -420,6 +452,8 @@ def package_registration(clang: Path, llvm_source: Path, bootstrap_report: Path,
         pending.rename(archive)
     receipt = {'schema': RECEIPT_SCHEMA, 'status': 'PASS', 'support_truth': False, 'profile': PROFILE,
                'revision': revision, 'archive': archive.name, 'archive_sha256': _file_hash(archive),
+               'compiler_producer_seal_sha256': compiler_seal['seal_sha256'],
+               'compiler_inputs_key': compiler_seal['input_key'],
                'archive_bytes': archive.stat().st_size, 'seal_sha256': seal, 'host': host, 'commands': commands,
                portable_services.KEY: portable_payload, task_services.KEY: task_payload}
     if sanitizer_payload is not None:
@@ -601,7 +635,39 @@ def relocated_clang_arguments(prefix: Path, sdk_path: Path, resource: Path) -> l
             '-isysroot', sdk_path, '-resource-dir', resource, '-I', prefix / 'include']
 
 
+def _qualify_registry_order(native, defaults, objc, link, project, source, runtime, rpath, host, commands):
+    artifacts = {}
+    images = [project / name for name in REGISTRY_ORDER_IMAGES]
+    otool = host['tools']['otool']['path']
+    dependencies = [SYSTEM, '@rpath/' + runtime.name]
+    warnings = ['-Wall', '-Wextra', '-Werror']
+    for image, unit in zip(images, ('target', 'category', 'protocol', 'category'), strict=True):
+        obj = image.with_suffix('.o')
+        mode = ['-DDARWIN_REGISTRY_DUPLICATE'] if image == images[-1] else []
+        native(*objc, *warnings, *mode, '-c', source / ('registry_order_' + unit + '.m'), '-o', obj)
+        identifier = '@rpath/' + image.name
+        native(*link, '-dynamiclib', obj, runtime, '-Wl,-install_name,' + identifier,
+               '-Wl,-rpath,' + rpath, '-o', image)
+        artifacts[image.name] = verify_macho(image, 'dynamic_library')
+        artifacts[image.name]['load_paths'] = _load_paths(otool, image, [*dependencies, identifier], commands)
+    probe = project / 'registry-order'
+    obj = probe.with_suffix('.o')
+    native(*defaults, '-std=c17', *warnings, '-UNDEBUG', '-c', source / 'registry_order_probe.c', '-o', obj)
+    native(*link, obj, runtime, '-Wl,-rpath,' + rpath, '-o', probe)
+    artifacts[probe.name] = verify_macho(probe, 'executable')
+    artifacts[probe.name]['load_paths'] = _load_paths(otool, probe, dependencies, commands)
+    for mode, expected in REGISTRY_ORDER_WITNESSES.items():
+        if native(probe, mode, *images, trace_libraries=(mode != 'duplicate')) != expected:
+            raise ValueError(f'installed independent Darwin registry witness failed: {mode}')
+        if mode != 'duplicate':
+            for image in (runtime, *images[:-1]):
+                arc_consumer.loaded_library(commands[-1]['stderr'], image, str(image))
+    return artifacts
+
+
 def qualify(archive: Path, expected_sha256: str, output: Path) -> dict:
+    from . import darwin_sdk_debug
+
     require_apple_silicon()
     output = output.resolve()
     output.mkdir(parents=True)
@@ -651,12 +717,6 @@ def qualify(archive: Path, expected_sha256: str, output: Path) -> dict:
         native(*link, '-dynamiclib', 'late.o', 'liblate-parent.dylib', runtime, '-Wl,-install_name,@rpath/liblate.dylib',
                '-Wl,-rpath,@loader_path', '-Wl,-rpath,' + rpath, '-o', 'liblate.dylib')
         native(driver, 'main.o', 'libprovider.a', '-o', 'dynamic')
-        debug = project / 'static.dSYM'
-        native(host['tools']['dsymutil']['path'], 'static', '-o', debug)
-        debug_file = debug / 'Contents/Resources/DWARF/static'
-        native(dwarf, '--verify', debug_file)
-        if 'DW_TAG_compile_unit' not in native(dwarf, '--debug-info', debug_file):
-            raise ValueError('relocated compiler output lacks native DWARF compilation units')
         reports = {}
         for name, kind, dependencies in (
                 ('provider.o', 'object', None), ('static', 'executable', [SYSTEM]),
@@ -672,9 +732,21 @@ def qualify(archive: Path, expected_sha256: str, output: Path) -> dict:
                 reports[name]['rpaths'] = _rpaths(host['tools']['otool']['path'], artifact, expected_rpaths[name], commands)
                 reports[name]['deployment'] = _deployment(host['tools']['otool']['path'], artifact, commands,
                                                            sdk_version=host['sdk_version'])
-        reports['debug'] = verify_macho(debug_file, 'debug_info')
-        if native(project / 'static') != WITNESS or native(project / 'dynamic', project / 'liblate.dylib') != WITNESS:
+        reports['debug'] = darwin_sdk_debug.qualify(
+            native, dwarf, host['tools']['dsymutil']['path'], project, prefix / DEMO)
+        if (native(project / 'static') != WITNESS or
+                native(project / 'dynamic', project / 'liblate.dylib', trace_libraries=True) !=
+                LATE_REGISTRATION_WITNESS):
             raise ValueError('cold relocated compiler/runtime witness failed')
+        dynamic_trace = commands[-1]['stderr']
+        reports['dynamic']['loaded_images'] = {
+            library.name: arc_consumer.loaded_library(dynamic_trace, library, str(library))
+            for library in (runtime, project / 'liblate.dylib', project / 'liblate-parent.dylib')
+        }
+        report['late_registration_imports'] = late_registration_imports(
+            lambda *args, label: native(*args), {name: project / name for name in LATE_REGISTRATION_IMPORTS})
+        reports.update(_qualify_registry_order(native, defaults, objc, link, project, prefix / DEMO,
+                                               runtime, rpath, host, commands))
         for family, sources, witness, flags in (
                 ('typed-method', TYPED_METHOD_SOURCES, TYPED_METHOD_WITNESS, []),
                 ('managed-layout', MANAGED_LAYOUT_SOURCES, MANAGED_LAYOUT_WITNESS, []),
@@ -698,6 +770,8 @@ def qualify(archive: Path, expected_sha256: str, output: Path) -> dict:
                 raise ValueError(f'installed Darwin {family} witness failed')
             reports[family]['loaded_runtime'] = arc_consumer.loaded_runtime(commands[-1]['stderr'], runtime)
         report['arc'] = arc_consumer.qualify_consumer(prefix, manifest, host, output / arc_consumer.DIRECTORY, commands)
+        report['cmake_project'] = cmake_consumer.qualify(
+            prefix, manifest, host, output / cmake_consumer.DIRECTORY, commands)
         if portable_services.KEY in manifest:
             report[portable_services.KEY] = portable_services.qualify_consumer(
                 prefix, manifest, host, output / portable_services.DIRECTORY, commands)

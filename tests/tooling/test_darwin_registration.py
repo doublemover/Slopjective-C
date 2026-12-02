@@ -22,12 +22,17 @@ def test_darwin_cpp_arc_witness_has_no_undeclared_runtime_calls():
     compiler = shutil.which('clang')
     if compiler is None:
         pytest.skip('stock Clang is needed for the Darwin declaration check')
-    result = subprocess.run([compiler, '--target=arm64-apple-macos15.0', '-std=c++20',
-        '-fsyntax-only', '-Wall', '-Wextra', '-Werror', '-nostdinc++', '-ffreestanding',
-        '-fobjc-arc', '-fblocks', '-fexceptions', '-fno-objc-exceptions',
-        '-I', darwin_registration.RUNTIME_HEADER.parent,
-        darwin_registration.FIXTURES / 'arc_unwind.mm'], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
+    objc_runtime = 'macosx-15.0' if sys.platform == 'darwin' else 'gnustep-2.2'
+    flags = [compiler, '-fsyntax-only', '-Wall', '-Wextra', '-Werror',
+             '-I', darwin_registration.RUNTIME_HEADER.parent]
+    for source, mode in (
+            ('arc_unwind.mm', ['-std=c++20', '-fobjc-runtime=' + objc_runtime,
+                              '-fobjc-arc', '-fblocks', '-fexceptions', '-fno-objc-exceptions']),
+            ('arc_unwind_provider.m', ['-std=c17', '-fobjc-runtime=' + objc_runtime, '-fno-objc-arc']),
+            ('arc_unwind_boundary.cpp', ['-std=c++20', '-fexceptions'])):
+        result = subprocess.run([*flags, *mode, darwin_registration.FIXTURES / source],
+                                capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
 
 
 def test_experimental_profile_binds_separate_patch_and_native_job_budget():
@@ -191,6 +196,23 @@ def test_portable_services_link_current_sources_and_run_after_relocation(monkeyp
 
 
 @pytest.mark.skipif(sys.platform != 'linux' or not shutil.which('cc'), reason='LP64 C registry control uses Linux cc')
+def test_owned_protocol_category_registration(tmp_path):
+    binary = tmp_path / 'protocol-category'
+    subprocess.run(['cc', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread', '-I',
+                    darwin_registration.RUNTIME.parent, darwin_registration.FIXTURES / 'protocol_category.c',
+                    '-o', binary], check=True)
+    subprocess.run([binary], check=True)
+    for argument, diagnostic in (
+        ('protocol', 'conflicting protocol definition'),
+        ('category', 'duplicate category name on a class'),
+        ('selector', 'duplicate category selector on a class'),
+    ):
+        result = subprocess.run([binary, argument], capture_output=True, text=True)
+        assert result.returncode == -signal.SIGABRT
+        assert diagnostic in result.stderr
+
+
+@pytest.mark.skipif(sys.platform != 'linux' or not shutil.which('cc'), reason='LP64 C registry control uses Linux cc')
 def test_owned_registry_lookup_and_negative_metadata_controls(tmp_path):
     harness = tmp_path / 'harness.c'
     harness.write_text('''
@@ -269,6 +291,8 @@ int main(int argc, char **argv) {
     objc3_darwin_allocate_v1(&root);
   const struct class_record *child_batch[] = {&child};
   objc3_darwin_register_v1(child_batch, 1);
+  if (objc3_darwin_superclass_v1(&child))
+    return 16;
   if (strcmp(control, "missing-superclass") == 0)
     objc3_darwin_class_v1("Child");
   if (strcmp(control, "cyclic-superclass") == 0) {
@@ -360,6 +384,7 @@ int main(int argc, char **argv) {
   if (instances || objc3_darwin_allocate_v1(NULL))
     return 7;
   if (objc3_darwin_class_v1("Child") != &child ||
+      objc3_darwin_superclass_v1(&child) != &root ||
       objc3_darwin_lookup_v1(&child, &selector)(&child, &selector) != 42)
     return 8;
   void *derived = objc3_darwin_allocate_v1(&child);

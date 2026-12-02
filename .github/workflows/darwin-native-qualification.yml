@@ -11,6 +11,9 @@ on:
       sdk:
         type: string
         required: true
+      row:
+        type: string
+        required: true
       artifact_suffix:
         type: string
         required: true
@@ -134,32 +137,57 @@ jobs:
         id: compiler-key
         shell: bash
         run: |
-          inventory=$(printf '%s\n' "${ImageVersion:-unknown}" "$(cmake --version)" "$(ninja --version)" "$(python --version)")
-          printf 'digest=%s\n' "$(printf '%s' "$inventory" | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          evidence="$RUNNER_TEMP/darwin-bootstrap-evidence"
+          python -B -m scripts.objc3c_toolchain.darwin_registration \
+            --profile macos-arm64-registration-experimental --compiler-plan-only \
+            --bootstrap-report "$evidence/result/report.json" --output-dir "$evidence/compiler-plan"
+          python - "$evidence/compiler-plan/report.json" <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          plan = json.loads(Path(sys.argv[1]).read_text())
+          key = plan['compiler_inputs_key']
+          if plan['status'] != 'compiler-inputs-planned' or not re.fullmatch('[0-9a-f]{64}', key):
+              raise SystemExit('The native Darwin compiler did not emit a valid cache key')
+          with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
+              print(f'digest={key}', file=output)
+          PY
       - name: Restore patched native Clang products
         if: steps.runtime.outputs.selected == 'true'
         id: compiler-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/darwin-compiler-cache
-          key: darwin-clang-v1-${{ inputs.xcode_build }}-${{ steps.compiler-key.outputs.digest }}-${{ env.LLVM_ARCHIVE_SHA256 }}-${{ hashFiles('toolchains/llvm/manifest.json', 'toolchains/llvm/cmake/**', 'toolchains/llvm/patches/**', 'toolchains/llvm/experimental/darwin-registration.*', 'scripts/objc3c_toolchain/darwin_compiler_cache.py') }}
+          key: darwin-clang-v2-${{ inputs.row }}-${{ steps.compiler-key.outputs.digest }}
       - name: Build and qualify experimental Objective-C 3 registration
         if: steps.runtime.outputs.selected == 'true'
+        id: build-sdk
         shell: bash
         env:
           RUN_SANITIZERS: ${{ steps.runtime.outputs.sanitizers }}
+          COMPILER_INPUTS_KEY: ${{ steps.compiler-key.outputs.digest }}
         run: |
           evidence="$RUNNER_TEMP/darwin-bootstrap-evidence"
           options=()
           if [[ "$RUN_SANITIZERS" == true ]]; then
             options+=(--sdk-sanitizers)
           fi
+          record_compiler() {
+            if [[ -f "$RUNNER_TEMP/darwin-compiler-cache/$COMPILER_INPUTS_KEY/compiler.json" ]]; then
+              echo 'producer_ready=true' >> "$GITHUB_OUTPUT"
+            fi
+          }
+          trap record_compiler EXIT
           python -B -m scripts.objc3c_toolchain darwin build-sdk --fetch "${options[@]}" \
             --compiler-cache "$RUNNER_TEMP/darwin-compiler-cache" \
+            --expected-compiler-inputs "$COMPILER_INPUTS_KEY" \
             --bootstrap-report "$evidence/result/report.json" \
             --output-dir "$evidence/runtime" 2>&1 | tee "$evidence/runtime.log"
       - name: Save the verified patched Clang products
-        if: steps.runtime.outputs.selected == 'true' && steps.compiler-cache.outputs.cache-hit != 'true'
+        if: ${{ !cancelled() && steps.build-sdk.outputs.producer_ready == 'true' && steps.compiler-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/darwin-compiler-cache
@@ -185,6 +213,7 @@ jobs:
     env:
       DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer
       HOMEBREW_NO_AUTO_UPDATE: "1"
+      EXPECTED_DARWIN_ROW: ${{ inputs.row }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -233,11 +262,15 @@ jobs:
           mkdir -p "$evidence"
           archive_sha=$(python3 - "$package/package.json" "$GITHUB_SHA" <<'PY'
           import json
+          import os
+          import re
           import sys
           from pathlib import Path
 
           receipt = json.loads(Path(sys.argv[1]).read_text())
-          if receipt['revision'] != sys.argv[2] or receipt['status'] != 'PASS':
+          if (receipt['revision'] != sys.argv[2] or receipt['status'] != 'PASS' or
+                  receipt['host']['row'] != os.environ['EXPECTED_DARWIN_ROW'] or
+                  not re.fullmatch('[0-9a-f]{64}', receipt['compiler_producer_seal_sha256'])):
               raise SystemExit('The SDK producer receipt does not match the checked-out compiler revision')
           print(receipt['archive_sha256'])
           PY
@@ -302,6 +335,7 @@ jobs:
       XSCOMIC_OUTCOME: ${{ needs.xscomic.result }}
       RUNTIME_SELECTED: ${{ needs.bootstrap.outputs.runtime_selected }}
       SANITIZERS_SELECTED: ${{ needs.bootstrap.outputs.sanitizers_selected }}
+      EXPECTED_DARWIN_ROW: ${{ inputs.row }}
     steps:
       - name: Require successful native execution
         shell: bash
@@ -325,7 +359,8 @@ jobs:
         run: |
           python3 -B -m scripts.objc3c_toolchain.darwin_evidence \
             --evidence out/native-darwin-evidence --revision "$GITHUB_SHA" \
-            --outcome "$NATIVE_OUTCOME" --mode "$DARWIN_EVIDENCE_MODE" | tee out/darwin-terminal.json
+            --outcome "$NATIVE_OUTCOME" --mode "$DARWIN_EVIDENCE_MODE" \
+            --expected-row "$EXPECTED_DARWIN_ROW" | tee out/darwin-terminal.json
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: env.RUNTIME_SELECTED == 'true'
         with:

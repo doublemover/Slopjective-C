@@ -991,6 +991,30 @@ bool HasDeclarationCheckedKeyPathAccess(const clang::NamedDecl *declaration) {
   });
 }
 
+bool HasDeclarationCheckedKeyPathSubscript(const clang::NamedDecl *declaration,
+                                           bool require_update) {
+  return HasPublishedExpression(declaration, [require_update](const clang::Stmt *statement) {
+    struct Subscripts : clang::DynamicRecursiveASTVisitor {
+      explicit Subscripts(bool require_update) : require_update(require_update) {}
+      bool require_update;
+      bool found = false;
+      bool VisitPseudoObjectExpr(clang::PseudoObjectExpr *expression) override {
+        const auto *checked = clang::getObjC3CheckedKeyPathSyntax(expression);
+        if (!checked || !clang::getObjC3KeyPathSubscript(checked->getOperand()))
+          return true;
+        const auto *written = checked->getOperand()->IgnoreParenImpCasts();
+        const auto *assignment = llvm::dyn_cast<clang::CompoundAssignOperator>(written);
+        const auto *increment = llvm::dyn_cast<clang::UnaryOperator>(written);
+        found |= !require_update || assignment ||
+                 (increment && increment->isIncrementDecrementOp());
+        return true;
+      }
+    } visitor(require_update);
+    visitor.TraverseStmt(const_cast<clang::Stmt *>(statement));
+    return visitor.found;
+  });
+}
+
 bool HasDeclarationNullableKeyPathWrite(const clang::NamedDecl *declaration) {
   return HasPublishedExpression(declaration,[](const clang::Stmt *statement) {
     struct Literals : clang::DynamicRecursiveASTVisitor {

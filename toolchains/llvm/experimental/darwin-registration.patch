@@ -473,7 +473,7 @@ index 876b8069a2b3ae833696aef941287d6c4498cc12..5356ef1eed7f0e843a81e88bf976e6fe
    const auto *Record = Type->getAsRecordDecl();
    const auto *Definition = Record ? Record->getDefinition() : nullptr;
 diff --git a/clang/lib/CodeGen/CGObjCGNU.cpp b/clang/lib/CodeGen/CGObjCGNU.cpp
-index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd501255825aea05b 100644
+index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58be2dfe249 100644
 --- a/clang/lib/CodeGen/CGObjCGNU.cpp
 +++ b/clang/lib/CodeGen/CGObjCGNU.cpp
 @@ -16,9 +16,12 @@
@@ -489,7 +489,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
  #include "CGObjCRuntime.h"
  #include "CodeGenFunction.h"
  #include "CodeGenModule.h"
-@@ -48,6 +51,78 @@ using namespace CodeGen;
+@@ -48,6 +51,78 @@
  
  namespace {
  
@@ -568,7 +568,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
  /// Class that lazily initialises the runtime function.  Avoids inserting the
  /// types and the function declaration into a module if they're not used, and
  /// avoids constructing the type more than once if it's used more than once.
-@@ -609,7 +684,7 @@ public:
+@@ -609,7 +684,7 @@
    }
    llvm::Constant *GetConstantSelector(const ObjCMethodDecl *M) {
      return GetConstantSelector(M->getSelector(),
@@ -577,15 +577,17 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
    }
    llvm::Constant *GetEHType(QualType T) override;
  
-@@ -956,6 +1031,7 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
+@@ -956,6 +1031,9 @@
    };
    static const char *const SectionsBaseNames[8];
    static const char *const PECOFFSectionsBaseNames[8];
 +  SmallVector<llvm::Constant *, 4> DarwinClasses;
++  SmallVector<llvm::Constant *, 4> DarwinProtocols;
++  llvm::StringMap<llvm::Constant *> DarwinProtocolReferences;
    template<SectionKind K>
    std::string sectionName() {
      if (CGM.getTriple().isOSBinFormatCOFF()) {
-@@ -1013,6 +1089,9 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
+@@ -1013,6 +1091,9 @@
    }
  
    ConstantAddress GenerateConstantString(const StringLiteral *SL) override {
@@ -595,7 +597,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
  
      auto Str = SL->getString();
      CharUnits Align = CGM.getPointerAlign();
-@@ -1247,6 +1326,12 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
+@@ -1247,6 +1328,12 @@
          CGObjCGNU::EnforceType(Builder, ObjCSuper.emitRawPointer(CGF),
                                 PtrToObjCSuperTy),
          cmd};
@@ -608,7 +610,92 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
      return CGF.EmitNounwindRuntimeCall(MsgLookupSuperFn, lookupArgs);
    }
  
-@@ -1483,6 +1568,8 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
+@@ -1354,6 +1441,13 @@
+   llvm::Value *GenerateProtocolRef(CodeGenFunction &CGF,
+                                    const ObjCProtocolDecl *PD) override {
+     auto Name = PD->getObjCRuntimeNameAsString().str();
++    if (isObjC3DarwinRegistration(CGM)) {
++      if (PD->getDefinition())
++        GenerateProtocolRef(PD);
++      auto *Type = llvm::FunctionType::get(ProtocolPtrTy, {PtrTy}, false);
++      auto Lookup = CGM.CreateRuntimeFunction(Type, "objc3_darwin_protocol_v1");
++      return CGF.EmitNounwindRuntimeCall(Lookup, {MakeConstantString(Name)});
++    }
+     auto *&Ref = ExistingProtocolRefs[Name];
+     if (!Ref) {
+       auto *&Protocol = ExistingProtocols[Name];
+@@ -1390,8 +1484,28 @@
+   }
+ 
+   void GenerateProtocol(const ObjCProtocolDecl *PD) override {
+-    // Do nothing - we only emit referenced protocols.
++    // Other GNUstep targets emit only referenced protocols. Darwin's named
++    // registry also serves clients that discover an image's declarations.
++    if (isObjC3DarwinRegistration(CGM) && PD->isThisDeclarationADefinition() &&
++        !PD->hasAttr<ObjCNonRuntimeProtocolAttr>())
++      GenerateProtocolRef(PD);
++  }
++
++  llvm::Constant *GetDarwinProtocolReference(StringRef Name) {
++    auto *&Reference = DarwinProtocolReferences[Name];
++    if (!Reference) {
++      ConstantInitBuilder Builder(CGM);
++      auto Record = Builder.beginStruct();
++      Record.addNullPointer(PtrTy); // Name-only reference ABI.
++      Record.add(MakeConstantString(Name));
++      for (unsigned I = 0; I != 5; ++I)
++        Record.addNullPointer(PtrTy); // Parent and method tables.
++      Reference = Record.finishAndCreateGlobal(".objc3_protocol_reference",
++          CGM.getPointerAlign(), true, llvm::GlobalValue::PrivateLinkage);
++    }
++    return Reference;
+   }
++
+   llvm::Constant *GenerateProtocolRef(const ObjCProtocolDecl *PD) override {
+     std::string ProtocolName = PD->getObjCRuntimeNameAsString().str();
+     auto *&Protocol = ExistingProtocols[ProtocolName];
+@@ -1407,6 +1521,8 @@
+     if (const ObjCProtocolDecl *Def = PD->getDefinition())
+       PD = Def;
+     else {
++      if (isObjC3DarwinRegistration(CGM))
++        return GetDarwinProtocolReference(ProtocolName);
+       // If there is no definition, then create an external linkage symbol and
+       // hope that someone else fills it in for us (and fail to link if they
+       // don't).
+@@ -1417,6 +1533,13 @@
+       return Protocol;
+     }
+ 
++    bool DarwinRegistration = isObjC3DarwinRegistration(CGM);
++    if (DarwinRegistration && !PD->properties().empty()) {
++      CGM.Error(PD->getLocation(),
++                "experimental Darwin runtime protocols support method declarations");
++      return NULLPtr;
++    }
++
+     SmallVector<llvm::Constant*, 16> Protocols;
+     auto RuntimeProtocols =
+         GetRuntimeProtocolList(PD->protocol_begin(), PD->protocol_end());
+@@ -1454,9 +1577,14 @@
+     ProtocolBuilder.add(GeneratePropertyList(nullptr, PD, true, true));
+ 
+     auto *GV = ProtocolBuilder.finishAndCreateGlobal(SymName,
+-        CGM.getPointerAlign(), false, llvm::GlobalValue::ExternalLinkage);
+-    GV->setSection(sectionName<ProtocolSection>());
+-    GV->setComdat(TheModule.getOrInsertComdat(SymName));
++        CGM.getPointerAlign(), false, DarwinRegistration
++            ? llvm::GlobalValue::InternalLinkage : llvm::GlobalValue::ExternalLinkage);
++    if (DarwinRegistration) {
++      DarwinProtocols.push_back(GV);
++    } else {
++      GV->setSection(sectionName<ProtocolSection>());
++      GV->setComdat(TheModule.getOrInsertComdat(SymName));
++    }
+     if (OldGV) {
+       OldGV->replaceAllUsesWith(GV);
+       OldGV->removeFromParent();
+@@ -1483,6 +1611,8 @@
      return MangledTypes;
    }
    llvm::Constant  *GetTypeString(llvm::StringRef TypeEncoding) {
@@ -617,7 +704,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
      if (TypeEncoding.empty())
        return NULLPtr;
      std::string MangledTypes =
-@@ -1509,14 +1596,18 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
+@@ -1509,14 +1639,18 @@
        return GV;
      ConstantInitBuilder builder(CGM);
      auto SelBuilder = builder.beginStruct();
@@ -640,34 +727,47 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
      return GV;
    }
    llvm::StructType *emptyStruct = nullptr;
-@@ -1565,7 +1656,80 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
+@@ -1565,7 +1699,93 @@
    CatchTypeInfo getCatchAllTypeInfo() override {
      return CGM.getCXXABI().getCatchAllTypeInfo();
    }
 +  llvm::Function *EmitDarwinRegistration() {
-+    if (!Categories.empty() || !ClassAliases.empty() || EmittedProtocol ||
-+        EmittedProtocolRef) {
++    if (!ClassAliases.empty()) {
 +      CGM.Error(SourceLocation(),
-+                "experimental Darwin registration supports only root classes");
++                "experimental Darwin registration does not support class aliases");
 +      return nullptr;
 +    }
-+    if (DarwinClasses.empty())
++    if (DarwinClasses.empty() && DarwinProtocols.empty() && Categories.empty())
 +      return nullptr;
 +
-+    // A translation unit passes its own class records. LLVM emits the standard
-+    // Mach-O initializer, and archive selection follows the class reference.
-+    auto *TableType = llvm::ArrayType::get(PtrTy, DarwinClasses.size());
-+    auto *Table = new llvm::GlobalVariable(
-+        TheModule, TableType, true, llvm::GlobalValue::InternalLinkage,
-+        llvm::ConstantArray::get(TableType, DarwinClasses), ".objc3_classes");
++    // A translation unit publishes one batch through its Mach-O initializer.
++    auto MakeTable = [&](StringRef Name, ArrayRef<llvm::Constant *> Records)
++        -> llvm::Constant * {
++      if (Records.empty())
++        return NULLPtr;
++      auto *Type = llvm::ArrayType::get(PtrTy, Records.size());
++      return new llvm::GlobalVariable(
++          TheModule, Type, true, llvm::GlobalValue::InternalLinkage,
++          llvm::ConstantArray::get(Type, Records), Name);
++    };
 +    auto *Ctor = llvm::Function::Create(
 +        llvm::FunctionType::get(llvm::Type::getVoidTy(VMContext), false),
 +        llvm::GlobalValue::InternalLinkage, ".objc3_darwin_load", &TheModule);
 +    CGBuilderTy B(CGM, VMContext);
 +    B.SetInsertPoint(llvm::BasicBlock::Create(VMContext, "entry", Ctor));
-+    CallRuntimeFunction(
-+        B, "objc3_darwin_register_v1",
-+        {Table, llvm::ConstantInt::get(SizeTy, DarwinClasses.size())});
++    auto *Classes = MakeTable(".objc3_classes", DarwinClasses);
++    auto *ClassCount = llvm::ConstantInt::get(SizeTy, DarwinClasses.size());
++    if (DarwinProtocols.empty() && Categories.empty()) {
++      CallRuntimeFunction(B, "objc3_darwin_register_v1", {Classes, ClassCount});
++    } else {
++      CallRuntimeFunction(
++          B, "objc3_darwin_register_records_v1",
++          {Classes, ClassCount,
++           MakeTable(".objc3_protocols", DarwinProtocols),
++           llvm::ConstantInt::get(SizeTy, DarwinProtocols.size()),
++           MakeTable(".objc3_categories", Categories),
++           llvm::ConstantInt::get(SizeTy, Categories.size())});
++    }
 +    B.CreateRetVoid();
 +    return Ctor;
 +  }
@@ -721,7 +821,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
      // A COFF translation unit with no Objective-C metadata needs no runtime
      // registration. Emitting only zero-sized section sentinels creates an
      // entirely empty .objcrt section, which COFF linkers may discard even
-@@ -1749,6 +1913,17 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
+@@ -1749,6 +1969,17 @@
                                const ObjCIvarDecl *Ivar) override {
      const ObjCInterfaceDecl *ContainingInterface =
          Ivar->getContainingInterface();
@@ -739,7 +839,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
      const std::string Name =
          GetIVarOffsetVariableName(ContainingInterface, Ivar);
      llvm::GlobalVariable *IvarOffsetPointer = TheModule.getNamedGlobal(Name);
-@@ -1773,6 +1948,85 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
+@@ -1773,6 +2004,79 @@
      // Get the class name
      ObjCInterfaceDecl *classDecl =
          const_cast<ObjCInterfaceDecl *>(OID->getClassInterface());
@@ -798,12 +898,6 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
 +                  "experimental Darwin registration needs a declared root class");
 +        return;
 +      }
-+      if (!GetRuntimeProtocolList(classDecl->all_referenced_protocol_begin(),
-+                                  classDecl->all_referenced_protocol_end()).empty()) {
-+        CGM.Error(OID->getLocation(),
-+                  "experimental Darwin registration requires compile-time protocols");
-+        return;
-+      }
 +      if (llvm::any_of(classDecl->properties(), [](const ObjCPropertyDecl *Property) {
 +            return Property->isAtomic();
 +          })) {
@@ -825,7 +919,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
      std::string className = classDecl->getObjCRuntimeNameAsString().str();
      auto *classNameConstant = MakeConstantString(className);
  
-@@ -1865,22 +2119,24 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
+@@ -1865,22 +2169,24 @@
      // const char *name;
      classFields.add(classNameConstant);
      // long version;
@@ -860,7 +954,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
  
      if (classDecl->all_declared_ivar_begin() == nullptr)
        classFields.addNullPointer(PtrTy);
-@@ -1920,8 +2176,11 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
+@@ -1920,8 +2226,11 @@
          uint64_t BaseOffset = ComputeIvarBaseOffset(CGM, OID, IVD);
          // A subclass may reuse superclass tail padding. The nonfragile
          // displacement is signed even when the absolute layout offsets are not.
@@ -874,7 +968,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
          if (!llvm::isIntN(IntTy->getBitWidth(), Offset)) {
            CGM.Error(IVD->getLocation(), "GNUstep ivar offset exceeds the signed runtime ABI range");
            Offset = 0;
-@@ -1935,15 +2194,21 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
+@@ -1935,15 +2244,21 @@
            OffsetVar = new llvm::GlobalVariable(TheModule, IntTy,
              false, llvm::GlobalValue::ExternalLinkage,
              OffsetValue, OffsetName);
@@ -899,7 +993,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
          ivarBuilder.add(OffsetVar);
          // Ivar size
          ivarBuilder.addInt(Int32Ty,
-@@ -2023,7 +2288,8 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
+@@ -2023,7 +2338,8 @@
          CGM.getPointerAlign(), false, llvm::GlobalValue::ExternalLinkage);
  
      auto *classRefSymbol = GetClassVar(className);
@@ -909,7 +1003,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
      classRefSymbol->setInitializer(classStruct);
  
      if (IsCOFF) {
-@@ -2063,6 +2329,11 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
+@@ -2063,6 +2379,11 @@
      }
      assert(classStruct->getName() == SymbolForClass(className));
  
@@ -921,7 +1015,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
      auto classInitRef = new llvm::GlobalVariable(TheModule,
          classStruct->getType(), false, llvm::GlobalValue::ExternalLinkage,
          classStruct, ManglePublicSymbol("OBJC_INIT_CLASS_") + className);
-@@ -2654,7 +2925,7 @@ llvm::Value *CGObjCGNU::GetSelector(CodeGenFunction &CGF, Selector Sel) {
+@@ -2654,7 +2975,7 @@
  
  llvm::Value *CGObjCGNU::GetSelector(CodeGenFunction &CGF,
                                      const ObjCMethodDecl *Method) {
@@ -930,7 +1024,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
    return GetTypedSelector(CGF, Method->getSelector(), SelTypes);
  }
  
-@@ -2829,6 +3100,16 @@ CGObjCGNU::GenerateMessageSendSuper(CodeGenFunction &CGF,
+@@ -2829,6 +3150,16 @@
                                      const CallArgList &CallArgs,
                                      const ObjCMethodDecl *Method) {
    CGBuilderTy &Builder = CGF.Builder;
@@ -947,7 +1041,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
    if (CGM.getLangOpts().getGC() == LangOptions::GCOnly) {
      if (Sel == RetainSel || Sel == AutoreleaseSel) {
        return RValue::get(EnforceType(Builder, Receiver,
-@@ -2839,7 +3120,7 @@ CGObjCGNU::GenerateMessageSendSuper(CodeGenFunction &CGF,
+@@ -2839,7 +3170,7 @@
      }
    }
  
@@ -956,7 +1050,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
    CallArgList ActualArgs;
  
    ActualArgs.add(RValue::get(EnforceType(Builder, Receiver, IdTy)), ASTIdTy);
-@@ -2860,6 +3141,12 @@ CGObjCGNU::GenerateMessageSendSuper(CodeGenFunction &CGF,
+@@ -2860,6 +3191,12 @@
          Builder.CreateAlignedLoad(IdTy, ReceiverClass, CGF.getPointerAlign());
      }
      ReceiverClass = EnforceType(Builder, ReceiverClass, IdTy);
@@ -969,7 +1063,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
    } else {
      if (isCategoryImpl) {
        llvm::FunctionCallee classLookupFunction = nullptr;
-@@ -2947,6 +3234,13 @@ CGObjCGNU::GenerateMessageSend(CodeGenFunction &CGF,
+@@ -2947,6 +3284,13 @@
                                 const ObjCInterfaceDecl *Class,
                                 const ObjCMethodDecl *Method) {
    CGBuilderTy &Builder = CGF.Builder;
@@ -983,7 +1077,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
  
    // Strip out message sends to retain / release in GC mode
    if (CGM.getLangOpts().getGC() == LangOptions::GCOnly) {
-@@ -3029,6 +3323,15 @@ CGObjCGNU::GenerateMessageSend(CodeGenFunction &CGF,
+@@ -3029,6 +3373,15 @@
        }
      }
  
@@ -999,7 +1093,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
      // If the return value isn't flagged as unused, and the result
      // type isn't in our narrow set where we assume compatibility,
      // we need a nil check to ensure a nil value.
-@@ -3097,6 +3400,8 @@ CGObjCGNU::GenerateMessageSend(CodeGenFunction &CGF,
+@@ -3097,6 +3450,8 @@
    // If this is a direct method, just emit it here.
    if (isDirect)
      imp = GenerateMethod(Method, Method->getClassInterface());
@@ -1008,7 +1102,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
    else
      // If we have non-legacy dispatch specified, we try using the
      // objc_msgSend() functions.  These are not supported on all platforms
-@@ -3173,7 +3478,12 @@ CGObjCGNU::GenerateMessageSend(CodeGenFunction &CGF,
+@@ -3173,7 +3528,12 @@
        if (llvm::Value *v = msgRet.getScalarVal()) {
          llvm::PHINode *phi = Builder.CreatePHI(v->getType(), 2);
          phi->addIncoming(v, nonNilPathBB);
@@ -1022,7 +1116,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
          msgRet = RValue::get(phi);
        }
      } else if (msgRet.isAggregate()) {
-@@ -3255,8 +3565,7 @@ GenerateMethodList(StringRef ClassName,
+@@ -3255,8 +3615,7 @@
      auto Method = MethodArray.beginStruct(ObjCMethodTy);
      if (isV2ABI) {
        Method.add(FnPtr);
@@ -1032,6 +1126,27 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..a007516a74d5e07880b0020fd5012558
        Method.add(MakeConstantString(Context.getObjCEncodingForMethodDecl(OMD, true)));
      } else {
        Method.add(MakeConstantString(OMD->getSelector().getAsString()));
+@@ -3672,6 +4031,20 @@
+ 
+   // Collect the names of referenced protocols
+   const ObjCCategoryDecl *CatDecl = OCD->getCategoryDecl();
++  if (isObjC3DarwinRegistration(CGM)) {
++    if (!CatDecl || !CatDecl->getIdentifier() ||
++        !CatDecl->properties().empty() || !OCD->property_impls().empty()) {
++      CGM.Error(OCD->getLocation(),
++                "experimental Darwin categories require a named method-only declaration");
++      return;
++    }
++    for (const ObjCMethodDecl *Method : OCD->methods())
++      if (!isDarwinRegistrationMethod(CGM, Method)) {
++        CGM.Error(Method->getLocation(),
++                  "experimental Darwin categories require supported typed methods");
++        return;
++      }
++  }
+ 
+   ConstantInitBuilder Builder(CGM);
+   auto Elements = Builder.beginStruct();
 diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
 index 230fd92b304414ccca79dd85d46cbc9a7c58b4c7..e3c062f42ad0a7984e1d7bfee377e05fed7e5e64 100644
 --- a/clang/lib/Driver/ToolChains/Clang.cpp
@@ -1137,3 +1252,27 @@ index 6d07d65..b9c8eef 100644
    if (L.ObjC)
      return L.CPlusPlus ? getObjCXXPersonality(Target, CGOpts, L)
                         : getObjCPersonality(Target, CGOpts, L);
+diff --git a/clang/lib/Sema/SemaDeclObjC.cpp b/clang/lib/Sema/SemaDeclObjC.cpp
+index fdb1e1d7d0c39df83e8dcdd1ee34f4b15d5d6113..aa9c26b76335bd0c146618e5d877f82f615cd493 100644
+--- a/clang/lib/Sema/SemaDeclObjC.cpp
++++ b/clang/lib/Sema/SemaDeclObjC.cpp
+@@ -21,6 +21,7 @@
+ #include "clang/AST/ObjC3Isolation.h"
+ #include "clang/AST/ASTMutationListener.h"
+ #include "clang/AST/DeclObjC.h"
++#include "clang/AST/ObjC3TypeContracts.h"
+ #include "clang/AST/DynamicRecursiveASTVisitor.h"
+ #include "clang/AST/Expr.h"
+ #include "clang/AST/ExprObjC.h"
+@@ -1342,6 +1343,11 @@
+ 
+ static bool NestedProtocolHasNoDefinition(Sema &S, ObjCProtocolDecl *PDecl,
+                                           ObjCProtocolDecl *&UndefinedProtocol) {
++  // This runtime resolves declared protocol adoptions when their providers
++  // register. Hidden definitions and compile-time protocols stay diagnosed.
++  if (!PDecl->hasDefinition() && !PDecl->isNonRuntimeProtocol() &&
++      isObjC3DarwinRegistrationRuntime(S.getASTContext()))
++    return false;
+   if (!PDecl->hasDefinition() ||
+       !S.isVisible(PDecl->getDefinition())) {
+     UndefinedProtocol = PDecl;

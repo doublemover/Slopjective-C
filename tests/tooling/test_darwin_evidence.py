@@ -1,4 +1,5 @@
 import json
+import hashlib
 from pathlib import Path
 import struct
 
@@ -16,12 +17,15 @@ def bootstrap_artifact(tmp_path):
     report = {'schema': 'objc3c.darwin-bootstrap-probe.v1', 'status': 'bootstrap-verified',
               'support_truth': False, 'checkout_revision': REVISION,
               'probe_sha256': evidence.file_digest(Path(evidence.__file__).with_name('darwin_bootstrap.py')),
-              'platform_identity': {'os': 'macOS', 'arch': 'arm64', 'sdk_version': evidence.SDK_VERSION},
-              'apple_toolchain': {'developer_tools_version': evidence.XCODE},
+              'platform_identity': {'os': 'macOS', 'arch': 'arm64', 'sdk_version': evidence.SDK_VERSION,
+                                    'row': 'xcode-16.4-sdk-15.5', 'sdk_settings_sha256': '1'*64},
+              'apple_toolchain': {'developer_tools_version': evidence.XCODE,
+                                  'sha256': dict.fromkeys(('clang', 'ld', 'lipo', 'otool', 'dsymutil'), '2'*64)},
               'deployment_target': evidence.DEPLOYMENT_TARGET,
               'artifacts': {}, 'commands': []}
     pinned = json.loads((evidence.ROOT / 'toolchains/llvm/manifest.json').read_text())['upstream']
-    report['llvm_identity'] = {'revision': pinned['commit'], 'version': pinned['tag'].removeprefix('llvmorg-')}
+    report['llvm_identity'] = {'revision': pinned['commit'], 'version': pinned['tag'].removeprefix('llvmorg-'),
+                               'tools': {name: {'sha256': '3'*64} for name in evidence.TOOLS}}
     for name, relative, kind in (
         ('object', 'answer.o', 'object'),
         ('debug_info', 'static.dSYM/Contents/Resources/DWARF/static', 'debug_info'),
@@ -41,27 +45,111 @@ def bootstrap_artifact(tmp_path):
     report['artifacts']['archive'] = {'members': ['answer.o'], 'sha256': evidence.file_digest(archive)}
     report_file = tmp_path / 'result/report.json'
     report_file.write_text(json.dumps(report))
-    (tmp_path / 'host.log').write_text(f'revision={REVISION}\narm64\n')
+    (tmp_path / 'host.log').write_text(f'revision={REVISION}\narm64\n{evidence.XCODE}\n{evidence.SDK_VERSION}\n')
     return tmp_path, report, report_file
 
 
-@pytest.mark.parametrize('defect', [None, 'different-source', 'failed', 'cancelled', 'missing-command', 'artifact'])
+@pytest.mark.parametrize('defect', [None, 'different-source', 'failed', 'cancelled', 'missing-command', 'artifact',
+                                    'different-row', 'different-sdk', 'missing-tool-digest'])
 def test_terminal_rechecks_retained_bootstrap_revision_commands_and_artifacts(bootstrap_artifact, defect):
     root, report, report_file = bootstrap_artifact
     outcome = defect if defect in ('failed', 'cancelled') else 'success'
     revision = 'c' * 40 if defect == 'different-source' else REVISION
+    expected_row = 'xcode-26.3-sdk-26.2' if defect == 'different-row' else 'xcode-16.4-sdk-15.5'
     if defect == 'missing-command':
         report['commands'].pop()
         report_file.write_text(json.dumps(report))
     if defect == 'artifact':
         binary = root / 'result/Relocated install/bin/dynamic'
         binary.write_bytes(binary.read_bytes() + b'changed')
+    if defect == 'different-sdk':
+        report['platform_identity']['sdk_version'] = '26.2'
+        report_file.write_text(json.dumps(report))
+    if defect == 'missing-tool-digest':
+        del report['apple_toolchain']['sha256']['ld']
+        report_file.write_text(json.dumps(report))
     if defect is None:
-        result = evidence.verify(root, revision, outcome=outcome, mode='bootstrap')
+        result = evidence.verify(root, revision, outcome=outcome, mode='bootstrap', expected_row=expected_row)
         assert result['status'] == 'PASS' and result['support_truth'] is False
     else:
         with pytest.raises(ValueError):
-            evidence.verify(root, revision, outcome=outcome, mode='bootstrap')
+            evidence.verify(root, revision, outcome=outcome, mode='bootstrap', expected_row=expected_row)
+
+
+def test_terminal_admits_the_second_exact_host_row(bootstrap_artifact):
+    root, report, report_file = bootstrap_artifact
+    report['platform_identity'].update(row='xcode-26.3-sdk-26.2', sdk_version='26.2')
+    report['apple_toolchain']['developer_tools_version'] = 'Xcode 26.3\nBuild version 17C529'
+    report_file.write_text(json.dumps(report))
+    (root / 'host.log').write_text(f'revision={REVISION}\narm64\nXcode 26.3\nBuild version 17C529\n26.2\n')
+    result = evidence.verify(root, REVISION, outcome='success', mode='bootstrap', expected_row='xcode-26.3-sdk-26.2')
+    assert result['platform']['row'] == 'xcode-26.3-sdk-26.2'
+
+
+def test_xcode_libcxx_fingerprint_covers_headers_beyond_config(tmp_path):
+    from scripts.objc3c_toolchain.darwin_registration import libcxx_header_tree
+
+    developer = tmp_path / 'Xcode' / 'Developer'
+    headers = developer / 'Toolchains' / 'include' / 'c++' / 'v1'
+    headers.mkdir(parents=True)
+    (headers / '__config').write_text('same configuration\n')
+    header = headers / 'limits'
+    header.write_text('original header\n')
+    original = libcxx_header_tree(headers, developer)
+    header.write_text('modified header\n')
+    assert libcxx_header_tree(headers, developer) != original
+    outside = tmp_path / 'foreign-header'
+    outside.write_text('outside selected Xcode\n')
+    header.unlink()
+    header.symlink_to(outside)
+    with pytest.raises(ValueError, match='escapes its selected Xcode tree'):
+        libcxx_header_tree(headers, developer)
+
+
+@pytest.mark.parametrize('cache_hit', (False, True))
+def test_terminal_rechecks_the_retained_compiler_product_and_build_route(bootstrap_artifact, monkeypatch, cache_hit):
+    root, bootstrap, _ = bootstrap_artifact
+    patch = evidence.ROOT / 'toolchains/llvm/experimental/darwin-registration.patch'
+    source = dict(upstream_commit='a'*40, upstream_tag='pinned', upstream_tag_object='b'*40)
+    base = {**source, 'build_id': 'base', 'patches': [], 'patch_digest': 'c'*64}
+    profile = {'target': 'arm64-apple-macos15.0', 'patch_sha256': 'd'*64}
+    monkeypatch.setattr(evidence, 'planned_development_identity', lambda _: base)
+    monkeypatch.setattr(evidence, 'load_profile', lambda: (profile, patch))
+    configure = ['-G', 'Ninja']
+    compiler = {'base_build_id': base['build_id'],
+                'patch_digest': hashlib.sha256(bytes.fromhex('c'*64 + 'd'*64)).hexdigest(),
+                'configuration_sha256': hashlib.sha256(json.dumps(configure).encode()).hexdigest()}
+    libcxx = dict.fromkeys(('header_config_sha256', 'header_tree_sha256', 'library_stub_sha256',
+                           'apple_clang_sha256'), 'e'*64)
+    libcxx['reported_version'] = 'Xcode libc++ 190100'
+    apple = bootstrap['apple_toolchain']
+    inputs = {**compiler, **{key: bootstrap['platform_identity'][key] for key in
+                             ('row', 'sdk_version', 'sdk_settings_sha256')},
+              'source': source, 'patches': [{'file': patch.relative_to(evidence.ROOT).as_posix(),
+                                             'sha256': profile['patch_sha256']}],
+              'configure': configure, 'target': profile['target'], 'xcode': apple['developer_tools_version'],
+              'apple_tools': apple['sha256'], 'libcxx': libcxx,
+              'bootstrap_tools': {key: row['sha256'] for key, row in bootstrap['llvm_identity']['tools'].items()}}
+    owner = evidence.darwin_compiler_cache
+    files = {name: {'kind': 'file', 'sha256': 'a'*64, 'mode': 0o755 if name == 'bin/clang' else 0o644}
+             for name in owner.FILES}
+    receipt = owner.make_receipt(inputs, files)
+    (root / 'compiler-producer.json').write_text(json.dumps(receipt))
+    (root / 'clang-version.log').write_text(f"{source['upstream_commit']} ObjC3-patches={compiler['patch_digest']} "
+                                           f"ObjC3-config={compiler['configuration_sha256']}\n")
+    labels = {'patched-clang': [{'argv': ['/producer/bin/clang', '--version'], 'log': 'clang-version.log'}]}
+    if not cache_hit:
+        labels['configure'] = [{'argv': ['/cmake', '-S', '/src', '-B', '/build', *configure,
+                                         '-DCLANG_OBJC3_CONFIG_DIGEST='+compiler['configuration_sha256']]}]
+        labels['build'] = [{'argv': ['/cmake', '--build', '/build']}]
+    report = {'compiler_producer': receipt, 'compiler_inputs_key': receipt['input_key'],
+              'profile': profile, 'cxx_toolchain': libcxx,
+              'compiler_build': {**compiler, 'cache_hit': cache_hit,
+                                 'artifact': {'path': '/producer/bin/clang', 'sha256': 'a'*64}}}
+    evidence.compiler_producer(root, report, bootstrap, labels)
+    report['compiler_build']['cache_hit'] = not cache_hit
+    with pytest.raises(ValueError, match='native build or cache reuse'):
+        evidence.compiler_producer(root, report, bootstrap, labels)
 
 
 def test_command_evidence_can_be_empty_but_never_linked(tmp_path):

@@ -81,7 +81,29 @@ independent write value once and destroys its resources.
 Published inline bodies that use checked key paths require
 `objc3.keypath-checked-access.v1`. Source-free replay reconstructs the
 accessors from the published method effects and the written key-path
-operations. The qualified source form uses inferred paths within functions
-and explicit `KeyPathGet` and `KeyPathSet`. Public spellings for checked path
-types, checked subscripts and checked object-routing accessors are follow-up
-work. Actor hops remain a separate change.
+operations. Use inferred paths with `KeyPathGet`, `KeyPathSet`, or typed
+subscripts. Checked reads support `tryValue`, `tryForce` and `tryOptional`.
+Simple subscript assignments use `tryValue(root[path] = value)` or
+`tryForce(root[path] = value)`, preserving the established assignment result
+after a successful setter or a nullable skip.
+
+Source-free checked subscript bodies also require
+`objc3.keypath-checked-subscripts.v1`. The installed package fixture runs
+the published read and write bodies from a relocated provider interface
+and object. It checks the original error identity, resource counts and
+stored fields and verifies that a bare checked write fails after import.
+
+Checked compound assignments and prefix/postfix updates support
+`tryValue` and `tryForce`. Each accessor carries its own checked error
+type. A getter failure stops the update before arithmetic or writeback.
+A setter failure releases the live values without returning an assignment
+result. Root, key and right-hand-side operands still evaluate once in that
+order. Compound updates follow the established missing-receiver read
+policy at the getter. Plain nullable writes retain their skip behavior.
+
+Published checked update bodies require `objc3.keypath-checked-updates.v1`
+in addition to the checked subscript capability. The package witnesses
+exercise the published update on success and at both failure boundaries.
+
+Public spellings for checked path types and checked object-routing
+accessors are follow-up work. Actor hops remain a separate change.

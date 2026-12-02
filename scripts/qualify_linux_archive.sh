@@ -89,6 +89,8 @@ cp -R "$OBJC3C_SDK_ROOT/share/objc3c/examples/native/." .
 if [ "$smoke" = 1 ]; then
 objc3c main.objc3 -O0 -g -o application
 env -u LD_LIBRARY_PATH ./application
+objc3c class-initialization.m -Werror -O2 -o class-initialization
+env -u LD_LIBRARY_PATH ./class-initialization
 python3 -B ./verify-symbolizer.py "$OBJC3C_SDK_ROOT" ./application
 python3 "$OBJC3C_SDK_ROOT/share/objc3c/examples/managed/build.py" --output-dir ./managed
 fi
@@ -128,7 +130,8 @@ python3 -B "$OBJC3C_SDK_ROOT/share/objc3c/source-build/qualify_native_async_pack
 fi
 if [ "$qualification_scope" = full ] || [ "$qualification_scope" = native-features ] || [ "$qualification_scope" = features ]; then
 python3 -B "$OBJC3C_SDK_ROOT/share/objc3c/source-build/qualify_linux_capabilities.py" \
-  --sdk-root "$OBJC3C_SDK_ROOT" --output ./capability-queries.json
+  --sdk-root "$OBJC3C_SDK_ROOT" --behavior-source ./preview-language.objc3 \
+  --output ./capability-queries.json
 cat ./capability-queries.json
 python3 -B "$OBJC3C_SDK_ROOT/share/objc3c/source-build/run_linux_compiler_witnesses.py" \
   --sdk-root "$OBJC3C_SDK_ROOT" --output-dir ./compiler-witness-evidence

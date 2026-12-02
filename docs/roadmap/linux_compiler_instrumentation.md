@@ -135,6 +135,16 @@ evidence invalidate reuse. Each project executable's loader graph confirms its
 selected GNUstep dependency. Fresh source patch materialization, strict detector
 controls and standalone lock contract CTests pass.
 
+The Linux structured sanitizer job also runs a public Objective-C++ service
+client at O2 under ASan/UBSan and TSan. It records four separate executions per
+profile. The client checks a UTF-8 scalar slice and byte bounds, concrete and
+generic collection updates and lookup, typed key-path inspection and KVC
+conversion through a fixture string class, and native object and Block
+ownership through release and mailbox retirement. Each route records its
+outcome, executable digest and the member digests from the exact instrumented
+archive selected by LLD. The execution record binds the selected GNUstep library
+and the header dependencies used to compile the client.
+
 The final qualification evidence interval is approximately **470 seconds**, with
 **191 MB** of receipts/logs; frontend execution accounts for **294 seconds**. The
 instance-wide memory high-water charge is 16 GiB including file cache, not an
@@ -148,3 +158,31 @@ selected tests are verified again. Every invocation writes a fresh evidence tree
 
 No ordinary SDK archive was rebuilt or promoted. Automated cadence and required
 check acceptance remain tracked by #8283.
+
+## Relocatable Linux developer runtime
+
+`scripts.objc3c_toolchain.linux_runtime_bundle` transports an existing passing
+runtime profile as a developer overlay for the exact sealed native SDK whose
+compiler produced it. It supports the combined ASan/UBSan profile and the TSan
+profile. The archive contains the instrumented service archive, the matching
+GNUstep library, the compiler-rt link files selected by Clang, the resource
+and public headers, the symbolizer, and the producer receipts. The installed
+overlay can move independently of the ordinary SDK.
+
+```sh
+python -B -m scripts.objc3c_toolchain.linux_runtime_bundle pack \
+  --sdk "$sdk" --resource "$resource" --receipt "$runtime_receipt" \
+  --profile-sha256 "$runtime_receipt_digest" --output "$bundle"
+python -B -m scripts.objc3c_toolchain.linux_runtime_bundle install \
+  --sdk "$sdk" --archive "$bundle" --archive-sha256 "$archive_digest" \
+  --prefix "$developer_runtime"
+python -B -m scripts.objc3c_toolchain.linux_runtime_bundle qualify \
+  --sdk "$sdk" --prefix "$developer_runtime" --seal "$runtime_seal" \
+  --output "$evidence"
+```
+
+The pack result supplies the transport digest and seal. Qualification rebuilds
+the bundled C17, C++20 and Objective-C++20 clients from installed headers and
+records the selected linker inputs, loaded GNUstep build ID and native API
+outcomes in `qualification.json`. The overlay has its own install command and
+receipt. Shipping SDK archives use the ordinary runtime.

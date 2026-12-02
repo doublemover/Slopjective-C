@@ -286,6 +286,22 @@ for (const fault of [
     assert.throws(() => validateQuickChecks(yaml.dump(workflow), documentationQuick));
   });
 }
+test("installed SDK qualification is manual and admits every exact archive owner", () => {
+  validateNativeGate(native);
+  for (const edit of [
+    (owner) => { owner.on.workflow_dispatch.inputs.installed_product_only.default = true; },
+    (owner) => { owner.on.workflow_call.inputs.installed_product_only = { type: "boolean" }; },
+    (owner) => { owner.jobs["installed-product-gate"].needs.pop(); },
+    (owner) => { owner.jobs["installed-product-gate"].steps[0].env.CONSUMERS_RESULT = "success"; },
+    (owner) => { owner.jobs["product-consumers"].steps.find((step) => step.id === "installed-owner-run")
+      .run = "true"; },
+    (owner) => { owner.jobs["coverage-producer"].if = owner.jobs["product-producer"].if; },
+  ]) {
+    const owner = yaml.load(native);
+    edit(owner);
+    assert.throws(() => validateNativeGate(yaml.dump(owner)));
+  }
+});
 
 test("extended native workflow retains its full receipt-verifying aggregate", () => {
   validateNativeGate(native);
@@ -565,7 +581,7 @@ for (const [name, before, after] of [
   ["missing aggregate", "  gate:", "  renamed:"],
   [
     "conditional aggregate",
-    "    if: \"!cancelled() && !inputs.diagnostic_core_only\"\n    needs:",
+    "    if: \"!cancelled() && !inputs.diagnostic_core_only && !inputs.installed_product_only\"\n    needs:",
     "    if: success()\n    needs:",
   ],
   ["automatic expensive PR", "on:\n", "on:\n  pull_request:\n"],

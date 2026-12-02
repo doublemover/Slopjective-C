@@ -1,5 +1,11 @@
 # Linux acceptance follow-ups
 
+The installed runtime smoke checks superclass initialization before subclass
+initialization, exactly-once invocation on repeated dispatch, and dispatch to
+a class without a custom initializer. The SDK clean-install gate runs this
+witness alongside the native runtime suite. Concurrent publication evidence is
+tracked under [#8364](https://github.com/doublemover/Slopjective-C/issues/8364).
+
 The acceptance review at `08e5b64bd` identified seven concrete requirements in
 the previously claimed fixes. This continuation repairs six, with the focused
 evidence below. The earlier review's complete acceptance/qualification boundaries
