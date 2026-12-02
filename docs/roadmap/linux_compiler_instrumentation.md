@@ -135,6 +135,16 @@ evidence invalidate reuse. Each project executable's loader graph confirms its
 selected GNUstep dependency. Fresh source patch materialization, strict detector
 controls and standalone lock contract CTests pass.
 
+The Linux structured sanitizer job also runs a public Objective-C++ service
+client at O2 under ASan/UBSan and TSan. It records four separate executions per
+profile. The client checks a UTF-8 scalar slice and byte bounds, concrete and
+generic collection updates and lookup, typed key-path inspection and KVC
+conversion through a fixture string class, and native object and Block
+ownership through release and mailbox retirement. Each route records its
+outcome, executable digest and the member digests from the exact instrumented
+archive selected by LLD. The execution record binds the selected GNUstep library
+and the header dependencies used to compile the client.
+
 The final qualification evidence interval is approximately **470 seconds**, with
 **191 MB** of receipts/logs; frontend execution accounts for **294 seconds**. The
 instance-wide memory high-water charge is 16 GiB including file cache, not an

@@ -5,14 +5,63 @@ import argparse
 import json
 import os
 from pathlib import Path
-import subprocess
+import re
 import tempfile
 
 from .binary_packages import digest, disjoint, write_json
-from .sanitizer_policy import SanitizerQualification, require_clean_diagnostic
+from .sanitizer_policy import SanitizerQualification
 from .product_evidence import ProductCommands
-from .runtime_instrumentation import RuntimeProfiles, shared_profiles, used_receipts
+from .runtime_instrumentation import RuntimeProfile, RuntimeProfiles, shared_profiles, used_receipts
 from .compiler_instrumentation import loaded_graph
+
+
+SERVICE_ROUTES = {
+    'text': ('text_service.cpp.o',),
+    'collections': ('collections_service.cpp.o', 'generic_collection_service.cpp.o',
+                    'generic_associative_service.cpp.o'),
+    'keypath-kvc': ('keypath_service.cpp.o', 'keypath_kvc.cpp.o'),
+    'native-ownership': ('objc_task_error.cpp.o', 'service_actor_object.cpp.o', 'service_actor_association.cpp.o'),
+}
+
+
+def archive_witnesses(profile: RuntimeProfile, link_log: str) -> dict:
+    """Bind service objects selected by LLD to the exact instrumented archive receipt."""
+    archive = profile.archive.resolve(strict=True)
+    if digest(profile.receipt) != profile.receipt_sha256:
+        raise ValueError('ordinary service client runtime profile receipt changed')
+    receipt = json.loads(profile.receipt.read_text())
+    objects = {Path(row['object']).name: row for row in receipt['objects']}
+    members = re.findall(r'^' + re.escape(str(archive)) + r'\(([^/()\n]+)\)\r?$', link_log, re.MULTILINE)
+    required = {name for names in SERVICE_ROUTES.values() for name in names}
+    if (len(members) != len(set(members)) or not required <= set(members) <= objects.keys() or
+            receipt['status'] != 'PASS' or receipt['archive'] != str(archive) or
+            receipt['archive_sha256'] != digest(archive)):
+        raise ValueError('ordinary service client did not link the selected instrumented archive members')
+    return {name: {'source': objects[name]['source'], 'sha256': objects[name]['sha256']}
+            for name in sorted(required)}
+
+
+def exercise_service_routes(profile: RuntimeProfile, source: Path, common: list[str | Path],
+                            work: Path, label: str, *, run) -> list[dict]:
+    obj, executable = work / 'services.o', work / 'services'
+    archive, runtime = profile.archive, profile.objc_runtime
+    run(label+'-services-compile', [*common, '-fblocks', '-fobjc-runtime=gnustep-2.2', '-fno-objc-arc',
+                                   '-c', source, '-o', obj])
+    linked = run(label+'-services-link', [*common, '-fuse-ld=lld', obj, archive, runtime,
+                 '-Wl,-rpath,'+str(runtime.parent), '-Wl,--trace', '-o', executable])
+    witnesses = archive_witnesses(profile, Path(linked['log']).read_text(errors='replace'))
+    runtime_sha256 = digest(runtime)
+    executable_sha256 = digest(executable)
+    results = []
+    for route, members in SERVICE_ROUTES.items():
+        command = run(label+'-services-'+route+'-execute', [executable, route])
+        output = Path(command['log']).read_text().splitlines()
+        if output != [route+': PASS'] or command['loaded_graph']['libraries'].get(str(runtime)) != runtime_sha256:
+            raise ValueError('ordinary service client omitted its canonical outcome or native runtime: '+route)
+        results.append({'name': route, 'status': 'PASS', 'command': command['name'],
+                        'executable_sha256': executable_sha256, 'log_sha256': command['log_sha256'],
+                        'linked_objects': {name: witnesses[name] for name in members}})
+    return results
 
 
 def qualify(repo: Path, compiler_root: Path, resource_root: Path, output: Path, *, runtime_profiles=None) -> dict:
@@ -23,11 +72,12 @@ def qualify(repo: Path, compiler_root: Path, resource_root: Path, output: Path, 
     receipt = output / 'qualification.json'
     receipt.unlink(missing_ok=True)
     fixture = repo / 'tests/clang_foundation/structured_runtime/worker.cpp'
+    service_fixture = fixture.with_name('services.mm')
     inputs = [Path(__file__).resolve(), Path(loaded_graph.__code__.co_filename).resolve(),
-              fixture, fixture.with_name('contract.c'),
-                        fixture.with_name('actor_scheduling.cpp')]
+              fixture, fixture.with_name('contract.c'), fixture.with_name('actor_scheduling.cpp'), service_fixture]
     inputs += sorted((repo / 'native/objc3c/src/runtime').rglob('*.h'))
     cases, commands = [], []
+    service_cases = []
     policies = {}
     profiles = None
     products = None
@@ -77,11 +127,19 @@ def qualify(repo: Path, compiler_root: Path, resource_root: Path, output: Path, 
                     run(label + '-execute', [executable], env)
                     cases.append({'sanitizer': sanitizer, 'optimization': optimization,
                                   'executable_sha256': digest(executable), 'loaded_graph': loaded})
+                    if optimization == 'O2':
+                        def service_run(name, argv):
+                            return products.record(policy, name, argv, commands, cwd=work,
+                                                   log=output / (name+'.log'), timeout=60)
+                        routes = exercise_service_routes(runtime_profile, service_fixture, common, work, label, run=service_run)
+                        service_cases.append({'sanitizer': sanitizer, 'optimization': optimization,
+                                              'runtime_profile_sha256': runtime_profile.receipt_sha256,
+                                              'libobjc_sha256': digest(objc_runtime), 'routes': routes})
         report = {'schema': 'objc3c.structured-runtime-sanitizers.v1', 'status': 'PASS',
                   'compiler_root': str(compiler_root), 'compiler_sha256': digest(compiler_root / 'bin/clang'),
                   'sanitizer_resource_root': str(resource_root),
-                  'instrumentation': 'All canonical service objects and matching GNUstep dependency; threaded structured-runtime clients',
-                  'executions': cases, 'commands': commands,
+                  'instrumentation': 'Canonical service objects and matching GNUstep dependency executed by threaded and public service clients',
+                  'executions': cases, 'ordinary_service_executions': service_cases, 'commands': commands,
                   'sanitizer_policy': {mode+'-'+opt: policy.finalize() for (mode, opt), policy in policies.items()},
                   'runtime_profiles': used_receipts(profiles, ('O0', 'O2')), 'product_evidence': products.finalize(),
                   'source_hashes': {str(path.relative_to(repo)): digest(path) for path in inputs},
@@ -89,7 +147,8 @@ def qualify(repo: Path, compiler_root: Path, resource_root: Path, output: Path, 
                       for path in sorted(resource_root.rglob('libclang_rt.*san*.a'))}}
     except Exception as error:
         write_json(receipt, {'schema': 'objc3c.structured-runtime-sanitizers.v1', 'status': 'FAIL',
-                            'executions': cases, 'commands': commands, 'error': str(error)})
+                            'executions': cases, 'ordinary_service_executions': service_cases,
+                            'commands': commands, 'error': str(error)})
         raise
     write_json(receipt, report)
     return report
