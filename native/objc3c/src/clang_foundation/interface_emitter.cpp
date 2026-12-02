@@ -947,6 +947,7 @@ std::vector<clang::VarTemplateSpecializationDecl *> ReadConcreteMemberVariableSp
 namespace {
 bool ValidateOwnershipProjection(clang::ASTContext &context,
                                  llvm::StringRef producer_sidecar,
+                                 llvm::ArrayRef<InterfaceDeclarationIdentity> consumer_declarations,
                                  InterfaceEmissionArtifact &result,
                                  const clang::Preprocessor *preprocessor,
                                  unsigned native_asm_dialect, bool &cross_language);
@@ -1073,10 +1074,13 @@ InterfaceEmissionArtifact EmitSemanticInterface(
     return result;
   }
 
+  SemanticInterfaceSidecar sidecar;
+  sidecar.declarations = collector.Identities();
   bool cross_language_projection = false;
   if (!ownership_projection.empty() &&
       (!resolved_dependencies.empty() ||
-       !ValidateOwnershipProjection(context, ownership_projection, result, preprocessor, native_asm_dialect,
+       !ValidateOwnershipProjection(context, ownership_projection, sidecar.declarations,
+                                    result, preprocessor, native_asm_dialect,
                                     cross_language_projection))) {
     if (result.diagnostics.empty())
       AddDiagnostic(result, "O3IFC150",
@@ -1084,7 +1088,6 @@ InterfaceEmissionArtifact EmitSemanticInterface(
     result.source_bytes.clear();
     return result;
   }
-  SemanticInterfaceSidecar sidecar;
   if (collector.UsesRuntimeFrame() || collector.UsesCxxAsyncBodies())
     sidecar.required_semantics.push_back(RuntimeInterfaceSemantic().str());
   if (collector.UsesCCompletion())
@@ -1095,7 +1098,6 @@ InterfaceEmissionArtifact EmitSemanticInterface(
   if (cross_language_projection)
     sidecar.required_semantics.push_back("objc3.cxx-abi-projection.v1");
   sidecar.module = result.identity;
-  sidecar.declarations = collector.Identities();
   sidecar.dependencies = resolved_dependencies;
   for (const auto &d : sidecar.declarations) {
     if (d.native_symbol_name.empty())
@@ -1607,6 +1609,12 @@ bool ProjectionAPI(clang::ASTContext &context,
   }
   for (const auto *root : roots) {
     const auto *function = llvm::dyn_cast<clang::FunctionDecl>(root);
+    if (plain_cxx && function && function->isInlined()) {
+      AddDiagnostic(result, "O3IFC151",
+                    "C++ ABI projection requires out-of-line C function exports",
+                    root->getQualifiedNameAsString());
+      return false;
+    }
     const auto *prototype =
         function ? function->getType()->getAs<clang::FunctionProtoType>()
                  : nullptr;
@@ -1663,6 +1671,7 @@ std::vector<std::string> CrossLanguageArguments(const clang::ASTContext &context
 
 bool ValidateOwnershipProjection(clang::ASTContext &context,
                                  llvm::StringRef producer_sidecar,
+                                 llvm::ArrayRef<InterfaceDeclarationIdentity> consumer_declarations,
                                  InterfaceEmissionArtifact &result,
                                  const clang::Preprocessor *preprocessor,
                                  unsigned native_asm_dialect, bool &cross_language) {
@@ -1720,6 +1729,14 @@ bool ValidateOwnershipProjection(clang::ASTContext &context,
     AddDiagnostic(result, "O3IFC154",
                   "ownership projection does not reproduce its canonical "
                   "opposite-mode producer contract");
+    return false;
+  }
+  if (cross_language &&
+      !std::equal(original->declarations.begin(), original->declarations.end(),
+                  consumer_declarations.begin(), consumer_declarations.end(),
+                  SameDeclaration)) {
+    AddDiagnostic(result, "O3IFC154",
+                  "C++ ABI projection changed a native declaration identity");
     return false;
   }
   return true;

@@ -58,7 +58,11 @@ Use `objc3c-build --workspace ./packages/workspace.json --plan` or
 `npm run objc3c -- build-packages --workspace ./packages/workspace.json --plan`
 to validate the same locks without invoking the compiler. The JSON includes
 mode and visibility for every package, the selected dependency-first order,
-unused packages, and the application and package readiness stages. Paths are
+unused packages, and the application and package readiness stages. For each node,
+`visible_imports` lists its direct locks and the modules re-exported by those
+locks. For each package, `reexports` lists the modules its importers can see via
+public edges. Source-directed modes still need to import the relevant direct
+module, and SPI grants apply only to their explicit locks. Paths are
 relative to the workspace and the report includes the manifest hashes.
 Planning needs no SDK or output directory.
 
@@ -145,6 +149,10 @@ The suite runs outside the checkout with spaces
 and quotes in source paths, and is included in SDK packaging and ordinary-user
 fresh-distribution archive qualification. Independent mode cases have disjoint
 source trees and logs; the standalone qualifier uses two workers by default.
+With a budget of at least two, the qualifier also compares cold serial and
+parallel artifacts and link order on the installed diamond. It verifies warm
+reuse, leaf invalidation, a failing provider, and a retry against the same
+verified artifacts.
 Packaging reserves graph workers within its global compiler-process budget
 and reduces the number of other concurrent gates accordingly.
 A failed case joins the remaining workers and replaces any prior success receipt

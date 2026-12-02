@@ -13,10 +13,14 @@ import tempfile
 
 if __package__:
     from . import binary_packages as packages
+    from .diagnostic_termination import require_diagnostic_exit
+    from .sdk_example import environment
     from .source_graph import build_graph
 else:
     sys.dont_write_bytecode = True
     import binary_packages as packages
+    from diagnostic_termination import require_diagnostic_exit
+    from sdk_example import environment
     from build import build_graph
 
 
@@ -159,23 +163,50 @@ def qualify_cxx_projection(sdk: Path, output: Path, standard: str, ownership: st
                                      '  int value = 41; return @fixture.CxxABI.next(&value) != 42;\n}\n')
         build = root / 'build'
         initial = build_graph(sdk, workspace, build, 'O2')
-        if '--project-objcxx' not in initial['nodes']['fixture.CxxABI']['argv']:
+        provider_node = initial['nodes']['fixture.CxxABI']
+        if '--project-objcxx' not in provider_node['argv']:
             raise ValueError('the C++ provider was not compiled in its explicit physical mode')
+        sidecar_path = build / 'modules/fixture.CxxABI/fixture.CxxABI.objc3i.json'
+        sidecar = json.loads(sidecar_path.read_text())
+        producer = json.loads(sidecar['ownership_projection'])
+        if producer['declarations'] != sidecar['declarations']:
+            raise ValueError('the projected C functions differ from their native producer declarations')
         published = packages.publish(sdk, build, root / 'publication')
         identity = published['content_sha256']
         installed = packages.install(Path(published['package']), identity, root / 'installed')
         inventory = packages.verify_package(Path(installed['package']), identity)
         if inventory['packages'][0]['provider_language'] != 'c++':
             raise ValueError('the C++ producer mode did not survive immutable publication')
-        source.write_text('extern "C" int next(const int &value) { return value + 1; }\n')
-        try:
-            build_graph(sdk, workspace, root / 'rejected', 'O2')
-        except subprocess.CalledProcessError as error:
-            diagnostic = root / 'rejected/modules/fixture.CxxABI/compile.log'
-            if 'only prototyped C ABI functions' not in diagnostic.read_text():
-                raise ValueError('projection rejected a reference for an unexpected reason') from error
-        else:
-            raise ValueError('a C++ reference escaped closed C ABI projection')
+        app_node = initial['nodes']['@application']
+        wrong_abi = [*app_node['argv'], '-fshort-wchar']
+        rejected = subprocess.run(wrong_abi, cwd=build, env=environment(sdk),
+                                  capture_output=True, text=True, errors='replace')
+        abi_log = rejected.stdout + rejected.stderr
+        (output / (label + '-different-abi.log')).write_text(abi_log)
+        require_diagnostic_exit(rejected.returncode, abi_log, 'profile differs from the consumer')
+        app_object = build / 'application/module.o'
+        if packages.digest(app_object) != app_node['outputs'][str(app_object)]:
+            raise ValueError('consumer ABI rejection replaced a previously verified object')
+
+        rejection_cases = (
+            ('reference', 'extern "C" int next(const int &value) { return value + 1; }',
+             'only prototyped C ABI functions'),
+            ('inline', 'extern "C" inline int next(const int *value) { return *value + 1; }',
+             'requires out-of-line C function exports'),
+        )
+        for case, declaration, diagnostic in rejection_cases:
+            source.write_text(declaration + '\n')
+            try:
+                build_graph(sdk, workspace, build, 'O2')
+            except subprocess.CalledProcessError as error:
+                log = (sidecar_path.parent / 'compile.log').read_text(errors='replace')
+                (output / f'{label}-{case}.log').write_text(log)
+                require_diagnostic_exit(error.returncode, log, diagnostic)
+            else:
+                raise ValueError(f'a C++ {case} escaped closed C ABI projection')
+            for name, expected in initial['installation']['packages'][0]['artifacts'].items():
+                if packages.digest(build / name) != expected:
+                    raise ValueError(f'provider {case} rejection replaced a previously verified product')
         client = root / 'client'
         shutil.copytree(app, client)
         manifest = client / 'application.json'
@@ -187,7 +218,8 @@ def qualify_cxx_projection(sdk: Path, output: Path, standard: str, ownership: st
         consumption = packages.consume(sdk, Path(installed['package']), identity, manifest, root / 'consumer')
         packages.write_json(output / (label + '-consumer.json'), consumption)
         return {**mode, 'status': 'PASS', 'native_provider': 'c++', 'package_content_sha256': identity,
-                'provider_compilations': consumption['provider_compilations'], 'reference_rejected': True}
+                'provider_compilations': consumption['provider_compilations'], 'reference_rejected': True,
+                'inline_rejected': True, 'different_abi_rejected': True}
 
 
 def qualify(sdk: Path, output: Path, jobs: int = 1) -> dict:

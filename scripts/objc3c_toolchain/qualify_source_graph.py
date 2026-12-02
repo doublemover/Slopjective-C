@@ -187,6 +187,82 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
     return records, negatives
 
 
+def qualify_parallel(sdk: Path, output: Path) -> dict:
+    """Run the installed diamond with two workers and compare its retained products."""
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="objc3 parallel graph 'outside checkout ") as temporary:
+        root = Path(temporary)
+        sources, build = root / 'sources', root / 'build'
+        shutil.copytree(sdk / 'share/objc3c/examples/packages', sources)
+        report_path = build / 'build-report.json'
+        installation_path = build / 'package-installation.json'
+
+        def invoke(label, jobs):
+            command = [str(sdk / 'bin/objc3c-build'), '--workspace', str(sources / 'workspace.json'),
+                       '--output-dir', str(build), '--optimization', 'O2', '--jobs', str(jobs)]
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True, errors='replace')
+            (output / f'{label}.log').write_text(result.stdout + result.stderr)
+            return result
+
+        def run(label, jobs=2):
+            invoke(label, jobs).check_returncode()
+            shutil.copyfile(report_path, output / f'{label}.json')
+            report = json.loads(report_path.read_text())
+            order = ['fixture.Leaf', 'fixture.Left', 'fixture.Right', 'fixture.Top']
+            if report['jobs'] != jobs or report['order'] != order or set(report['nodes']) != {*order, '@application'}:
+                raise ValueError(f'{label}: installed builder lost its worker budget or canonical node order')
+            return report
+
+        def products(report):
+            return (report['order'], report['installation'], report['executable_sha256'],
+                    {name: node['outputs'] for name, node in report['nodes'].items()})
+
+        serial = run('serial-cold', jobs=1)
+        report_path.unlink()
+        parallel = run('parallel-cold')
+        if any(node['reused'] for node in parallel['nodes'].values()) or products(serial) != products(parallel):
+            raise ValueError('serial and parallel cold builds produced different artifacts or link order')
+        warm = run('parallel-warm')
+        if not all(node['reused'] for node in warm['nodes'].values()) or products(warm) != products(parallel):
+            raise ValueError('parallel warm build did not reuse and reproduce the cold artifacts')
+
+        leaf = sources / 'leaf/module.m'
+        leaf.write_bytes(leaf.read_bytes() + b'\n// implementation-only input change\n')
+        edited = run('parallel-edited')
+        if {name for name, node in edited['nodes'].items() if not node['reused']} != {'fixture.Leaf'}:
+            raise ValueError('parallel build invalidated an importer after a private leaf edit')
+
+        right = sources / 'right/module.m'
+        valid_source = right.read_bytes()
+        right.write_bytes(valid_source + b'\nint injected_failure = ;\n')
+        provider = build / 'modules/fixture.Right'
+        blocked_paths = [build / 'modules/fixture.Top/lookup.log', build / 'application/lookup.log',
+                         build / 'application.bin']
+        for path in blocked_paths:
+            os.utime(path, ns=(0, 0))
+        failure = invoke('parallel-failure', jobs=2)
+        log = output / 'parallel-provider-failure.log'
+        shutil.copyfile(provider / 'compile.log', log)
+        require_diagnostic_exit(failure.returncode, failure.stdout + failure.stderr, 'package build failed:')
+        outcome = json.loads((provider / 'compile-result.json').read_text())
+        require_diagnostic_exit(outcome['exit_code'], log.read_text(errors='replace'), 'expected expression')
+        if report_path.exists() or installation_path.exists() or any(path.stat().st_mtime_ns for path in blocked_paths):
+            raise ValueError('a failed ready provider allowed dependent work, linking or a successful build record')
+        retained = next(row['artifacts'] for row in edited['installation']['packages']
+                        if row['module']['canonical_name'] == 'fixture.Right')
+        for name, digest in retained.items():
+            if hashlib.sha256((build / name).read_bytes()).hexdigest() != digest:
+                raise ValueError('a rejected provider replaced a previously verified product')
+
+        right.write_bytes(valid_source)
+        retry = run('parallel-retry')
+        if any(node['reused'] for node in retry['nodes'].values()) or products(retry) != products(edited):
+            raise ValueError('retry after provider failure did not reproduce the verified products')
+        return {'status': 'PASS', 'jobs': 2, 'serial_parallel_parity': True,
+                'warm_reuse': True, 'input_invalidation': ['fixture.Leaf'],
+                'blocked_dependents_and_link': True, 'verified_retry': True}
+
+
 def qualify(sdk: Path, output: Path, jobs: int = 1) -> dict:
     from concurrent.futures import ThreadPoolExecutor
 
@@ -204,6 +280,7 @@ def qualify(sdk: Path, output: Path, jobs: int = 1) -> dict:
     modes += [('c++', standard, 'none') for standard in ('c++20', 'c++23')]
     cases = [(*mode, optimization) for mode in modes for optimization in ('O0', 'O2')]
     records, negatives, failures = [], [], []
+    parallel = None
     # Each case has its own temporary source tree and log prefix. Joining the
     # executor preserves evidence from other cases when any one case fails.
     with ThreadPoolExecutor(max_workers=jobs) as executor:
@@ -215,6 +292,13 @@ def qualify(sdk: Path, output: Path, jobs: int = 1) -> dict:
                 negatives.extend(rejected)
             except Exception as error:
                 failures.append({'mode': case, 'error': str(error)})
+    # The diamond uses two workers after the mode pool has joined so it stays
+    # inside the compiler-process budget reserved by SDK packaging.
+    if jobs >= 2 and not failures:
+        try:
+            parallel = qualify_parallel(sdk, output / 'parallel-diamond')
+        except Exception as error:
+            failures.append({'mode': ['parallel-diamond'], 'error': str(error)})
     if failures:
         receipt_path.write_text(json.dumps({'schema': 'objc3c.source-graph-qualification.v4',
             'status': 'FAIL', 'failures': failures, 'builds': records, 'rejections': negatives}, indent=2) + '\n')
@@ -225,6 +309,8 @@ def qualify(sdk: Path, output: Path, jobs: int = 1) -> dict:
     result = {'schema': 'objc3c.source-graph-qualification.v4', 'status': 'PASS',
               'outside_checkout': True, 'paths_with_spaces_and_quotes': True,
               'builds': records, 'rejections': negatives}
+    if parallel is not None:
+        result['parallel_diamond'] = parallel
     (output / 'qualification.json').write_text(json.dumps(result, indent=2) + '\n')
     return result
 
