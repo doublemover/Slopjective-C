@@ -75,6 +75,7 @@ jobs:
           tests/tooling/test_codec_fuzz.py
           tests/tooling/test_runtime_schedule_model.py
           tests/tooling/test_llvm_ir_assurance.py
+          tests/tooling/test_llvm_ir_replay.py
           tests/tooling/test_semantic_oracles.py
           tests/tooling/test_semantic_source_feedback.py
           tests/tooling/test_semantic_benchmarks.py
@@ -97,6 +98,7 @@ jobs:
           tests/tooling/test_darwin_evidence.py
           tests/tooling/test_darwin_registration.py
           tests/tooling/test_darwin_sdk.py
+          tests/tooling/test_darwin_sdk_cmake.py
           tests/tooling/test_darwin_sdk_portable_services.py
           tests/tooling/test_darwin_sdk_sanitizers.py
           tests/tooling/test_linux_archive_debugger_gate.py

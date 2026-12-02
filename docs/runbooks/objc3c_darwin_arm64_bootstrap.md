@@ -29,9 +29,9 @@ The corresponding xsComic receipts report 188 core tests passed and a
 separate qualified application archive. The four terminal ZIP digests match
 GitHub's recorded transport digests. [Native workflow and artifacts](https://github.com/doublemover/Slopjective-C/actions/runs/46011468600)
 
-| Xcode and SDK | SDK terminal receipt SHA-256 | xsComic terminal receipt SHA-256 |
-| --- | --- | --- |
-| 16.4 (`16F6`), SDK 15.5 | `005f1308249cc3d1eb8bb7d0ed3f125db140096b146c0788ed4b0ea23c70a60b` | `7fe68acb325998a081c060746b27aae9d254ec78f06dee63d6deed668dbc41b6` |
+| Xcode and SDK             | SDK terminal receipt SHA-256                                       | xsComic terminal receipt SHA-256                                   |
+| ------------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| 16.4 (`16F6`), SDK 15.5   | `005f1308249cc3d1eb8bb7d0ed3f125db140096b146c0788ed4b0ea23c70a60b` | `7fe68acb325998a081c060746b27aae9d254ec78f06dee63d6deed668dbc41b6` |
 | 26.3 (`17C529`), SDK 26.2 | `9657baafa780e8766b9572680f1769e1995aecd10d6f321be6fb45a6b71929fb` | `38faae94d8178f75ab1be703f503d3a949d195fab85b9da55e713a6137a2e8e2` |
 
 ## Native bootstrap probe
