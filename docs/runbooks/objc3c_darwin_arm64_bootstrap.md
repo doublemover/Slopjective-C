@@ -22,6 +22,18 @@ artifact retains the host, download, and probe diagnostics on failure and the
 receipt and fixture artifacts on success. The result records C toolchain
 prerequisites with `support_truth: false`.
 
+The November 27 workflow completed both experimental SDK rows at tested
+revision `f1f6ea753554bd88e3741fb6788855a033ee6cec`. Each retained SDK terminal
+receipt binds a fresh relocated install to a distinct archive and SDK seal.
+The corresponding xsComic receipts report 188 core tests passed and a
+separate qualified application archive. The four terminal ZIP digests match
+GitHub's recorded transport digests. [Native workflow and artifacts](https://github.com/doublemover/Slopjective-C/actions/runs/46011468600)
+
+| Xcode and SDK | SDK terminal receipt SHA-256 | xsComic terminal receipt SHA-256 |
+| --- | --- | --- |
+| 16.4 (`16F6`), SDK 15.5 | `005f1308249cc3d1eb8bb7d0ed3f125db140096b146c0788ed4b0ea23c70a60b` | `7fe68acb325998a081c060746b27aae9d254ec78f06dee63d6deed668dbc41b6` |
+| 26.3 (`17C529`), SDK 26.2 | `9657baafa780e8766b9572680f1769e1995aecd10d6f321be6fb45a6b71929fb` | `38faae94d8178f75ab1be703f503d3a949d195fab85b9da55e713a6137a2e8e2` |
+
 ## Native bootstrap probe
 
 Run this prerequisite check on an Apple Silicon Mac with macOS 15 or later,
@@ -134,13 +146,21 @@ at O0 and O2. It checks owned allocation, strong references, weak zeroing,
 ordinary autoreleased returns, and nested pools. A second thread holds a weak
 load across the original owner's release and drains its own pool while the
 main thread's pool holds a different live object. The static and dynamic routes
-verify the executable's imports and run after relocation. A C++20 ARC
-consumer also exercises native C++ unwinding across a separate dylib through
-the installed driver at O0 and O2. It checks precise object lifetime, a Block
-capture, weak zeroing, and the C++ destructor and catch. The controls reject
-Objective-C exception options and Apple runtime linkage. ARC weak
-slots require native pointer alignment. Autoreleasing a live instance requires
-an active pool on the calling thread.
+verify the executable's imports and run after relocation. At O0 and O2 the
+installed driver builds a C++20 ARC consumer with the selected Xcode libc++
+headers and stub. A separate C17 MRC provider transfers ownership into a C++
+member. The consumer copies an owning Block and drops its other object
+references before a cross-library callback. It checks weak zeroing and exact
+destruction counts for the Objective-C object, initialized C++ members, and
+complete C++ object.
+
+Native C++ exception routes cover partial constructor unwinding, throwing
+from the C++ dylib after construction, and throwing back through it from an
+Objective-C++ callback. Both optimization modes bind the dependency files,
+Mach-O imports, C++ personality, and paths of the actually loaded dylibs.
+The controls reject Objective-C exception options and Apple runtime linkage.
+ARC weak slots require native pointer alignment. Autoreleasing a live instance
+requires an active pool on the calling thread.
 
 With `-fblocks`, libSystem manages Block storage, forwarding and reference
 counts. Clang's capture helpers retain owned objects and register weak
@@ -192,10 +212,9 @@ The MRC and ARC fixtures also executed with the Darwin LLVM lowering
 retargeted to x86-64 Linux and linked to the owned C runtime under ASan and
 UBSan.
 
-Native execution evidence for this step is pending. The receipt has
-`support_truth: false`, and the release profile still requires SDK packaging,
-installation and native execution qualification. Loaded experimental libraries
-must remain resident for the lifetime of their registered class records.
+Both hosted rows have experimental native execution receipts. The receipts
+carry `support_truth: false`. Loaded experimental libraries must remain
+resident for the lifetime of their registered class records.
 
 The first hosted runtime build reached `clang-tblgen` and failed at link.
 The compiler used upstream LLVM's bundled libc++ headers, which requested
@@ -240,11 +259,20 @@ standalone executable and the default dynamic linkage to share the runtime
 with another image. The xsComic witness uses this entry point for compile and link.
 The separate `libobjc3darwin_tasks.a` ships value-only task and group services at
 service ABI 4. Its relocated C witness checks main-executor dispatch, cancellation,
-group quiescence and exactly-once frame cleanup.
+group quiescence, exactly-once frame cleanup and worker-executor drain. It
+cancels an already suspended nested task. The qualification receipt retains
+the installed-header dependency and the static linker map, tying the C17
+object to the sealed task archive and the executed Mach-O binary.
 
 Use `--compiler-cache PATH` on `darwin build-sdk` to reuse patched Clang from
-the same source, patch, configuration, Xcode, libc++ and bootstrap inputs.
-Cache reuse still rebuilds the runtime and reruns the installed consumers.
+the same upstream commit, ordered patches, CMake configuration, target, Xcode,
+SDK, libc++ header tree and bootstrap executable bytes. The workflow computes
+the exact key on the native runner before restore. It verifies the key and the
+compiler and license bytes before using the cache. The retained producer seal
+ties those bytes to the SDK archive and app receipt for the selected row.
+Cache reuse rebuilds the runtime, qualifies a fresh relocated SDK, and runs
+the pinned xsComic consumer in its own job. The next native run will exercise
+the new producer receipt and cache key.
 
 ### Instance lifetime and the next ABI boundary
 

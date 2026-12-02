@@ -22,12 +22,17 @@ def test_darwin_cpp_arc_witness_has_no_undeclared_runtime_calls():
     compiler = shutil.which('clang')
     if compiler is None:
         pytest.skip('stock Clang is needed for the Darwin declaration check')
-    result = subprocess.run([compiler, '--target=arm64-apple-macos15.0', '-std=c++20',
-        '-fsyntax-only', '-Wall', '-Wextra', '-Werror', '-nostdinc++', '-ffreestanding',
-        '-fobjc-arc', '-fblocks', '-fexceptions', '-fno-objc-exceptions',
-        '-I', darwin_registration.RUNTIME_HEADER.parent,
-        darwin_registration.FIXTURES / 'arc_unwind.mm'], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
+    objc_runtime = 'macosx-15.0' if sys.platform == 'darwin' else 'gnustep-2.2'
+    flags = [compiler, '-fsyntax-only', '-Wall', '-Wextra', '-Werror',
+             '-I', darwin_registration.RUNTIME_HEADER.parent]
+    for source, mode in (
+            ('arc_unwind.mm', ['-std=c++20', '-fobjc-runtime=' + objc_runtime,
+                              '-fobjc-arc', '-fblocks', '-fexceptions', '-fno-objc-exceptions']),
+            ('arc_unwind_provider.m', ['-std=c17', '-fobjc-runtime=' + objc_runtime, '-fno-objc-arc']),
+            ('arc_unwind_boundary.cpp', ['-std=c++20', '-fexceptions'])):
+        result = subprocess.run([*flags, *mode, darwin_registration.FIXTURES / source],
+                                capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
 
 
 def test_experimental_profile_binds_separate_patch_and_native_job_budget():

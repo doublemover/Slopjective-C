@@ -454,6 +454,8 @@ def sanitizer_consumers(path: Path, manifest: dict, packed: dict, qualified: dic
 
 
 def installed_arc(path: Path, manifest: dict, qualified: dict) -> None:
+    from .sdk_example import dependencies
+
     arc = qualified['arc']
     installed = qualified['installation']
     prefix, resource = Path(installed['prefix']), manifest['resource_dir']
@@ -486,27 +488,79 @@ def installed_arc(path: Path, manifest: dict, qualified: dict) -> None:
         raise ValueError('Darwin archived ARC consumer did not execute with the installed runtime')
     cpp = arc['objcxx']
     helper = sdk_arc.ARCXX_BOUNDARY
+    host = installed['host']
+    libcxx = manifest['host_requirements']['libcxx']
+    config = Path(host['developer_dir']) / libcxx['config_relative']
+    helper_source = prefix / DEMO / sdk_arc.ARCXX_HELPER
+    source = prefix / DEMO / sdk_arc.ARCXX_CONSUMER
+    provider = prefix / DEMO / sdk_arc.ARCXX_PROVIDER
+    header = prefix / DEMO / sdk_arc.ARCXX_HEADER
+
+    def verify_cpp_dependencies(record, name, *sources):
+        archived = retained(path, directory + name)
+        reported = Path(record['path'])
+        if (reported.name != name or file_digest(archived) != record['sha256'] or
+                not {config, config.parent / 'stdexcept', *sources} <= set(
+                    dependencies(archived, reported.parent, preserve_spelling=True))):
+            raise ValueError('Darwin archived Objective-C++ input dependencies changed')
+
+    cxx_flags = {'-std=c++20', '-stdlib=libc++', '-nostdinc++', str(config.parent),
+                 '-fexceptions', '-fcxx-exceptions'}
+    commands = qualified['commands']
     if (cpp['status'] != 'PASS' or cpp['standard'] != 'c++20' or
+            cpp['provider_standard'] != 'c17' or cpp['provider_ownership'] != 'mrc' or
+            cpp['libcxx'] != libcxx or host['libcxx'] != libcxx or
             set(cpp['configurations']) != {'O0', 'O2'} or
-            set(cpp['helper']['load_paths']) != {'@rpath/' + helper, SYSTEM, sdk_arc.LIBCXX}):
-        raise ValueError('Darwin Objective-C++ evidence does not cover both optimization modes')
+            set(cpp['helper']['load_paths']) != {'@rpath/' + helper, SYSTEM, sdk_arc.LIBCXX} or
+            not any(command['argv'][0] == str(prefix / 'bin/clang') and command['exit_status'] == 0 and
+                    command['argv'][-2:] == ['-o', cpp['helper']['path']] and
+                    cxx_flags | {'-dynamiclib', str(helper_source),
+                                 cpp['helper']['dependencies']['path']} <= set(command['argv'])
+                    for command in commands) or
+            not any(command['argv'][0] == str(prefix / DRIVER) and command['exit_status'] != 0 and
+                    {'-fobjc-exceptions', '-fsyntax-only', str(source)} <= set(command['argv']) and
+                    'experimental Darwin ARC' in command['stderr']
+                    for command in commands)):
+        raise ValueError('Darwin Objective-C++ evidence lacks the scoped libc++ build or rejection control')
     require_macho(path, directory + helper, cpp['helper'], 'dynamic_library')
+    verify_cpp_dependencies(cpp['helper']['dependencies'], 'arc-unwind-boundary.d', helper_source)
     for optimization, row in cpp['configurations'].items():
         binary = 'arc-unwind-' + optimization
         require_macho(path, directory + binary + '.o', row['object'], 'object')
+        require_macho(path, directory + 'arc-unwind-provider-' + optimization + '.o', row['provider'], 'object')
         require_macho(path, directory + binary, row['executable'], 'executable')
-        source = str(prefix / DEMO / 'arc_unwind.mm')
+        verify_cpp_dependencies(row['dependencies'], binary + '.d', source, header)
+        helper_paths = [cpp['helper']['path']]
+        if helper_paths[0].startswith(('/private/var/', '/private/tmp/')):
+            helper_paths.append(helper_paths[0].removeprefix('/private'))
+        imports = set(row['imports'])
         if (set(row['load_paths']) != {*loaded_paths, sdk_arc.LIBCXX, '@rpath/' + helper} or
                 row['loaded_runtime'] != loaded['path'] or
-                not any(command['argv'][-4:] == ['-c', source, '-o', row['object']['path']] and
-                        {'-std=c++20', '-fobjc-arc', '-fobjc-arc-exceptions', '-fexceptions', '-'+optimization} <= set(command['argv']) and
-                        command['exit_status'] == 0 for command in qualified['commands']) or
+                row['loaded_helper'] != cpp['helper']['path'] or not sdk_arc.ARCXX_IMPORTS <= imports or
+                any(name.lstrip('_').startswith(('objc_', 'gnustep_objcxx_personality')) for name in imports) or
+                not any(command['argv'][0] == str(prefix / DRIVER) and command['exit_status'] == 0 and
+                        command['argv'][-4:] == ['-c', str(source), '-o', row['object']['path']] and
+                        cxx_flags | {'-fobjc-arc', '-fobjc-arc-exceptions', '-fno-objc-exceptions',
+                                     '-fblocks', '-' + optimization, row['dependencies']['path']} <= set(command['argv'])
+                        for command in commands) or
+                not any(command['argv'][0] == str(prefix / DRIVER) and command['exit_status'] == 0 and
+                        command['argv'][-4:] == ['-c', str(provider), '-o', row['provider']['path']] and
+                        {'-std=c17', '-fno-objc-arc', '-' + optimization} <= set(command['argv'])
+                        for command in commands) or
+                not any(command['argv'][0] == str(prefix / DRIVER) and command['exit_status'] == 0 and
+                        command['argv'][-2:] == ['-o', row['executable']['path']] and
+                        {'--driver-mode=g++', '-stdlib=libc++', row['object']['path'],
+                         row['provider']['path'], cpp['helper']['path']} <= set(command['argv'])
+                        for command in commands) or
+                not any(command['argv'] == ['/usr/bin/nm', '-u', '-j', row['executable']['path']] and
+                        command['exit_status'] == 0 and set(command['stdout'].splitlines()) == imports
+                        for command in commands) or
                 not any(command['argv'] == [row['executable']['path']] and command['exit_status'] == 0 and
                         command.get('dyld_print_libraries') is True and
                         command['stdout'].strip() == sdk_arc.ARCXX_WITNESS and
-                        any(line.endswith(' ' + candidate) for line in command['stderr'].splitlines()
-                            for candidate in reported_paths)
-                        for command in qualified['commands'])):
+                        all(any(line.endswith(' ' + candidate) for line in command['stderr'].splitlines()
+                                for candidate in paths) for paths in (reported_paths, helper_paths))
+                        for command in commands)):
             raise ValueError(f'Darwin Objective-C++ {optimization} unwind evidence is incomplete')
 
 

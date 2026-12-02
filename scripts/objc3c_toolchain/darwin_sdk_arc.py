@@ -11,26 +11,39 @@ from .sdk_example import dependencies
 
 
 SCHEMA = 'objc3c.experimental-darwin-sdk-arc.v1'
-ARCXX_SOURCES = ('arc_unwind.mm', 'arc_unwind_boundary.cpp')
+ARCXX_CONSUMER = 'arc_unwind.mm'
+ARCXX_PROVIDER = 'arc_unwind_provider.m'
+ARCXX_HEADER = 'arc_unwind_provider.h'
+ARCXX_HELPER = 'arc_unwind_boundary.cpp'
+ARCXX_SOURCES = (ARCXX_CONSUMER, ARCXX_PROVIDER, ARCXX_HEADER, ARCXX_HELPER)
 SOURCES = ('arc.m', 'arc_threads.c', *ARCXX_SOURCES)
 DIRECTORY = 'Fresh ARC consumer'
 WITNESS = 'owned Objective-C 3 Darwin ARC: PASS'
 ARCXX_WITNESS = 'owned Objective-C++ Darwin ARC and C++ unwinding: PASS'
 ARCXX_BOUNDARY = 'libarc-unwind-boundary.dylib'
 LIBCXX = '/usr/lib/libc++.1.dylib'
+ARCXX_IMPORTS = {
+    '___gxx_personality_v0', '_darwin_cpp_boundary', '_darwin_cpp_invoke',
+    '_objc3_darwin_arc_release_v1', '_objc3_darwin_arc_retain_block_v1',
+    '_objc3_darwin_arc_destroy_weak_v1', '_objc3_darwin_arc_pool_pop_v1',
+}
 REQUIRED_IMPORTS = {'objc3_darwin_allocate_v1', 'objc3_darwin_arc_release_v1',
                     'objc3_darwin_arc_load_weak_retained_v1', 'objc3_darwin_arc_pool_push_v1'}
 
 
-def loaded_runtime(transcript: str, runtime: Path) -> str:
+def loaded_library(transcript: str, library: Path, description: str) -> str:
     paths = []
     for line in transcript.splitlines():
         entry = re.fullmatch(r'dyld\[\d+\]:\s+(?:<[^>]+>\s+)?(/.+)', line)
-        if entry and Path(entry[1]).name == runtime.name:
+        if entry and Path(entry[1]).name == library.name:
             paths.append(Path(entry[1]).resolve(strict=True))
-    if paths != [runtime.resolve(strict=True)]:
-        raise ValueError('ARC executable did not load the exact installed Objective-C 3 runtime')
+    if paths != [library.resolve(strict=True)]:
+        raise ValueError('ARC executable did not load the exact ' + description)
     return str(paths[0])
+
+
+def loaded_runtime(transcript: str, runtime: Path) -> str:
+    return loaded_library(transcript, runtime, 'installed Objective-C 3 runtime')
 
 
 def qualify_consumer(prefix: Path, manifest: dict, host: dict, output: Path, commands: list) -> dict:
@@ -87,51 +100,86 @@ def qualify_consumer(prefix: Path, manifest: dict, host: dict, output: Path, com
     if native(binary, trace_libraries=True) != WITNESS:
         raise ValueError('installed Darwin ARC lifetime witness failed')
     loaded = loaded_runtime(commands[-1]['stderr'], runtime)
-    cpp = qualify_cpp_unwinding(prefix, host, output, commands, defaults, runtime, installed)
+    cpp = qualify_cpp_unwinding(host, output, commands, defaults, runtime, installed)
     return {'schema': SCHEMA, 'status': 'PASS', 'support_truth': False, 'optimization': 'O2',
             'seal_sha256': manifest['seal_sha256'], 'inputs': inputs, 'artifacts': artifacts, 'objcxx': cpp,
             'thread_dependencies': {'sha256': _file_hash(depfile), 'stddef': str(stddef), 'pthread': str(pthread)},
             'loaded_runtime': {'path': loaded, 'sha256': inputs[f'lib/{LIBRARY}.dylib']}}
 
 
-def qualify_cpp_unwinding(prefix, host, output, commands, defaults, runtime, installed):
+def qualify_cpp_unwinding(host, output, commands, defaults, runtime, installed):
     from .darwin_sdk import DEMO, DRIVER, SYSTEM, _load_paths, _run
 
     def native(*args, **kwargs):
         return _run(*args, cwd=output, commands=commands, **kwargs)
 
+    developer = Path(host['developer_dir']).resolve(strict=True)
+    sdk = Path(host['sdk_path']).resolve(strict=True)
+    cxx = host['libcxx']
+    config = (developer / cxx['config_relative']).resolve(strict=True)
+    stub = (sdk / 'usr/lib/libc++.tbd').resolve(strict=True)
+    if (not config.is_relative_to(developer) or not stub.is_relative_to(sdk) or
+            _file_hash(config) != cxx['config_sha256'] or _file_hash(stub) != cxx['stub_sha256']):
+        raise ValueError('Darwin Objective-C++ requires the admitted Xcode libc++')
+    headers = config.parent
+    stdexcept = (headers / 'stdexcept').resolve(strict=True)
+    cxx_flags = ['--driver-mode=g++', '-std=c++20', '-stdlib=libc++', '-nostdinc++',
+                 '-isystem', headers, '-fexceptions', '-fcxx-exceptions',
+                 '-Wall', '-Wextra', '-Werror']
+
+    def check_dependencies(depfile, *required):
+        if not {config, stdexcept, *required} <= set(dependencies(depfile, output)):
+            raise ValueError('Darwin C++ unwind compilation omitted sealed sources or pinned libc++ headers')
+        return {'path': str(depfile), 'sha256': _file_hash(depfile)}
+
     driver = installed[DRIVER]
     helper = output / ARCXX_BOUNDARY
-    native(*defaults, '--driver-mode=g++', '-std=c++20', '-fexceptions',
+    helper_source = installed[f'{DEMO}/{ARCXX_HELPER}']
+    helper_depfile = output / 'arc-unwind-boundary.d'
+    native(*defaults, *cxx_flags, '-O2', '-MD', '-MF', helper_depfile,
            '--ld-path=' + host['tools']['ld']['path'], '-dynamiclib',
-           installed[f'{DEMO}/arc_unwind_boundary.cpp'],
-           '-Wl,-install_name,@rpath/' + helper.name, '-o', helper)
+           helper_source, '-Wl,-install_name,@rpath/' + helper.name, '-o', helper)
     otool = host['tools']['otool']['path']
     helper_artifact = verify_macho(helper, 'dynamic_library')
     helper_artifact['load_paths'] = _load_paths(otool, helper, ['@rpath/' + helper.name, SYSTEM, LIBCXX], commands)
-    source = installed[f'{DEMO}/arc_unwind.mm']
-    args = [driver, '--driver-mode=g++', '-std=c++20', '-fobjc-arc', '-fobjc-arc-exceptions', '-fblocks',
-            '-fexceptions', '-fno-objc-exceptions', '-nostdinc++', '-I', prefix / 'include',
-            '-Wall', '-Wextra', '-Werror']
+    helper_artifact['dependencies'] = check_dependencies(helper_depfile, helper_source)
+    source = installed[f'{DEMO}/{ARCXX_CONSUMER}']
+    provider = installed[f'{DEMO}/{ARCXX_PROVIDER}']
+    header = installed[f'{DEMO}/{ARCXX_HEADER}']
+    args = [driver, *cxx_flags, '-fobjc-arc', '-fobjc-arc-exceptions',
+            '-fblocks', '-fno-objc-exceptions']
     negative = [arg for arg in args if arg != '-fno-objc-exceptions']
     native(*negative, '-fobjc-exceptions', '-fsyntax-only', source,
            rejects=('experimental Darwin ARC', '-fobjc-exceptions'))
     artifacts = {}
     for optimization in ('O0', 'O2'):
+        provider_obj = output / ('arc-unwind-provider-' + optimization + '.o')
+        native(driver, '-std=c17', '-fno-objc-arc', '-fno-objc-exceptions',
+               '-Wall', '-Wextra', '-Werror', '-' + optimization,
+               '-c', provider, '-o', provider_obj)
         obj = output / ('arc-unwind-' + optimization + '.o')
+        depfile = output / ('arc-unwind-' + optimization + '.d')
         binary = output / ('arc-unwind-' + optimization)
-        native(*args, '-' + optimization, '-c', source, '-o', obj)
-        native(driver, '--driver-mode=g++', obj, helper, '-Wl,-rpath,@loader_path', '-o', binary)
+        native(*args, '-' + optimization, '-MD', '-MF', depfile, '-c', source, '-o', obj)
+        source_inputs = check_dependencies(depfile, source, header)
+        native(driver, '--driver-mode=g++', '-stdlib=libc++', obj, provider_obj,
+               helper, '-Wl,-rpath,@loader_path', '-o', binary)
         linked = verify_macho(binary, 'executable')
         paths = _load_paths(otool, binary,
                             [SYSTEM, LIBCXX, '@rpath/' + runtime.name, '@rpath/' + helper.name], commands)
         imports = set(native('/usr/bin/nm', '-u', '-j', binary).splitlines())
-        if ('___gxx_personality_v0' not in imports or '___gnustep_objcxx_personality_v0' in imports or
-                '_objc3_darwin_arc_release_v1' not in imports):
-            raise ValueError('Darwin Objective-C++ witness omitted its C++ personality or ARC cleanup')
+        if not ARCXX_IMPORTS <= imports or any(name.lstrip('_').startswith(
+                ('objc_', 'gnustep_objcxx_personality')) for name in imports):
+            raise ValueError('Darwin Objective-C++ witness has inconsistent C++ or owned ARC imports')
         if native(binary, trace_libraries=True) != ARCXX_WITNESS:
             raise ValueError('installed Darwin Objective-C++ cleanup failed across the C++ library boundary')
-        loaded = loaded_runtime(commands[-1]['stderr'], runtime)
-        artifacts[optimization] = {'object': verify_macho(obj, 'object'), 'executable': linked,
-                                   'load_paths': paths, 'loaded_runtime': loaded}
-    return {'status': 'PASS', 'standard': 'c++20', 'helper': helper_artifact, 'configurations': artifacts}
+        transcript = commands[-1]['stderr']
+        artifacts[optimization] = {
+            'object': verify_macho(obj, 'object'), 'provider': verify_macho(provider_obj, 'object'),
+            'executable': linked, 'dependencies': source_inputs, 'imports': sorted(imports),
+            'load_paths': paths, 'loaded_runtime': loaded_runtime(transcript, runtime),
+            'loaded_helper': loaded_library(transcript, helper, 'built C++ boundary dylib'),
+        }
+    return {'status': 'PASS', 'standard': 'c++20', 'provider_standard': 'c17',
+            'provider_ownership': 'mrc', 'libcxx': cxx, 'helper': helper_artifact,
+            'configurations': artifacts}

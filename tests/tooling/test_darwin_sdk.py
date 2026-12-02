@@ -411,7 +411,9 @@ def test_installed_arc_witness_binds_the_archive_compiler_headers_and_loaded_run
         assert commands[-1]['argv'] == [str(output / 'arc')]
 
 
-def test_cpp_arc_qualification_uses_the_dynamic_library_macho_kind(tmp_path, structural_host, monkeypatch):
+@pytest.mark.parametrize('fault', ('', 'missing-cxx-header', 'wrong-helper', 'unowned-objc-import'))
+def test_cpp_arc_qualification_uses_pinned_libraries_and_mixed_ownership(
+        tmp_path, structural_host, monkeypatch, fault):
     prefix = tmp_path / 'Relocated SDK'
     output = tmp_path / 'Fresh consumer'
     output.mkdir()
@@ -420,9 +422,31 @@ def test_cpp_arc_qualification_uses_the_dynamic_library_macho_kind(tmp_path, str
     put(prefix, 'lib/libobjc3darwin.dylib', macho(6))
     inputs = {sdk.DRIVER: driver, **{f'{sdk.DEMO}/{name}': prefix / sdk.DEMO / name
                                   for name in arc.ARCXX_SOURCES}}
+    developer, macos = tmp_path / 'Xcode', tmp_path / 'macOS.sdk'
+    put(developer, 'include/c++/v1/__config', b'libc++')
+    put(developer, 'include/c++/v1/stdexcept', b'C++ exception header')
+    put(macos, 'usr/lib/libc++.tbd', b'libc++ stub')
+    config = developer / 'include/c++/v1/__config'
+    stdexcept = config.with_name('stdexcept')
+    stub = macos / 'usr/lib/libc++.tbd'
+    structural_host.update(developer_dir=str(developer), sdk_path=str(macos), libcxx={
+        'config_relative': str(config.relative_to(developer)),
+        'config_sha256': _file_hash(config), 'stub_sha256': _file_hash(stub),
+    })
+    helper = output / arc.ARCXX_BOUNDARY
+    put(tmp_path / 'ambient', arc.ARCXX_BOUNDARY, b'ambiguous name')
+    other_helper = tmp_path / 'ambient' / arc.ARCXX_BOUNDARY
 
     def execute(*args, cwd=None, commands=None, rejects=(), trace_libraries=False):
         assert cwd == output
+        if '-MD' in args:
+            assert '-stdlib=libc++' in args and config.parent in args
+            prerequisites = [path for path in inputs.values() if path in args]
+            prerequisites += [config, stdexcept] if fault != 'missing-cxx-header' else [stdexcept]
+            if args[0] == driver:
+                prerequisites.append(inputs[f'{sdk.DEMO}/{arc.ARCXX_HEADER}'])
+            names = ' '.join(str(path).replace(' ', r'\ ') for path in prerequisites)
+            args[args.index('-MF') + 1].write_text('output: ' + names + '\n')
         if '-dynamiclib' in args:
             assert args[0] == clang
             args[-1].write_bytes(macho(6))
@@ -430,19 +454,36 @@ def test_cpp_arc_qualification_uses_the_dynamic_library_macho_kind(tmp_path, str
             assert rejects and '-fobjc-exceptions' in args
         elif '-o' in args:
             assert args[0] == driver
+            if inputs[f'{sdk.DEMO}/{arc.ARCXX_PROVIDER}'] in args:
+                assert '-std=c17' in args and '-fno-objc-arc' in args
+            elif '-c' not in args:
+                assert helper in args and any(
+                    isinstance(arg, Path) and arg.name.startswith('arc-unwind-provider-') for arg in args)
             args[-1].write_bytes(macho(1 if '-c' in args else 2))
         elif args[0] == '/usr/bin/nm':
-            return '___gxx_personality_v0\n_objc3_darwin_arc_release_v1'
+            imports = arc.ARCXX_IMPORTS | ({'_objc_release'} if fault == 'unowned-objc-import' else set())
+            return '\n'.join(sorted(imports))
         else:
             assert trace_libraries and args[0].name in ('arc-unwind-O0', 'arc-unwind-O2')
-            commands.append({'stderr': f'dyld[123]: <UUID> {runtime}\n'})
+            loaded_helper = other_helper if fault == 'wrong-helper' else helper
+            commands.append({'stderr': f'dyld[123]: <UUID> {runtime}\ndyld[123]: <UUID> {loaded_helper}\n'})
             return arc.ARCXX_WITNESS
 
     monkeypatch.setattr(sdk, '_run', execute)
     monkeypatch.setattr(sdk, '_load_paths', lambda tool, artifact, expected, commands: expected)
-    report = arc.qualify_cpp_unwinding(prefix, structural_host, output, [], [clang], runtime, inputs)
+    if fault:
+        with pytest.raises(ValueError, match={
+                'missing-cxx-header': 'pinned libc++ headers',
+                'wrong-helper': 'exact built C++ boundary dylib',
+                'unowned-objc-import': 'inconsistent C++ or owned ARC imports',
+        }[fault].replace('+', r'\+')):
+            arc.qualify_cpp_unwinding(structural_host, output, [], [clang], runtime, inputs)
+        return
+    report = arc.qualify_cpp_unwinding(structural_host, output, [], [clang], runtime, inputs)
     assert report['helper']['kind'] == 'dynamic_library'
+    assert report['provider_ownership'] == 'mrc'
     assert set(report['configurations']) == {'O0', 'O2'}
+    assert all(row['loaded_helper'] == str(helper) for row in report['configurations'].values())
 
 
 def payload_archive(destination, manifest, *members):
