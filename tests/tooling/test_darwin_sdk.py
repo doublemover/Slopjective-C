@@ -186,11 +186,23 @@ def test_compiler_cache_binds_native_products_to_exact_inputs(tmp_path):
     for name in compiler_cache.LICENSES:
         put(products, name, b'license')
     cache = tmp_path / 'cache'
-    inputs = {'xcode': sdk.XCODE, 'configuration_sha256': 'a' * 64, 'patch_digest': 'b' * 64}
+    inputs = {'xcode': sdk.XCODE, 'sdk_version': sdk.SDK_VERSION, 'configuration_sha256': 'a' * 64,
+              'patch_digest': 'b' * 64, 'source': {'upstream_commit': '0'*40},
+              'libcxx': {'header_tree_sha256': 'c'*64}, 'bootstrap_tools': {'clang': 'd'*64}}
     assert compiler_cache.restore(cache, inputs) is None
     saved = compiler_cache.save(cache, inputs, products / 'bin/clang', products)
     assert compiler_cache.restore(cache, inputs) == saved
-    assert compiler_cache.restore(cache, {**inputs, 'patch_digest': 'c' * 64}) is None
+    for changed in ({'patch_digest': 'c'*64}, {'sdk_version': '26.2'}, {'configuration_sha256': 'b'*64},
+                    {'source': {'upstream_commit': '1'*40}}, {'libcxx': {'header_tree_sha256': 'e'*64}},
+                    {'bootstrap_tools': {'clang': 'f'*64}}):
+        assert compiler_cache.restore(cache, {**inputs, **changed}) is None
+    receipt = json.loads((saved / 'compiler.json').read_text())
+    assert receipt['input_key'] == saved.name
+    compiler_cache.verify_receipt(receipt)
+    (saved / 'unexpected').mkdir()
+    with pytest.raises(ValueError, match='product inventory'):
+        compiler_cache.restore(cache, inputs)
+    (saved / 'unexpected').rmdir()
     (saved / 'bin/clang').write_bytes(b'different compiler')
     with pytest.raises(ValueError, match='product seal'):
         compiler_cache.restore(cache, inputs)

@@ -16,6 +16,17 @@ ROOT = Path(__file__).resolve().parents[2]
 DEPLOYMENT_TARGET = '15.0'
 TOOLS = ('clang', 'llc', 'llvm-ar', 'llvm-config', 'llvm-dwarfdump')
 MACHO_TYPES = {'object': 1, 'executable': 2, 'dynamic_library': 6, 'debug_info': 10}
+XCODE = 'Xcode 16.4\nBuild version 16F6'
+SDK_VERSION = '15.5'
+HOST_PAIRS = {
+    (XCODE, SDK_VERSION): 'xcode-16.4-sdk-15.5',
+    ('Xcode 26.3\nBuild version 17C529', '26.2'): 'xcode-26.3-sdk-26.2',
+}
+
+
+def file_digest(path: Path) -> str:
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def require_apple_silicon() -> None:
@@ -72,6 +83,11 @@ def probe(llvm_root: Path, output: Path) -> dict:
     else:
         developer_tools = run('/usr/bin/xcodebuild', '-version')
     apple_tools = {name: find_apple(name) for name in ('clang', 'ld', 'lipo', 'otool', 'dsymutil')}
+    resolved_developer = Path(developer_dir).resolve(strict=True)
+    sdk_root = Path(sdk).resolve(strict=True)
+    if not sdk_root.is_relative_to(resolved_developer) or any(
+            not Path(path).resolve(strict=True).is_relative_to(resolved_developer) for path in apple_tools.values()):
+        raise ValueError('the selected macOS SDK and Apple tools must belong to the active developer tree')
     apple_clang = run(apple_tools['clang'], '--version')
     if not apple_clang.startswith('Apple clang version '):
         raise ValueError(f'expected Apple Clang from the active Xcode or Command Line Tools: {apple_tools["clang"]}')
@@ -88,7 +104,7 @@ def probe(llvm_root: Path, output: Path) -> dict:
             raise ValueError(f'expected LLVM {version} at {tool}; found {actual}')
         if name == 'clang' and pin['commit'] not in actual:
             raise ValueError(f'expected Clang from upstream revision {pin["commit"]} at {tool}')
-        llvm[name] = {'path': str(tool), 'version': actual}
+        llvm[name] = {'path': str(tool), 'version': actual, 'sha256': file_digest(tool)}
 
     output.mkdir(parents=True)
     case_file = output / 'ProbeCase'
@@ -145,11 +161,14 @@ def probe(llvm_root: Path, output: Path) -> dict:
                             'sha256': hashlib.sha256(archive.read_bytes()).hexdigest()}
     report = {'schema': 'objc3c.darwin-bootstrap-probe.v1', 'status': 'bootstrap-verified', 'support_truth': False,
               'checkout_revision': run('/usr/bin/git', '-C', ROOT, 'rev-parse', 'HEAD'),
-              'probe_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+              'probe_sha256': file_digest(Path(__file__)),
               'platform_identity': {'os': 'macOS', 'version': macos, 'arch': 'arm64', 'developer_dir': developer_dir,
-                                    'sdk_path': sdk, 'sdk_version': sdk_version, 'case_sensitive': case_sensitive},
+                                    'sdk_path': sdk, 'sdk_version': sdk_version, 'case_sensitive': case_sensitive,
+                                    'row': HOST_PAIRS.get((developer_tools, sdk_version)),
+                                    'sdk_settings_sha256': file_digest(sdk_root / 'SDKSettings.json')},
               'apple_toolchain': {'paths': apple_tools, 'developer_tools_version': developer_tools,
-                                  'clang_version': apple_clang},
+                                  'clang_version': apple_clang,
+                                  'sha256': {name: file_digest(Path(path)) for name, path in apple_tools.items()}},
               'llvm_identity': {'root': str(llvm_root), 'version': version, 'revision': pin['commit'], 'tools': llvm},
               'deployment_target': DEPLOYMENT_TARGET, 'installation_root': str(installed),
               'artifacts': artifacts, 'commands': commands}

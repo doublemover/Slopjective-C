@@ -79,16 +79,19 @@ jobs:
           - xcode: "16.4"
             xcode_build: "16F6"
             sdk: "15.5"
+            row: "xcode-16.4-sdk-15.5"
             artifact_suffix: ""
           - xcode: "26.3"
             xcode_build: "17C529"
             sdk: "26.2"
+            row: "xcode-26.3-sdk-26.2"
             artifact_suffix: "-xcode-26.3"
     uses: ./.github/workflows/darwin-native-qualification.yml
     with:
       xcode: ${{ matrix.xcode }}
       xcode_build: ${{ matrix.xcode_build }}
       sdk: ${{ matrix.sdk }}
+      row: ${{ matrix.row }}
       artifact_suffix: ${{ matrix.artifact_suffix }}
       runtime_registration: ${{ inputs.runtime_registration == true }}
       runtime_sanitizers: ${{ inputs.runtime_sanitizers == true }}

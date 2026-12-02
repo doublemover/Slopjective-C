@@ -7,12 +7,15 @@ import json
 from pathlib import Path
 import re
 import signal
+import stat
 import tarfile
 
+from . import darwin_compiler_cache
 from . import darwin_sdk_sanitizers as sanitizers
 from . import darwin_sdk_arc as sdk_arc
 from . import darwin_sdk_portable_services as services
-from .darwin_bootstrap import DEPLOYMENT_TARGET, ROOT, verify_macho
+from .core import planned_development_identity
+from .darwin_bootstrap import DEPLOYMENT_TARGET, ROOT, TOOLS, verify_macho
 from .darwin_registration import (
     BLOCK_CAPTURE_IMPORTS, BLOCK_SOURCES, BLOCK_WITNESS, CARRIER_DISPATCH_IMPORTS, CARRIER_DISPATCH_SOURCES,
     CARRIER_DISPATCH_WITNESS, CARRIER_METHOD_DIAGNOSTIC,
@@ -25,7 +28,7 @@ from .darwin_registration import (
 from .darwin_sdk import (
     API_HEADER, ARCHIVE_NAME, ARCHIVE_ROOT, DEMO, DRIVER, HOST_PAIRS, LIBRARY, PAYLOAD_SCHEMA, PROFILE, RECEIPT_SCHEMA,
     SDK_VERSION,
-    SYSTEM, WITNESS, XCODE,
+    SYSTEM, WITNESS, XCODE, _host_requirements,
 )
 from .package import MANIFEST, _digest
 from . import darwin_sdk_task_services as task_services
@@ -244,17 +247,26 @@ def native_owned_program(path, proof, labels, name, source, witness, required, *
                                labels.get(binary + '-native', []), witness)
 
 
-def bootstrap(root: Path, revision: str) -> dict:
+def bootstrap(root: Path, revision: str, *, expected_row: str | None = None) -> dict:
     report = info(root, 'result/report.json')
     host = report['platform_identity']
     pin = json.loads((ROOT / 'toolchains/llvm/manifest.json').read_bytes())['upstream']
     host_log = retained(root, 'host.log').read_text().splitlines()
+    apple = report['apple_toolchain']
+    xcode = apple['developer_tools_version']
+    row = HOST_PAIRS.get((xcode, host['sdk_version']))
     if (report['schema'] != 'objc3c.darwin-bootstrap-probe.v1' or
             report['status'] != 'bootstrap-verified' or report['support_truth'] is not False or
             report['checkout_revision'] != revision or 'revision=' + revision not in host_log or
             report['probe_sha256'] != file_digest(Path(__file__).with_name('darwin_bootstrap.py')) or
             host['os'] != 'macOS' or host['arch'] != 'arm64' or 'arm64' not in host_log or
-            (report['apple_toolchain']['developer_tools_version'], host['sdk_version']) not in HOST_PAIRS or
+            row is None or row != host.get('row') or (expected_row is not None and row != expected_row) or
+            not {*xcode.splitlines(), host['sdk_version']} <= set(host_log) or
+            not re.fullmatch(r'[0-9a-f]{64}', host.get('sdk_settings_sha256', '')) or
+            set(apple.get('sha256', {})) != {'clang', 'ld', 'lipo', 'otool', 'dsymutil'} or
+            set(report['llvm_identity'].get('tools', {})) != set(TOOLS) or
+            any(not re.fullmatch(r'[0-9a-f]{64}', signature) for signature in
+                [*apple['sha256'].values(), *(row['sha256'] for row in report['llvm_identity']['tools'].values())]) or
             report['deployment_target'] != DEPLOYMENT_TARGET or
             report['llvm_identity']['revision'] != pin['commit'] or
             report['llvm_identity']['version'] != pin['tag'].removeprefix('llvmorg-')):
@@ -277,6 +289,43 @@ def bootstrap(root: Path, revision: str) -> dict:
                 for record in (records['bin/static'], records['bin/dynamic']))):
         raise ValueError('Darwin bootstrap omitted a successful relocated static or dynamic execution')
     return report
+
+
+def compiler_producer(root: Path, report: dict, first: dict, labels: dict) -> None:
+    receipt = info(root, 'compiler-producer.json')
+    darwin_compiler_cache.verify_receipt(receipt)
+    base = planned_development_identity(ROOT)
+    _, patch = load_profile()
+    profile = report['profile']
+    inputs, compiler, cxx = receipt['inputs'], report['compiler_build'], report['cxx_toolchain']
+    host, apple = first['platform_identity'], first['apple_toolchain']
+    row_fields = ('row', 'sdk_version', 'sdk_settings_sha256')
+    compiler_fields = ('base_build_id', 'patch_digest', 'configuration_sha256')
+    configure = inputs['configure']
+    configuration_sha256 = hashlib.sha256(json.dumps(configure).encode()).hexdigest()
+    patch_digest = hashlib.sha256(bytes.fromhex(base['patch_digest']) + bytes.fromhex(profile['patch_sha256'])).hexdigest()
+    if (receipt != report['compiler_producer'] or receipt['input_key'] != report['compiler_inputs_key'] or
+            inputs['source'] != {key: base[key] for key in ('upstream_commit', 'upstream_tag', 'upstream_tag_object')} or
+            inputs['patches'] != [*base['patches'], {'file': patch.relative_to(ROOT).as_posix(),
+                                                    'sha256': profile['patch_sha256']}] or
+            inputs['target'] != profile['target'] or inputs['xcode'] != apple['developer_tools_version'] or
+            any(inputs[key] != host[key] for key in row_fields) or inputs['apple_tools'] != apple['sha256'] or
+            inputs['bootstrap_tools'] != {key: value['sha256'] for key, value in first['llvm_identity']['tools'].items()} or
+            inputs['libcxx'] != {key: cxx[key] for key in ('header_config_sha256', 'header_tree_sha256',
+                                'library_stub_sha256', 'apple_clang_sha256', 'reported_version')} or
+            any(inputs[key] != compiler[key] for key in compiler_fields) or
+            compiler['base_build_id'] != base['build_id'] or compiler['patch_digest'] != patch_digest or
+            compiler['configuration_sha256'] != configuration_sha256 or
+            receipt['files']['bin/clang']['sha256'] != compiler['artifact']['sha256'] or
+            type(compiler['cache_hit']) is not bool):
+        raise ValueError('Darwin compiler producer differs from the reviewed source, build recipe or host row')
+    version, build_config, build = (labels.get(label, []) for label in ('patched-clang', 'configure', 'build'))
+    if (len(version) != 1 or version[0]['argv'] != [compiler['artifact']['path'], '--version'] or
+            not all(marker in retained(root, version[0]['log']).read_text() for marker in
+                    (base['upstream_commit'], 'ObjC3-patches='+patch_digest, 'ObjC3-config='+configuration_sha256)) or
+            (len(build_config), len(build)) != ((0, 0) if compiler['cache_hit'] else (1, 1)) or
+            (build_config and build_config[0]['argv'][5:] != [*configure, '-DCLANG_OBJC3_CONFIG_DIGEST='+configuration_sha256])):
+        raise ValueError('Darwin compiler producer lacks the recorded native build or cache reuse')
 
 
 def registration(root: Path, first: dict, revision: str, *, require_arc: bool) -> dict:
@@ -311,6 +360,7 @@ def registration(root: Path, first: dict, revision: str, *, require_arc: bool) -
                 (not rejects and status != 0)):
             raise ValueError(f'Darwin registration command outcome changed: {label}')
         labels.setdefault(label, []).append(row)
+    compiler_producer(path, report, first, labels)
     cxx = report['cxx_toolchain']
     require_macho(path, 'xcode-cxx-hash', cxx['hash_probe'], 'executable')
     if (not re.fullmatch(r'Xcode libc\+\+ \d+', cxx['reported_version']) or
@@ -612,11 +662,34 @@ def package(root: Path, runtime: dict, revision: str, *, require_sanitizers: boo
                 not 0 < member.size <= RECEIPT_BYTES):
             raise ValueError('Darwin SDK archive lacks its bounded first manifest')
         manifest = json.load(contents.extractfile(member))
+        producer = runtime['compiler_producer']
+        files = {f'{ARCHIVE_ROOT}/'+(name if name == 'bin/clang' else 'share/licenses/'+name): record
+                 for name, record in producer['files'].items()}
+        seen = set()
+        for member in contents:
+            if member.name not in files:
+                continue
+            record = files[member.name]
+            if (member.name in seen or not member.isfile() or not 0 < member.size <= PRODUCT_BYTES or
+                    stat.S_IMODE(member.mode) != record['mode'] or
+                    hashlib.file_digest(contents.extractfile(member), 'sha256').hexdigest() != record['sha256']):
+                raise ValueError('Darwin SDK archive compiler producer bytes changed: '+member.name)
+            seen.add(member.name)
+        if seen != files.keys():
+            raise ValueError('Darwin SDK archive omitted its compiler producer files')
     compiler = runtime['compiler_build']
     payload = manifest['files']
     if (manifest.pop('seal_sha256') != packed['seal_sha256'] or _digest(manifest) != packed['seal_sha256'] or
             manifest['profile'] != PROFILE or manifest['payload_schema'] != PAYLOAD_SCHEMA or
             manifest['revision'] != revision or manifest['support_truth'] is not False or
+            manifest['compiler_producer_seal_sha256'] != producer['seal_sha256'] or
+            manifest['compiler_inputs_key'] != producer['input_key'] or
+            any(packed[key] != manifest[key] for key in ('compiler_inputs_key', 'compiler_producer_seal_sha256')) or
+            manifest['compiler_host_libcxx'] != producer['inputs']['libcxx'] or
+            manifest['host_requirements'] != _host_requirements(packed['host']) or
+            any(packed['host'][key] != producer['inputs'][key] for key in ('row', 'sdk_version', 'xcode', 'sdk_settings_sha256')) or
+            packed['host']['libcxx_header_tree_sha256'] != producer['inputs']['libcxx']['header_tree_sha256'] or
+            packed['host']['apple_clang_sha256'] != producer['inputs']['libcxx']['apple_clang_sha256'] or
             any(manifest[key] != runtime[key] for key in ('bootstrap_sha256', 'runtime_source_sha256')) or
             manifest['compiler_build'] != {key: compiler[key] for key in
                                            ('base_build_id', 'patch_digest', 'configuration_sha256')} or
@@ -634,22 +707,7 @@ def package(root: Path, runtime: dict, revision: str, *, require_sanitizers: boo
         raise ValueError('Darwin SDK omitted execution of its installed objc3c driver')
     installed_arc(path, manifest, qualified)
     installed_services(path, manifest, runtime, packed, qualified)
-    tasks, executed = manifest[task_services.KEY], qualified[task_services.KEY]
-    task_services.manifest_files(manifest)
-    if (tasks != installed[task_services.KEY] or tasks != packed[task_services.KEY] or
-            tasks['files'] != executed['inputs'] or executed['abi'] != task_services.ABI or
-            executed['schema'] != task_services.SCHEMA or executed['status'] != 'PASS' or
-            set(executed['load_paths']) != {SYSTEM, '/usr/lib/libc++.1.dylib'} or
-            any(not Path(name).is_relative_to('native/objc3c/src') and
-                name != task_services.SOURCE.relative_to(ROOT).as_posix() for name in tasks['inputs']) or
-            any(file_digest(ROOT / name) != signature for name, signature in tasks['inputs'].items())):
-        raise ValueError('Darwin task service evidence differs from the installed C runtime')
-    task_directory = 'qualification/' + task_services.DIRECTORY + '/'
-    require_macho(path, task_directory + 'example.o', executed['object'], 'object')
-    require_macho(path, task_directory + 'example', executed['executable'], 'executable')
-    if not any(row['argv'] == [executed['executable']['path']] and row['exit_status'] == 0 and
-               row['stdout'].strip() == task_services.WITNESS for row in qualified['commands']):
-        raise ValueError('Darwin task services omitted the installed C execution')
+    task_services.verify_retained(path, manifest, packed, qualified)
     sanitizer_consumers(path, manifest, packed, qualified, selected=require_sanitizers)
     consumer = 'qualification/Fresh native consumer/'
     for name, relative, kind in (
@@ -703,19 +761,22 @@ def installed_owned_fixture(path, runtime, installed, payload, qualified, direct
         raise ValueError(f'Darwin SDK omitted cold native {family} execution against the installed runtime')
 
 
-def verify(root: Path, revision: str, *, outcome: str, mode: str) -> dict:
+def verify(root: Path, revision: str, *, outcome: str, mode: str, expected_row: str | None = None) -> dict:
     if (outcome != 'success' or not re.fullmatch(r'[0-9a-f]{40}', revision) or revision == '0' * 40 or
             mode not in ('bootstrap', 'registration', 'package', 'package-sanitizers')):
         raise ValueError('Darwin producer did not complete successfully for an exact source revision')
     root = root.resolve(strict=True)
-    first = bootstrap(root, revision)
+    first = bootstrap(root, revision, expected_row=expected_row)
     packaged = mode in ('package', 'package-sanitizers')
     runtime = registration(root, first, revision, require_arc=packaged) if mode != 'bootstrap' else None
     packed = package(root, runtime, revision, require_sanitizers=mode == 'package-sanitizers') if packaged else None
     result = {'status': 'PASS', 'revision': revision, 'mode': mode, 'platform': first['platform_identity'],
               'support_truth': False, 'bootstrap_sha256': file_digest(root / 'result/report.json')}
     if runtime is not None:
-        result['registration_sha256'] = file_digest(root / 'runtime/report.json')
+        result.update(registration_sha256=file_digest(root / 'runtime/report.json'),
+                      compiler_producer_seal_sha256=runtime['compiler_producer']['seal_sha256'],
+                      compiler_inputs_key=runtime['compiler_inputs_key'],
+                      compiler_cache_hit=runtime['compiler_build']['cache_hit'])
     if packed is not None:
         result.update(archive_sha256=packed['archive_sha256'], seal_sha256=packed['seal_sha256'])
     return result
@@ -735,6 +796,11 @@ def verify_xscomic(root: Path, sdk: dict) -> dict:
             installed['seal_sha256'] != sdk['seal_sha256'] or seal != sdk['seal_sha256'] or
             seal != _digest(manifest) or manifest['revision'] != sdk['revision']):
         raise ValueError('xsComic did not run against the admitted native SDK and source revision')
+    if 'compiler_producer_seal_sha256' in sdk:
+        host = installed['host']
+        if (host['row'] != sdk['platform']['row'] or manifest['host_requirements'] != _host_requirements(host) or
+                any(manifest[key] != sdk[key] for key in ('compiler_inputs_key', 'compiler_producer_seal_sha256'))):
+            raise ValueError('xsComic did not use the compiler producer for its selected Xcode row')
     compiler = retained(root, 'core/compiler.txt').read_text().splitlines()[0]
     if compiler != manifest['compiler_version']:
         raise ValueError('xsComic did not use the installed compiler identity')
@@ -755,7 +821,8 @@ def verify_xscomic(root: Path, sdk: dict) -> dict:
     summary = re.findall(r'^=== SUMMARY: ([1-9][0-9]*) passed, 0 failed ===$', results.read_text(), re.MULTILINE)
     if len(matches) != 1 or len(summary) != 1:
         raise ValueError('xsComic omitted successful native execution with the installed runtime')
-    return {'status': 'PASS', 'repository': pin['repository'], 'source_revision': source,
+    producer = {key: sdk[key] for key in ('compiler_inputs_key', 'compiler_producer_seal_sha256') if key in sdk}
+    return {'status': 'PASS', 'repository': pin['repository'], 'source_revision': source, **producer,
             'compiler_revision': sdk['revision'], 'compiler_version': compiler, 'archive_sha256': sdk['archive_sha256'],
             'seal_sha256': seal, 'executable': executable, 'load_paths': libraries,
             'tests_passed': int(summary[0]), 'results_sha256': file_digest(results)}
@@ -805,12 +872,13 @@ def main() -> None:
     parser.add_argument('--revision', required=True)
     parser.add_argument('--outcome', required=True)
     parser.add_argument('--mode', required=True, choices=('bootstrap', 'registration', 'package', 'package-sanitizers'))
+    parser.add_argument('--expected-row', choices=HOST_PAIRS.values())
     parser.add_argument('--terminal-receipt', type=Path)
     parser.add_argument('--terminal-sha256')
     args = parser.parse_args()
     if (args.terminal_receipt is None) != (args.terminal_sha256 is None):
         parser.error('--terminal-receipt and --terminal-sha256 are required together')
-    result = verify(args.evidence, args.revision, outcome=args.outcome, mode=args.mode)
+    result = verify(args.evidence, args.revision, outcome=args.outcome, mode=args.mode, expected_row=args.expected_row)
     if args.terminal_receipt is not None:
         result = admit_terminal(result, args.terminal_receipt, args.terminal_sha256)
     print(json.dumps(result, indent=2))

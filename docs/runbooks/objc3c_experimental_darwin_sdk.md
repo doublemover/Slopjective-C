@@ -9,8 +9,9 @@ weak references, and thread-local autorelease pools. The package receipt carries
 `support_truth: false`. [Registration
 profile](../../toolchains/llvm/experimental/darwin-registration.json)
 
-Run the producer on native Apple Silicon with macOS 15.0 or later, Xcode 16.4
-build `16F6`, the macOS 15.5 SDK, and the pinned LLVM 23.1.5 ARM64 bootstrap.
+Run the producer on native Apple Silicon with macOS 15.0 or later and the
+pinned LLVM 23.1.5 ARM64 bootstrap. Select Xcode 16.4 build `16F6` with SDK
+15.5 or Xcode 26.3 build `17C529` with SDK 26.2.
 Select the active Xcode with `DEVELOPER_DIR` if needed. Use the existing
 bootstrap instructions to verify its LLVM archive and produce the bootstrap
 receipt. The producer also requires Python 3.15, CMake and Ninja. Installation
@@ -34,7 +35,7 @@ python3 -B -m scripts.objc3c_toolchain darwin build-sdk \
 The archive and detached `package.json` are under
 `darwin-registration-result/sdk/package`. The archive embeds a relative-path
 inventory with file permissions and SHA-256 digests, compiler source and
-configuration identity, bootstrap identity, and the private runtime ABI. Its
+configuration identity, a compiler producer seal, bootstrap identity, and the private runtime ABI. Its
 contents are the native Clang driver, `llvm-ar`, `llvm-dwarfdump`, Clang resource
 headers and arm64 builtins, both private runtime libraries, the registration
 and ARC examples, and licenses. The portable collections and text static
