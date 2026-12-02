@@ -111,7 +111,7 @@
     },
     {
       "file": "0012-objc3-locked-package-module-declaration.patch",
-      "sha256": "566990ff7113c7b04bf95219bff3f7bcb6dcae0ecc67c8f974ff239ba70a9e12"
+      "sha256": "f4466731722f2b5bc3b5e61c91991129765c8369ef5c1ff94b61d068795e918d"
     }
   ],
   "pristine_baseline_build_id": "llvmorg-23.1.5-392dfff97d29-pristine-v1",
