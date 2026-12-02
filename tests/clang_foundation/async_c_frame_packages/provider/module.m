@@ -1,8 +1,59 @@
 #include <assert.h>
 #include <objc3c/runtime/objc3_runtime_services.h>
+#include <objc/runtime.h>
 #include <stdlib.h>
 #include <string.h>
 #include "owned.h"
+
+id class_createInstance(Class type, size_t extra)
+    __attribute__((ns_returns_retained));
+#if !__has_feature(objc_arc)
+#include <objc/objc-arc.h>
+#endif
+
+static unsigned ownership_destroys[2];
+static unsigned ownership_enters, ownership_cleanups;
+
+unsigned c_frame_owned_destroyed(unsigned identity) {
+  return ownership_destroys[identity];
+}
+unsigned c_frame_owned_entered(void) { return ownership_enters; }
+unsigned c_frame_owned_cleaned(void) { return ownership_cleanups; }
+
+static void owned_checkpoint(void) async {}
+
+@implementation CFrameOwned
++ (instancetype)newWithIdentity:(unsigned)value {
+  CFrameOwned *object = class_createInstance(self, 0);
+  object->identity = value;
+  return object;
+}
+- (unsigned)identity { return identity; }
+- (void)dealloc {
+  ++ownership_destroys[identity];
+  object_dispose(self);
+}
+#if !__has_feature(objc_arc)
+- (void)_ARCCompliantRetainRelease {}
+#endif
+- (CFrameOwned *)carry:(__attribute__((ns_consumed)) CFrameOwned *)argument
+                 fail:(int)fail async throws(id<Error>) {
+  ++ownership_enters;
+  defer {
+    ++ownership_cleanups;
+#if !__has_feature(objc_arc)
+    objc_release(argument);
+#endif
+  }
+  await owned_checkpoint();
+  assert([self identity] == 0 && [argument identity] == 1);
+  if (fail) {
+    id<Error> error = argument;
+    __objc3_throw(error);
+  }
+  return argument;
+}
+@end
 
 static const objc3_async_result_type int_type = {
     sizeof(objc3_async_result_type),

@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 
 if __package__:
     from . import binary_packages as packages
@@ -18,7 +21,88 @@ else:
     from build import build_graph
 
 
-def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownership: str, optimization: str) -> dict:
+class RegistryHandler(SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+def registry_command(sdk: Path, work: Path, *arguments: str, rejection: str | None = None) -> dict:
+    env = packages.environment(sdk)
+    env.update(NO_PROXY='127.0.0.1', no_proxy='127.0.0.1')
+    command = [str(sdk / 'bin/objc3c-package'), *arguments]
+    result = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, timeout=180)
+    if rejection is not None:
+        if result.returncode != 1 or result.stdout or rejection not in result.stderr or 'Traceback' in result.stderr:
+            raise ValueError('unexpected registry rejection: ' + result.stderr)
+        return {}
+    if result.returncode:
+        raise ValueError('installed package command failed: ' + result.stderr)
+    return json.loads(result.stdout)
+
+
+def qualify_hosted_registry(sdk: Path, root: Path, publication: dict, application: Path,
+                            selection: list[tuple[str, str]], modules: list[str]) -> dict:
+    host = Path(publication['snapshot']).parent
+    archive = Path(publication['archive'])
+    store = root / 'registry store'
+    identity = publication['content_sha256']
+    module_args = [part for name, package in selection for part in ('--module', name, package)]
+
+    def execute(phase: str, fetched: dict) -> dict:
+        report = registry_command(sdk, root, 'consume', '--package', fetched['package'],
+                                  '--content-sha256', identity, '--application', str(application),
+                                  '--output-dir', str(root / ('registry-' + phase)))
+        if (report['status'] != 'PASS' or report['package_content_sha256'] != identity or
+                report['modules'] != modules or report['provider_compilations'] or len(report['commands']) != 2):
+            raise ValueError('hosted consumer rebuilt a provider or lost its dependency closure')
+        return {'sdk_seal': report['sdk_seal'], 'executable_sha256': report['executable_sha256'],
+                'provider_compilations': report['provider_compilations']}
+
+    handler = partial(RegistryHandler, directory=host)
+    with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/{Path(publication['snapshot']).name}"
+            lock = ['fetch', '--index-url', url, '--index-sha256', publication['index_sha256']]
+            local = ['--store', str(store)]
+            registry_command(sdk, root, *lock, '--content-sha256', '0' * 64, *module_args, *local,
+                             rejection='registry does not contain the requested package content lock')
+            fetch = [*lock, '--content-sha256', identity]
+            registry_command(sdk, root, *fetch, '--module', selection[0][0], 'wrong-package-lock', *local,
+                             rejection='registry entry does not match the requested module identity locks')
+            unavailable = archive.with_suffix('.unavailable')
+            archive.rename(unavailable)
+            try:
+                registry_command(sdk, root, *fetch, *module_args, *local, rejection='registry archive is unavailable')
+            finally:
+                unavailable.rename(archive)
+            if (store / identity).exists() or (store / '.registry').exists():
+                raise ValueError('rejected registry fetch populated the cache')
+            online = registry_command(sdk, root, *fetch, *module_args, *local)
+            if online['cache_hit'] or online['archive_sha256'] != publication['archive_sha256']:
+                raise ValueError('hosted consumer did not fetch the pinned archive')
+            online_execution = execute('online', online)
+        finally:
+            server.shutdown()
+            worker.join()
+
+    shutil.rmtree(host)
+    relocated = root / 'relocated registry store'
+    store.rename(relocated)
+    offline = registry_command(sdk, root, *fetch, *module_args, '--store', str(relocated), '--offline')
+    if offline != {**online, 'cache_hit': True, 'package': str(relocated / identity)}:
+        raise ValueError('offline registry replay did not resolve the same package locks')
+    return {'status': 'PASS', 'index_sha256': publication['index_sha256'],
+            'archive_sha256': publication['archive_sha256'], 'content_sha256': identity,
+            'module_locks': [list(pair) for pair in selection], 'modules': modules,
+            'producer_sources_removed': True, 'host_removed': True, 'cache_relocated': True,
+            'online_execution': online_execution, 'offline_execution': execute('offline', offline),
+            'rejections': ['missing-content-lock', 'wrong-module-lock', 'unavailable-archive']}
+
+
+def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownership: str, optimization: str,
+                 *, registry_witness: bool = False) -> dict:
     label = '-'.join((language, standard, ownership, optimization))
     with tempfile.TemporaryDirectory(prefix="objc3 binary 'outside checkout ") as temporary:
         root = Path(temporary)
@@ -55,6 +139,10 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
         if packages.export_archive(package, identity, root / 'repeated.zip')['archive_sha256'] != exported['archive_sha256']:
             raise ValueError('unchanged package did not reproduce its archive bytes')
         selection = [(edge['name'], edge['package']) for edge in app['dependencies']]
+        publication = None
+        if registry_witness:
+            publication = registry_command(sdk, root, 'registry-publish', '--package', str(package),
+                                           '--content-sha256', identity, '--registry-dir', str(root / 'registry host'))
         inspection = packages.inspect(archive, identity, selection)
         if inspection != packages.inspect(package, identity, selection):
             raise ValueError('archive inspection differs from the original package directory')
@@ -142,12 +230,16 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
                 if damaged:
                     damaged.write_bytes(payload)
                     damaged.chmod(0o444)
-        return {'language': language, 'standard': standard, 'ownership': ownership, 'optimization': optimization,
-                'content_sha256': published['content_sha256'], 'sdk_seal': report['sdk_seal'],
-                'archive_sha256': exported['archive_sha256'], 'archive_inspection_reproduced': True,
-                'modules': report['modules'], 'provider_compilations': 0, 'relocated': True,
-                'producer_sources_removed': True, 'failed_consumer_record_removed': True,
-                'rejected_object_preserved': True, 'rejections': negatives}
+        result = {'language': language, 'standard': standard, 'ownership': ownership, 'optimization': optimization,
+                  'content_sha256': published['content_sha256'], 'sdk_seal': report['sdk_seal'],
+                  'archive_sha256': exported['archive_sha256'], 'archive_inspection_reproduced': True,
+                  'modules': report['modules'], 'provider_compilations': 0, 'relocated': True,
+                  'producer_sources_removed': True, 'failed_consumer_record_removed': True,
+                  'rejected_object_preserved': True, 'rejections': negatives}
+        if publication is not None:
+            result['hosted_registry'] = qualify_hosted_registry(sdk, root, publication, application, selection,
+                                                                report['modules'])
+        return result
 
 
 def qualify_composition(sdk: Path, output: Path) -> dict:
@@ -235,7 +327,8 @@ def qualify(sdk: Path, output: Path) -> dict:
     try:
         for mode in modes:
             for optimization in ('O0', 'O2'):
-                cases.append(qualify_case(sdk, output, *mode, optimization))
+                registry_witness = mode == ('objective-c', 'c17', 'arc') and optimization == 'O2'
+                cases.append(qualify_case(sdk, output, *mode, optimization, registry_witness=registry_witness))
         composition = qualify_composition(sdk, output)
     except Exception as error:
         packages.write_json(receipt, {'schema': 'objc3c.binary-package-qualification.v1', 'status': 'FAIL', 'cases': cases, 'error': str(error)})

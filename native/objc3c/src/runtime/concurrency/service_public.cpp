@@ -80,11 +80,14 @@ objc3_service_status objc3_task_group_scope_finish(
 }
 objc3_service_status objc3_task_group_next(objc3_task_group_t *group,
                                            objc3_task_t **out_task) {
-  if (out_task)
-    *out_task = nullptr;
+  return objc3_task_group_next_typed(group, nullptr, out_task);
+}
+objc3_service_status objc3_task_group_next_typed(
+    objc3_task_group_t *group, const objc3_async_result_type *expected_type,
+    objc3_task_t **out_task) {
   return status([&] {
     return services::task_group_try_next_completed(
-        handle<services::TaskGroup>(group), out_task);
+        handle<services::TaskGroup>(group), out_task, expected_type);
   });
 }
 objc3_service_status objc3_task_group_join(objc3_task_group_t *group) {

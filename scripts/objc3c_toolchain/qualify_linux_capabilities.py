@@ -7,8 +7,14 @@ import json
 from pathlib import Path
 import subprocess
 
-from .generate_features import AUTHORITY, PROFILES, generated
-from .sdk_example import digest, environment, sdk_verification, write_json
+if __package__:
+    from .generate_features import AUTHORITY, PROFILES, generated
+    from .sdk_example import digest, environment, sdk_verification, write_json
+else:
+    from generate_features import PROFILES, generated
+    from sdk_example import digest, environment, sdk_verification, write_json
+
+    AUTHORITY = Path(__file__).with_name('objc3-language-capabilities.json')
 
 LINUX_TARGETS = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
 RUNTIME = 'gnustep-2.2'

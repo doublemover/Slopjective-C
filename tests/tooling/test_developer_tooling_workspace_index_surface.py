@@ -12,7 +12,9 @@ if str(SCRIPTS_ROOT) not in sys.path:
 
 from objc3c_editor_tooling.model import build_debug_payload  # noqa: E402
 from objc3c_editor_tooling import workspace_index as editor_index  # noqa: E402
+from objc3c_editor_tooling.source_index import build_source_index  # noqa: E402
 from objc3c_editor_tooling.workspace_index import build_workspace_index  # noqa: E402
+from objc3c_shared.json_io import validate_json_schema  # noqa: E402
 
 
 FIXTURE_ROOT = ROOT / "tests" / "tooling" / "fixtures" / "developer_tooling"
@@ -53,6 +55,50 @@ def test_workspace_index_rows_publish_checked_in_evidence_and_fail_closed_bounda
     assert workspace_index["unsupported_surfaces"] == contract["unsupported_surfaces"]
     assert any(edge["edge_kind"] == "private-package-import" and edge["locked_identity"] == "right-v1"
                for edge in workspace_index["cross_package_edges"])
+    assert any(
+        edge["from_package_id"] == "workspace:package-graph:fixture.Top"
+        and edge["source_authority"] == "tests/clang_foundation/source_graph/top/package.json"
+        for edge in workspace_index["cross_package_edges"]
+    )
+
+
+def test_workspace_index_publishes_navigable_shipped_catalog_and_schema() -> None:
+    source_path = "tests/clang_foundation/native_package/consumer-source.m"
+    source_index = build_source_index(
+        source_path=source_path,
+        module_name="Managed",
+        source_text=(ROOT / source_path).read_text(),
+        manifest_path=None,
+        symbols=[],
+        diagnostics=[],
+        artifact_paths={},
+    )
+    workspace = build_workspace_index(source_path, "Managed", None, [], source_index)
+    schema = load_json(ROOT / "schemas/objc3c-developer-tooling-editor-surface-v1.schema.json")
+    validate_json_schema(
+        workspace,
+        {"$ref": "#/$defs/workspaceIndex", "$defs": schema["$defs"]},
+        label="emitted workspace index",
+    )
+
+    packages = {package["package_id"]: package for package in workspace["packages"]}
+    showcase_definitions = {
+        symbol["package_id"]: symbol["definition"]["target_uri"]
+        for symbol in workspace["package_symbols"]
+        if symbol["kind"] == "showcase-example"
+    }
+    assert showcase_definitions == {
+        "showcase:collections-text": "showcase/collections-text/collections-text.objc3",
+        "showcase:log-summary": "showcase/log-summary/app/main.m",
+        "showcase:managed-modules": source_path,
+        "showcase:native-application": "tests/clang_foundation/installed_sdk/main.objc3",
+        "showcase:package-graph": "tests/clang_foundation/source_graph/app/main.m",
+        "showcase:parcel-quotes": "showcase/parcel-quotes/producer/smoke/main.mm",
+    }
+    managed = packages["showcase:managed-modules"]
+    assert managed["installed"] == "share/objc3c/examples/managed/build.py"
+    assert managed["qualification"] == "installed_source_modules"
+    assert managed["workspace_manifest"] == ""
 
 
 def test_invalid_native_workspace_locks_do_not_publish_provider_edges(tmp_path, monkeypatch):
@@ -75,6 +121,32 @@ def test_invalid_native_workspace_locks_do_not_publish_provider_edges(tmp_path, 
     assert edges == []
     assert guardrails["ok"] is False
     assert "package identity lock" in guardrails["errors"][0]["diagnostic"]
+
+
+def test_workspace_index_includes_validated_unselected_provider_metadata(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    shutil.copytree(ROOT / "tests/clang_foundation/source_graph", workspace)
+    manifest = workspace / "workspace.json"
+    document = load_json(manifest)
+    document["application"]["dependencies"] = []
+    manifest.write_text(json.dumps(document))
+    portfolio = tmp_path / "portfolio.json"
+    portfolio.write_text(json.dumps({"examples": [{
+        "id": "package", "source": "workspace/app/main.m",
+        "workspace_manifest": "workspace/workspace.json",
+    }]}))
+    monkeypatch.setattr(editor_index, "ROOT", tmp_path)
+    monkeypatch.setattr(editor_index, "SHOWCASE_PORTFOLIO", portfolio)
+
+    packages, edges, guardrails = editor_index.showcase_workspace_entries()
+    providers = [package for package in packages if package["package_kind"] == "workspace-provider"]
+    assert [provider["module_name"] for provider in providers] == [
+        "fixture.Leaf", "fixture.Left", "fixture.Right", "fixture.Top"
+    ]
+    assert all(provider["selected_by_application"] is False for provider in providers)
+    assert all(provider["language"] == "objective-c" for provider in providers)
+    assert len(edges) == 4
+    assert guardrails["ok"] is True
 
 
 def test_workspace_index_without_manifest_fails_closed_for_workspace_symbols() -> None:

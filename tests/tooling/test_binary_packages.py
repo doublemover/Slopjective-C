@@ -215,6 +215,7 @@ def test_archive_and_inspection_are_reproducible_and_need_no_sdk(bundle, tmp_pat
     ('missing', 'missing or unlisted'), ('extra', 'missing or unlisted'),
     ('duplicate', 'duplicate'), ('link', 'regular-file'), ('changed', 'artifact hash'),
     ('sidecar', 'sidecar differs'), ('lock', 'content identity'),
+    ('manifest-key', 'duplicate key'),
 ])
 def test_archive_admission_rejects_invalid_members_without_publishing(bundle, tmp_path, defect, diagnostic):
     source, manifest, identity = bundle
@@ -235,9 +236,12 @@ def test_archive_admission_rejects_invalid_members_without_publishing(bundle, tm
         identity = packages.content_hash(manifest)
     elif defect == 'lock':
         identity = '0' * 64
+    metadata = packages.canonical_json(manifest)
+    if defect == 'manifest-key':
+        metadata = b'{"schema": "other", ' + metadata[1:]
     archive = tmp_path / 'rejected.zip'
     with zipfile.ZipFile(archive, 'w') as package:
-        package.writestr('package.json', packages.canonical_json(manifest))
+        package.writestr('package.json', metadata)
         for name, content in contents.items():
             member = zipfile.ZipInfo(name)
             if name == object_name and defect == 'link':
@@ -306,7 +310,10 @@ def test_hosted_registry_resolves_pinned_media_and_replays_offline(bundle, tmp_p
         registry.fetch(sdk, url, pin, identity, modules, tmp_path / 'empty', offline=True)
 
 
-@pytest.mark.parametrize('damage', ['object', 'interface', 'sidecar', 'extra-file', 'symbolic-file', 'symbolic-directory', 'symbolic-root', 'wrong-lock'])
+@pytest.mark.parametrize('damage', [
+    'object', 'interface', 'sidecar', 'extra-file', 'extra-directory',
+    'symbolic-file', 'symbolic-directory', 'symbolic-root', 'wrong-lock',
+])
 def test_install_rejects_damage_without_publishing(bundle, tmp_path, damage):
     root, manifest, expected = bundle
     directory = root / 'modules/fixture.Leaf'
@@ -315,6 +322,8 @@ def test_install_rejects_damage_without_publishing(bundle, tmp_path, damage):
         (directory / name).write_text('damaged')
     elif damage == 'extra-file':
         (root / 'unexpected').write_text('extra')
+    elif damage == 'extra-directory':
+        (directory / 'unexpected').mkdir()
     elif damage == 'symbolic-file':
         path = directory / 'module.o'
         external = tmp_path / 'external'
@@ -441,6 +450,24 @@ def test_source_changes_during_install_are_rejected_before_publication(bundle, t
     assert not (store / expected).exists()
 
 
+def test_manifest_changes_during_install_are_rejected_before_publication(bundle, tmp_path, monkeypatch):
+    root, manifest, expected = bundle
+    copyfile = packages.shutil.copyfile
+    source = root / 'modules/fixture.Leaf/module.o'
+
+    def changing_copy(old, new):
+        result = copyfile(old, new)
+        if old == source:
+            (root / 'package.json').write_text(json.dumps({**manifest, 'optimization': 'O0'}))
+        return result
+
+    monkeypatch.setattr(packages.shutil, 'copyfile', changing_copy)
+    store = tmp_path / 'installed'
+    with pytest.raises(ValueError, match='content identity'):
+        packages.install(root, expected, store)
+    assert list(store.iterdir()) == [store / '.package.lock']
+
+
 def test_failed_final_guard_does_not_publish_candidate(bundle, tmp_path):
     root, manifest, expected = bundle
     def failed_guard():
@@ -485,6 +512,52 @@ def test_consumer_invalid_dependency_rejects_before_compilation(bundle, tmp_path
     with pytest.raises(ValueError, match='identity or mode lock'):
         packages.consume(sdk, root, expected, application, output)
     assert not output.exists()
+
+
+def test_consumer_uses_verified_transient_provider_inputs(bundle, tmp_path, monkeypatch):
+    root, manifest, expected = bundle
+    sdk, app = tmp_path / 'sdk', tmp_path / 'app'
+    sdk.mkdir()
+    app.mkdir()
+    source = app / 'main.mm'
+    source.write_text('int main() { return 0; }')
+    application = app / 'application.json'
+    application.write_text(json.dumps({
+        'schema': packages.CONSUMER, 'source': source.name,
+        'language': 'objective-c++', 'standard': 'c++20', 'ownership': 'arc',
+        'dependencies': [{'name': 'fixture.Top', 'package': 'top-v1', 'visibility': 'private'}],
+    }))
+    original_dir = root / 'modules/fixture.Leaf'
+    original = {path.name: path.read_bytes() for path in original_dir.iterdir()}
+
+    def run(argv, **_):
+        if '--emit-object' in argv:
+            staged = Path(argv[argv.index('--module-search-path') + 1])
+            assert not staged.is_relative_to(root)
+            for name, content in original.items():
+                (original_dir / name).write_bytes(b'changed after verification')
+                assert (staged / name).read_bytes() == content
+            Path(argv[argv.index('--emit-object') + 1]).write_bytes(b'application object')
+            Path(argv[argv.index('-MF') + 1]).write_text(f'dependencies: {source}\n')
+        elif '-fuse-ld=lld' in argv:
+            objects = [Path(path) for path in argv if path.endswith('/module.o')]
+            assert [path.parent.name for path in objects] == ['fixture.Leaf', 'fixture.Top']
+            assert objects[0].read_bytes() == original['module.o']
+            Path(argv[argv.index('-o') + 1]).write_bytes(b'executable')
+        else:
+            for name, content in original.items():
+                (original_dir / name).write_bytes(content)
+
+    monkeypatch.setattr(packages, 'sdk_identity', lambda _: {
+        'seal_sha256': manifest['sdk_seal'], 'target': manifest['target'],
+    })
+    monkeypatch.setattr(packages, 'environment', lambda _: {})
+    monkeypatch.setattr(packages, 'runtime_link_flags', lambda _: [])
+    monkeypatch.setattr(packages.subprocess, 'run', run)
+    output = tmp_path / 'consumer'
+    report = packages.consume(sdk, root, expected, application, output)
+    assert report['status'] == 'PASS'
+    assert not list(output.glob('.consumer-inputs-*'))
 
 
 @pytest.mark.parametrize('damage,diagnostic', [

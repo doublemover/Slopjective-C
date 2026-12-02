@@ -359,6 +359,7 @@ template <class T> class basic_task_handle {
   objc3_task_t *task_ = nullptr;
   explicit basic_task_handle(objc3_task_t *value) noexcept : task_(value) {}
   template <class> friend class basic_task;
+  friend class task_group_handle;
 
 public:
   basic_task_handle() noexcept = default;
@@ -508,6 +509,20 @@ public:
   template <class U = void>
   task_group_next_request<typename task_detail::result_traits<U>::abi_type>
   next() const;
+  // nullopt means pending, an empty handle means closed and drained, and a
+  // nonempty handle owns one terminal child. Mismatch leaves it in the group.
+  template <class U = void> std::optional<task_handle<U>> try_next() const {
+    using Result = typename task_detail::result_traits<U>::abi_type;
+    objc3_task_t *result = nullptr;
+    const auto status = objc3_task_group_next_typed(
+        group_, task_detail::result_type<Result>(), &result);
+    if (status == OBJC3_SERVICE_NOT_READY) return std::nullopt;
+    if (status == OBJC3_SERVICE_CLOSED) return task_handle<U>{};
+    if (status == OBJC3_SERVICE_CANCELLED) throw task_cancelled();
+    task_detail::check(status);
+    // The runtime checked the type before transferring this reference.
+    return task_handle<U>(result);
+  }
 };
 
 template <class T> struct task_group_next_request {

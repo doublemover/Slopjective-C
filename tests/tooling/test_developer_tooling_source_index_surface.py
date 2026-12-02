@@ -132,3 +132,22 @@ def test_source_index_backs_hover_navigation_and_workspace_rows() -> None:
         "main",
     ]
 
+
+def test_source_index_keeps_written_imports_unverified_without_compiler_resolution() -> None:
+    source_index = build_source_index(
+        source_path="example.m",
+        module_name="Example",
+        source_text="@import objc3.core;\n/*\n@import commented.out;\n*/\nimport fixture.Missing;\n",
+        manifest_path=None,
+        symbols=[],
+        diagnostics=[],
+        artifact_paths={},
+    )
+
+    imports = source_index["imports"]
+    assert [record["module"] for record in imports] == ["objc3.core", "fixture.Missing"]
+    assert all(record["resolution_status"] == "unresolved-unverified" for record in imports)
+    assert all(record["semantic_proof"] is False for record in imports)
+    assert imports[1]["location"]["compiler_range"]["line"] == 5
+    assert source_index["available"] is False
+

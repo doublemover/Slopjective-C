@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -72,6 +73,14 @@ def test_workspace_plan_reports_the_locked_graph_without_sdk_or_build_products(w
         ['fixture.Leaf'], ['fixture.Left', 'fixture.Right'], ['fixture.Top'], [APP]]
     assert report['packages']['fixture.Unused']['manifest'] == 'unused/package.json'
     assert report['packages']['fixture.Right']['dependencies'][0]['visibility'] == 'private'
+    assert report['application']['visible_imports'] == ['fixture.Leaf', 'fixture.Left', 'fixture.Top']
+    assert report['packages']['fixture.Top']['visible_imports'] == [
+        'fixture.Leaf', 'fixture.Left', 'fixture.Right']
+    assert report['packages']['fixture.Top']['reexports'] == ['fixture.Leaf', 'fixture.Left']
+    assert report['packages']['fixture.Right']['visible_imports'] == ['fixture.Leaf']
+    assert report['packages']['fixture.Right']['reexports'] == []
+    assert report['packages']['fixture.Unused']['visible_imports'] == []
+    assert report['manifests']['unused/package.json'] == hashlib.sha256(unused_manifest.read_bytes()).hexdigest()
     assert not (tmp_path / 'absent').exists()
     assert sorted(path.name for path in workspace.parent.iterdir()) == [
         'app', 'leaf', 'left', 'right', 'top', 'unused', 'workspace.json']
@@ -82,6 +91,9 @@ def test_workspace_plan_reports_the_locked_graph_without_sdk_or_build_products(w
     edit(moved / 'unused/package.json', lambda data: data.update(dependencies=[
         {'name': 'fixture.Leaf', 'package': 'stale-v0', 'visibility': 'private'}]))
     with pytest.raises(ValueError, match='identity lock'):
+        workspace_plan(moved / workspace.name)
+    edit(moved / 'unused/package.json', lambda data: data.update(dependencies=[], standard='c++23'))
+    with pytest.raises(ValueError, match='unsupported standard'):
         workspace_plan(moved / workspace.name)
 
 

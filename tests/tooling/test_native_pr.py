@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -7,7 +8,7 @@ from threading import Barrier
 
 import pytest
 
-from scripts.objc3c_assurance import pr_native, preview_download
+from scripts.objc3c_assurance import pr_installed, pr_native, preview_download
 from scripts.objc3c_assurance.evidence import SCHEMA as NATIVE_SCHEMA, artifact, native_files, suite_results
 from scripts.objc3c_assurance.plan import from_checkout
 
@@ -170,13 +171,131 @@ def test_pr_foundation_requires_exact_sealed_arch_and_configuration(tmp_path, mo
     (['native/objc3c/tests/keypath_service_test.cpp'], False),
     (['toolchains/llvm/cmake/ObjC3LLVMCache.cmake'], False),
     (['toolchains/llvm/cmake/ObjC3LLVMCache.cmake', 'scripts/objc3c_toolchain/install_sdk.py'], True),
-    (['tests/clang_foundation/installed_sdk/carrier-record-main.m'], True),
+    (['tests/clang_foundation/installed_sdk/carrier-record-main.m'], False),
+    (['scripts/objc3c_toolchain/package.py'], False),
     (['scripts/objc3c_assurance/preview_download.py'], True),
     (['scripts/objc3c_toolchain/release_install.py'], True),
     (['.github/actions/linux-preview-archive-cache/action.yml'], True),
 ])
 def test_install_witness_remains_selected_when_llvm_rebuilds(paths, expected):
     assert pr_native.needs_install_witness({'changed_paths': paths}) is expected
+
+
+@pytest.mark.parametrize('paths,expected', [
+    (None, ('native', 'source-graph')),
+    (['docs/roadmap/editor.md'], ()),
+    (['native/objc3c/tests/runtime_lifetime_test.cpp'], ()),
+    (['scripts/objc3c_assurance/preview_download.py'], ()),
+    (['scripts/objc3c_toolchain/package.py'], ('native', 'source-graph')),
+    (['scripts/objc3c_toolchain/binary_packages.py'], ('binary-packages',)),
+    (['scripts/objc3c_toolchain/package_registry.py'], ('binary-packages',)),
+    (['scripts/objc3c_toolchain/qualify_native_async_packages.py'], ('async-c-frame-packages', 'native-async-packages')),
+    (['tests/clang_foundation/async_c_frame_packages/provider/module.m'], ('async-c-frame-packages',)),
+    (['native/objc3c/src/clang_foundation/interface_emitter.cpp',
+      'tests/clang_foundation/typed_keypath_packages/provider/module.m'], ('source-graph', 'typed-keypath-packages')),
+    (['scripts/objc3c_toolchain/qualify_ownership_projections.py'], ('ownership-projection',)),
+])
+def test_candidate_selection_follows_installed_fixture_and_helper_owners(paths, expected):
+    assert pr_installed.selection({'changed_paths': paths}) == expected
+
+
+@pytest.mark.parametrize('reuse', [True, False])
+def test_pr_candidate_runs_after_the_current_source_suites(checkout, monkeypatch, reuse):
+    repo, commit = checkout
+    revision = commit('scripts/objc3c_toolchain/source_graph.py')
+    sdk = repo / 'published-sdk'
+    foundation = {'source_build_id': 'admitted'} if reuse else None
+    monkeypatch.setattr(pr_native, 'matching_foundation', lambda *args: foundation)
+    monkeypatch.setattr(pr_native, 'planned_development_identity', lambda *args: {'build_id': 'admitted'})
+    completed = []
+
+    def run(repo, plan, output, *, suite_ids, product_sdk, frontend_names):
+        assert product_sdk == (sdk if reuse else None)
+        completed.extend(suite_ids)
+        return {'status': 'PASS', 'revision': revision, 'plan_sha256': plan['sha256'],
+                'suites': [{'id': name, 'status': 'PASS', 'executions': ['native']} for name in suite_ids]}
+
+    def install(repo, plan, output, *, sdk, source_build_id):
+        assert completed == list(pr_native.SOURCE_SUITES if reuse else ('foundation', *pr_native.SOURCE_SUITES))
+        assert sdk == (repo / 'published-sdk' if reuse else None)
+        assert plan['revision'] == revision and source_build_id == 'admitted'
+        return {'status': 'PASS', 'witnesses': ['source-graph']}
+
+    monkeypatch.setattr(pr_native, 'run', run)
+    monkeypatch.setattr(pr_installed, 'execute', install)
+    result = pr_native.execute(repo, repo / 'out/native-pr', **revision, sdk=sdk)
+    assert result['installed_candidate'] == {'status': 'PASS', 'witnesses': ['source-graph']}
+
+
+@pytest.mark.parametrize('defect', [None, 'omitted', 'changed-log', 'wrong-revision', 'wrong-source', 'wrong-product'])
+def test_candidate_verification_after_relocation_rejects_stale_proof(checkout, tmp_path, monkeypatch, defect):
+    repo, commit = checkout
+    relative = 'tests/clang_foundation/public_module_surface/provider/module.m'
+    revision = commit(relative)
+    plan = from_checkout(repo, **revision)
+    host = pr_installed.native_linux_host()
+    assembled = repo / 'out/native-pr'
+    fixture_name = pr_installed.EXAMPLES + 'public-module-surface/provider/module.m'
+    foundation = repo / 'verified-foundation'
+    runtime = repo / f'out/toolchains/libobjc2-v2.3/build-{host}/runtime-key/stage'
+    frontend = repo / f'out/toolchains/objc3-facade/build-{host}/src/clang_foundation'
+
+    def write(path, contents):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents)
+
+    for name in pr_installed.TOOL_FILES:
+        write(foundation / name, name)
+    write(foundation / 'lib/clang/23/include/resource.h', 'header')
+    write(runtime / 'lib/libobjc.so', 'runtime')
+    write(runtime / 'include/objc/runtime.h', 'header')
+    write(frontend / 'objc3c', 'the current facade')
+    write(frontend / 'runtime/libobjc3_runtime_services.a', 'the current runtime services')
+    write(assembled / 'execution/runtime/runtime.json', json.dumps({'status': 'passed', 'stage': str(runtime),
+        'build_key': 'runtime-key', 'configuration': {'compiler_root': str(foundation),
+        'compiler_sha256': pr_installed.digest(foundation / 'bin/clang')}}))
+    write(assembled / 'execution/frontend/build.log', 'frontend build completed\n')
+    write(assembled / 'execution/result.json', '{}')
+    monkeypatch.setattr(pr_installed, '_source_files', lambda repo, selected: {fixture_name: relative})
+    monkeypatch.setattr(pr_installed, 'sdk_verification', lambda prefix: nullcontext())
+
+    def run(name, prefix, output):
+        assert prefix.name == 'Relocated PR SDK' and not prefix.with_name('stage').exists()
+        assert (prefix / 'bin/objc3c').read_text() == 'the current facade'
+        assert (prefix / fixture_name).read_text() == (repo / relative).read_text()
+        sdk = pr_installed.verify_sdk(prefix)
+        write(output / 'execution.log', 'local output')
+        return {'sdk_seal': sdk['seal_sha256'], **dict(zip(('language', 'standard', 'ownership', 'optimization'),
+                                                        pr_installed.MODE))}
+
+    monkeypatch.setattr(pr_installed, '_qualify', run)
+    summary = pr_installed.execute(repo, plan, assembled / 'installed-candidate', sdk=foundation,
+                                   source_build_id='source-build')
+    relocated = tmp_path / 'artifact-relocation'
+    assembled.rename(relocated)
+    candidate = relocated / 'installed-candidate'
+    if defect == 'omitted':
+        summary = None
+    elif defect == 'changed-log':
+        write(candidate / 'public-module-surface/execution.log', 'replaced log')
+    elif defect == 'wrong-product':
+        write(relocated / 'execution/frontend/build.log', 'different producer build')
+    elif defect in ('wrong-revision', 'wrong-source'):
+        name = candidate / 'candidate.json'
+        manifest = json.loads(name.read_text())
+        manifest.pop('seal_sha256')
+        if defect == 'wrong-revision':
+            manifest['revision']['tested'] = 'f' * 40
+        else:
+            manifest['source_files'][fixture_name]['sha256'] = 'd' * 64
+        manifest['seal_sha256'] = pr_installed._digest(manifest)
+        write(name, json.dumps(manifest))
+        summary['artifacts'] = [artifact(candidate, path) for path in native_files(candidate)]
+    if defect:
+        with pytest.raises(ValueError, match='inventory|exact source or native producers'):
+            pr_installed.verify(repo, plan, candidate, summary, source_build_id='source-build')
+    else:
+        pr_installed.verify(repo, plan, candidate, summary, source_build_id='source-build')
 
 
 @pytest.mark.parametrize('paths,focused', [
@@ -198,7 +317,7 @@ def test_frontend_probes_require_a_known_tooling_only_delta(paths, focused):
                                    'wrong-initial-identity', 'reused-initial-install', 'no-relocated-reuse'])
 def test_terminal_gate_reconciles_independent_execution_evidence(checkout, monkeypatch, defect):
     repo, commit = checkout
-    revision = commit('scripts/objc3c_toolchain/install_sdk.py')
+    revision = commit('scripts/objc3c_assurance/preview_download.py')
     plan = from_checkout(repo, **revision)
     evidence = repo / 'out/native-pr'
     native = evidence / 'checked/execution'
@@ -232,6 +351,8 @@ def test_terminal_gate_reconciles_independent_execution_evidence(checkout, monke
     write(evidence / 'checked/result.json', {'schema': pr_native.SCHEMA, 'status': 'PASS',
         'classification': 'native', 'revision': revision, 'plan_sha256': plan['sha256'],
         'foundation': 'verified-release', 'foundation_sdk': foundation, 'suites': ['runtime', 'frontend'],
+        'installed_witnesses': [],
+        'frontend_ctests': sorted(pr_native.FRONTEND_WITNESSES),
         'implementation_pilot': {'status': 'NOT-SELECTED', 'reason': 'no inputs in the executor analysis pilot'}})
 
     def junit(path, name, *, skip=False):
@@ -244,10 +365,13 @@ def test_terminal_gate_reconciles_independent_execution_evidence(checkout, monke
     runtime_xml = runtime / 'runtime-ctest.xml'
     junit(runtime_xml, 'runtime_smoke')
     frontend = native / 'frontend'
-    write(frontend / 'frontend-tests/qualification.json', {'status': 'PASS', 'frontend_ctests': 1,
-        'ctest_test_names': ['objc3_frontend'], 'tests': [{'name': 'objc3_frontend'}]})
-    junit(frontend / 'frontend-objc3_frontend-ctest.xml', 'objc3_frontend')
-    executions = {name: suite_results(native, name) for name in pr_native.SOURCE_SUITES}
+    names = sorted(pr_native.FRONTEND_WITNESSES)
+    write(frontend / 'frontend-tests/qualification.json', {'status': 'PASS', 'frontend_ctests': len(names),
+        'ctest_test_names': names, 'selected_ctest_names': names, 'tests': [{'name': name} for name in names]})
+    for name in names:
+        junit(frontend / ('frontend-' + name + '-ctest.xml'), name)
+    executions = {name: suite_results(native, name, frontend_names=pr_native.FRONTEND_WITNESSES)
+                  for name in pr_native.SOURCE_SUITES}
     if defect == 'unexpected-skip':
         junit(runtime_xml, 'runtime_smoke', skip=True)
     rows = [{'id': name, 'status': 'PASS', 'executions': executions[name],
@@ -317,6 +441,7 @@ def test_terminal_gate_checks_full_cold_foundation_identity(checkout, monkeypatc
         'schema': pr_native.SCHEMA, 'status': 'PASS', 'revision': revision,
         'plan_sha256': plan['sha256'], 'classification': 'native',
         'foundation': 'current-source-build', 'foundation_sdk': None, 'suites': suites,
+        'installed_witnesses': [],
         'implementation_pilot': {'status': 'PASS', 'dependent': True}}))
     source = {**foundation, 'source_tree': 'a' * 40}
     effective = {'CLANG_OBJC3_PATCH_DIGEST': foundation['patch_digest'],

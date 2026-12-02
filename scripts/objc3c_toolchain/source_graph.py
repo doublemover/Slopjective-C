@@ -36,6 +36,11 @@ def fields(value: dict, required: set[str], label: str) -> None:
         raise ValueError(f'{label}: expected fields {sorted(required)}')
 
 
+def _read_manifest(path: Path) -> tuple[dict, str]:
+    content = path.read_bytes()
+    return json.loads(content.decode('utf-8')), hashlib.sha256(content).hexdigest()
+
+
 def within(root: Path, name: str, label: str, *, directory=False) -> Path:
     if not isinstance(name, str) or not name or Path(name).is_absolute():
         raise ValueError(f'{label}: expected a relative path')
@@ -124,17 +129,17 @@ def validate_exports(values) -> list[str]:
 
 def load_graph(workspace: Path) -> dict:
     workspace = workspace.resolve(strict=True)
-    data = json.loads(workspace.read_text())
+    data, workspace_hash = _read_manifest(workspace)
     fields(data, {'schema', 'packages', 'application'}, 'workspace')
     if data['schema'] != WORKSPACE or not isinstance(data['packages'], list):
         raise ValueError('unsupported source workspace schema')
     root = workspace.parent
     packages = {}
     source_roots = []
-    manifests = {workspace: digest(workspace)}
+    manifests = {workspace: workspace_hash}
     for name in data['packages']:
         path = within(root, name, 'package manifest')
-        config = json.loads(path.read_text())
+        config, manifest_hash = _read_manifest(path)
         optional = {'metaprogramming', 'provider_language'} & config.keys() if isinstance(config, dict) else set()
         fields(config, {'schema', 'name', 'package', 'source', 'ownership', 'provider_ownership', 'exports', 'language', 'standard', 'dependencies'} | optional, str(path))
         config['exports'] = validate_exports(config['exports'])
@@ -160,7 +165,7 @@ def load_graph(workspace: Path) -> dict:
         validate_provider(config)
         metaprogramming_inputs(config, directory)
         packages[module] = {**config, 'root': directory, 'input': source, 'manifest': path}
-        manifests[path] = digest(path)
+        manifests[path] = manifest_hash
     app = data['application']
     fields(app, {'root', 'source', 'ownership', 'language', 'standard', 'dependencies'} | ({'metaprogramming'} if isinstance(app, dict) and 'metaprogramming' in app else set()), 'application')
     app_root = within(root, app['root'], 'application root', directory=True)
@@ -253,12 +258,27 @@ def workspace_plan(workspace: Path) -> dict:
         stages.append(list(ready))
         schedule.done(*ready)
 
+    reexports = {}
+
+    def visible_imports(edges):
+        visible = set()
+        for edge in edges:
+            name = edge['name']
+            visible.add(name)
+            visible.update(reexports[name])
+        return sorted(visible)
+
+    for name in TopologicalSorter(dependency_graph(configs)).static_order():
+        reexports[name] = visible_imports(edge for edge in configs[name]['dependencies']
+                                         if edge['visibility'] == 'public')
+
     workspace = graph['workspace']
     root = workspace.parent
     mode = ('language', 'standard', 'ownership')
     keys = (*mode, 'dependencies')
     app = {key: graph['application'][key] for key in keys}
     app['source'] = graph['application']['input'].relative_to(root).as_posix()
+    app['visible_imports'] = visible_imports(app['dependencies'])
     packages = {}
     for name, config in sorted(configs.items()):
         packages[name] = {key: config[key] for key in (*keys, 'package', 'provider_ownership', 'exports')}
@@ -266,6 +286,8 @@ def workspace_plan(workspace: Path) -> dict:
             packages[name]['provider_language'] = config['provider_language']
         packages[name]['manifest'] = config['manifest'].relative_to(root).as_posix()
         packages[name]['source'] = config['input'].relative_to(root).as_posix()
+        packages[name]['visible_imports'] = visible_imports(config['dependencies'])
+        packages[name]['reexports'] = reexports[name]
     return {'schema': 'objc3c.source-workspace-plan.v1', 'status': 'PASS',
             'workspace': workspace.name, 'application': app, 'packages': packages,
             'selected': order, 'unused': sorted(configs.keys() - selected.keys()),

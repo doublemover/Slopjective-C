@@ -31,10 +31,10 @@ ASYNC_EXPECTED = {'value': 42, 'checked_error': True, 'cancellation': True,
                   'generated_checked_value': 42, 'generated_checked_error': True,
                   'generated_async_record': 42, 'generated_checked_record': 42,
                   'generated_async_vector': 42, 'generated_checked_vector': 42,
-                  'generated_owned_result': True}
+                  'generated_owned_result': True, 'generated_owned_resources_retired': 3}
 ASYNC_CASES = {(ownership, native, swift) for ownership in ('arc', 'mrc')
                for native in ('O0', 'O2') for swift in ('Onone', 'O')}
-QUALIFICATION_SCHEMA = 'objc3c.swift-consumer-qualification.v9'
+QUALIFICATION_SCHEMA = 'objc3c.swift-consumer-qualification.v10'
 CXX_IMPORT = ('-cxx-interoperability-mode=default', '-Xcc', '-std=c++20')
 REQUIRED_ROWS = {'renamed-primitive': 'objc3_swift_value',
     'nonnull-pointer': 'objc3_swift_read', 'newtype': 'ObjC3SwiftAmount',
@@ -243,16 +243,25 @@ def qualify_async_bridge(output, fixture, sdk, swift_root, target, loader, run, 
         expected=1, contains=("'nil' is not compatible",))
     shutil.rmtree(cache)
     report['controls'].append({'name': 'async-null-actor-handle', 'status': 'PASS'})
-    unmanaged = output / 'UnmanagedSwiftResult.m'
-    unmanaged.write_text('@protocol Error @end\n'
-        '__attribute__((annotate("objc3.swift-owned-result:objc3_c_object_release")))\n'
-        'void * _Nonnull unmanaged(void * _Nonnull value) throws(id<Error>) { return value; }\n')
-    run('swift-unmanaged-owned-result-control', [sdk / 'bin/objc3c', unmanaged, '--objc3',
-        '--export-c-throws', 'unmanaged', '--emit-object', output / 'unmanaged.o',
-        '--emit-c-header', output / 'unmanaged.h', '--emit-swift-overlay', output / 'unmanaged.swift',
-        '--swift-c-module', 'ForeignAsync', '--', '-std=c17', '-fobjc-runtime=gnustep-2.2',
-        '-fobjc-arc', '-I' + str(sdk / 'include')], expected=1,
-        contains=('Swift owned results require a nonnull Objective-C object',))
+    annotation = '__attribute__((annotate("objc3.swift-owned-result:objc3_c_object_release")))'
+    malformed = '__attribute__((annotate("objc3.swift-owned-result")))'
+    invalid_contract = 'Swift owned results require a nonnull Objective-C object'
+    absent_contract = 'Objective-C object results require an explicit objc3.swift-owned-result'
+    for name, result, attributes, diagnostic in (
+        ('unmanaged', 'void * _Nonnull', annotation, invalid_contract),
+        ('nullable', 'id _Nullable', annotation, invalid_contract),
+        ('ambiguous', 'id _Nonnull', annotation + '\n' + malformed, invalid_contract),
+        ('unannotated', 'id _Nonnull', '', absent_contract),
+    ):
+        prefix = f'swift-{name}-owned-result'
+        source = output / f'{prefix}.m'
+        source.write_text(f'@protocol Error @end\n{result} native_value(void);\n{attributes}\n'
+            f'{result} resource(void) throws(id<Error>) {{ return native_value(); }}\n')
+        run(prefix + '-control', [sdk / 'bin/objc3c', source, '--objc3',
+            '--export-c-throws', 'resource', '--emit-object', output / f'{prefix}.o',
+            '--emit-c-header', output / f'{prefix}.h', '--emit-swift-overlay', output / f'{prefix}.swift',
+            '--swift-c-module', 'ForeignAsync', '--', '-std=c17', '-fobjc-runtime=gnustep-2.2',
+            '-fobjc-arc', '-I' + str(sdk / 'include')], expected=1, contains=(diagnostic,))
 
 
 def qualify(repo, output, *, sdk, swift_root, symbolizer):

@@ -10,10 +10,22 @@ import pytest
 from scripts.objc3c_toolchain import runtime_instrumentation as profiles
 
 ROOT = Path(__file__).resolve().parents[2]
-COMPILER_ROOT = ROOT / 'out/toolchains/objc3-development/stage-linux-x86_64'
+COMPILER_ROOT = Path(os.environ.get('OBJC3_TEST_COMPILER_ROOT',
+    str(ROOT / 'out/toolchains/objc3-development/stage-linux-x86_64')))
 RESOURCE = Path(os.environ.get('OBJC3_TEST_SANITIZER_RESOURCE', str(COMPILER_ROOT / 'lib/clang/23')))
 OBJC = Path(os.environ.get('OBJC3_TEST_OBJC_RUNTIME_ASAN', '/not-configured'))
 READY = (COMPILER_ROOT / 'bin/clang').is_file() and OBJC.is_file() and (RESOURCE.parents[2] / 'bin/llvm-symbolizer').is_file()
+
+
+@pytest.fixture
+def runtime_repo(tmp_path):
+    repo = tmp_path / 'repo'
+    source = Path('native/objc3c/src/runtime')
+    warnings = Path('native/objc3c/cmake/Objc3BuildWarnings.cmake')
+    shutil.copytree(ROOT / source, repo / source)
+    (repo / warnings.parent).mkdir(parents=True)
+    shutil.copy2(ROOT / warnings, repo / warnings)
+    return repo, repo / source
 
 
 def test_unqualified_or_wrong_native_runtime_is_rejected(tmp_path):
@@ -29,10 +41,8 @@ def test_unqualified_or_wrong_native_runtime_is_rejected(tmp_path):
 
 @pytest.mark.skipif(not READY, reason='requires native tools, resources and an explicit qualified ASan GNUstep variant')
 @pytest.mark.parametrize('mutant', ['disabled-owned-source', 'missing-compile-command', 'substituted-archive-member'])
-def test_canonical_runtime_profile_rejects_false_instrumentation_evidence(tmp_path, monkeypatch, mutant):
-    repo = tmp_path / 'repo'
-    source = repo / 'native/objc3c/src/runtime'
-    shutil.copytree(ROOT / 'native/objc3c/src/runtime', source)
+def test_canonical_runtime_profile_rejects_false_instrumentation_evidence(tmp_path, monkeypatch, runtime_repo, mutant):
+    repo, source = runtime_repo
     if mutant == 'disabled-owned-source':
         with (source / 'CMakeLists.txt').open('a') as stream:
             stream.write('\nset_property(SOURCE services/error_service.cpp APPEND PROPERTY COMPILE_OPTIONS -fno-sanitize=all)\n')
@@ -73,6 +83,59 @@ def test_canonical_runtime_profile_rejects_false_instrumentation_evidence(tmp_pa
     assert report['status'] == 'FAIL' and 'archive_sha256' not in report
     if mutant != 'disabled-owned-source':
         assert tampered == [True]
+
+
+@pytest.mark.skipif(not READY, reason='requires native tools, resources and an explicit qualified ASan GNUstep variant')
+def test_runtime_profile_binds_external_inputs_and_retained_graph(runtime_repo):
+    repo, source = runtime_repo
+    external = repo / 'native/objc3c/src/revision.h'
+    external.write_text('#define RUNTIME_TEST_REVISION 1\n')
+    with (source / 'CMakeLists.txt').open('a') as stream:
+        stream.write('\ntarget_compile_options(objc3_runtime_services PRIVATE -include '
+                     '"${CMAKE_CURRENT_SOURCE_DIR}/../revision.h")\n')
+    owner = profiles.RuntimeProfiles(repo, COMPILER_ROOT, RESOURCE, repo / 'out/instrumented', jobs=2)
+    profile = owner.get('address,undefined', 'O2', objc_runtime=OBJC)
+    receipt = json.loads(profile.receipt.read_text())
+    assert receipt['status'] == 'PASS'
+    assert receipt['ordered_archive_inputs'] == [row['object'] for row in receipt['objects']]
+    assert receipt['archive_members'] == {Path(row['object']).name: row['sha256'] for row in receipt['objects']}
+    assert all(str(external) in row['dependencies'] and row['source'] in row['dependencies'] for row in receipt['objects'])
+    assert str(repo / 'native/objc3c/cmake/Objc3BuildWarnings.cmake') in receipt['inputs']
+    assert str(external) in receipt['inputs']
+    assert owner.get('address,undefined', 'O2') == profile
+
+    database = profile.archive.parent / 'compile_commands.json'
+    original = database.read_text()
+    database.write_text(original + '\n')
+    with pytest.raises(ValueError, match='build evidence changed'):
+        owner.get('address,undefined', 'O2')
+    database.write_text(original)
+    external.write_text('#define RUNTIME_TEST_REVISION 2\n')
+    with pytest.raises(ValueError, match='inputs changed'):
+        owner.receipts()
+
+
+def test_runtime_archive_uses_canonical_ninja_order(tmp_path):
+    compiler, archiver = shutil.which('cc'), shutil.which('ar')
+    if not compiler or not archiver:
+        pytest.skip('requires a C compiler and archive tool')
+    objects = []
+    for unit in ('first', 'second'):
+        source = tmp_path / (unit+'.c')
+        source.write_text(f'int {unit}(void) {{ return 0; }}\n')
+        obj = source.with_suffix('.o')
+        subprocess.run([compiler, '-c', source, '-o', obj], check=True)
+        objects.append(str(obj))
+    evidence = {path: profiles.digest(Path(path)) for path in objects}
+    archive = tmp_path / 'canonical.a'
+    subprocess.run([archiver, 'rcs', archive, *objects], check=True)
+    expected = {Path(path).name: evidence[path] for path in objects}
+    assert profiles._checked_archive_members(archive, objects, evidence) == expected
+
+    alternate = tmp_path / 'alternate.a'
+    subprocess.run([archiver, 'rcs', alternate, *reversed(objects)], check=True)
+    with pytest.raises(ValueError, match='ordered canonical Ninja inputs'):
+        profiles._checked_archive_members(alternate, objects, evidence)
 
 
 def test_dependency_symbol_probe_uses_owned_environment(tmp_path, monkeypatch):

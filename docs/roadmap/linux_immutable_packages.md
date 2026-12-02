@@ -53,13 +53,13 @@ covers canonical JSON with sorted object keys; artifact hashes bind every byte.
 Consumers require the producing SDK seal, language, standard, ownership and
 package locks. Rebuilding under a new SDK produces a new package identity.
 
-The local store accepts exactly the listed regular files and directories.
-Symbolic links, special files, missing or extra files, inconsistent sidecars,
-cycles and unresolved dependency locks are rejected. Publication and installation
-copy into private candidates, verify contents, and atomically publish complete
-entries under a store lock. An existing entry is verified before reuse. A damaged
-entry is preserved for inspection and is never silently repaired. Installed files
-are read-only; every use verifies their hashes.
+The local store accepts exactly the listed regular files and their parent
+directories. Symbolic links, special files, missing or extra entries,
+inconsistent sidecars, duplicate JSON keys, cycles and unresolved dependency
+locks are rejected. Publication and installation copy into private candidates,
+verify contents, and atomically publish complete entries under a store lock.
+An existing entry is verified before reuse. A damaged entry is preserved for
+inspection. Installed files are read-only and every use verifies their hashes.
 
 The store can be relocated or copied between compatible native Linux hosts.
 Installation accepts a verified directory or one compressed ZIP. Archive
@@ -74,11 +74,12 @@ together and supply the index digest from a trusted release record. The fetch
 command verifies the index, archive bytes, exact native module locks and
 producing SDK before installation. Add `--offline` to replay the same index
 and package locks from the verified local store without a network request.
+[Hosted package registry](linux_hosted_package_registry.md)
 
 ```sh
 objc3c-package registry-publish --package ./published/CONTENT_SHA256 \
   --content-sha256 CONTENT_SHA256 --registry-dir ./registry
-objc3c-package fetch --index-url https://packages.example.org/index.json \
+objc3c-package fetch --index-url https://packages.example.org/index-INDEX_SHA256.json \
   --index-sha256 INDEX_SHA256 --content-sha256 CONTENT_SHA256 \
   --module fixture.Top top-v1 --store ./installed
 ```
@@ -92,6 +93,8 @@ actual provider mode and canonical producer proof in the binary inventory.
 
 Consumer compilation preserves native public/private transitive visibility,
 selects only the requested dependency closure and never compiles a provider.
+The compiler and linker read private, hash-verified copies of the selected
+artifacts. The build removes those copies after use.
 Its report records the SDK seal, package identity, selected modules, commands,
 source/header hashes and executable hash. Rejected compilation removes a prior
 success report while preserving the compiler's earlier object. SDK, package and

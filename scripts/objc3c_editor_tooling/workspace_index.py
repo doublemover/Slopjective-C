@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from objc3c_toolchain.source_graph import load_graph
+from objc3c_toolchain.source_graph import load_graph, within
 from objc3c_tooling.json_io import load_json_object as load_json
 from objc3c_tooling.paths import ROOT
 
@@ -124,7 +124,7 @@ def local_source_package(
         "manifest_path": manifest_path,
         "source_authority": "live-frontend-compile",
         "symbol_count": len(symbols),
-        "definition": package_location(source_path, module_name),
+        "definition": package_location(source_path, module_name) if manifest_path else None,
     }
 
 
@@ -156,62 +156,104 @@ def stdlib_package_entries() -> list[dict[str, Any]]:
     return entries
 
 
-def showcase_workspace_entries() -> tuple[list[dict], list[dict], dict]:
+def showcase_workspace_entries() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     portfolio = load_json(SHOWCASE_PORTFOLIO)
+    portfolio_path = SHOWCASE_PORTFOLIO.relative_to(ROOT).as_posix()
     entries, edges, errors = [], [], []
     manifests = {}
     for example in portfolio["examples"]:
         example_id = example["id"]
-        source_path = example["source"]
+        source_path = example.get("entry_source", example["source"])
         package_id = f"showcase:{example_id}"
         manifest_path = example.get("workspace_manifest")
         module_name = example.get("title", example_id)
-        entries.append({
-            "package_id": package_id, "package_kind": "showcase-example",
-            "module_name": module_name, "source_path": source_path,
+        entry = {
+            "package_id": package_id,
+            "package_kind": "showcase-example",
+            "module_name": module_name,
+            "source_path": source_path,
             "workspace_manifest": manifest_path or "",
-            "source_authority": SHOWCASE_PORTFOLIO.relative_to(ROOT).as_posix(),
-            "definition": package_location(source_path, module_name) if (ROOT / source_path).is_file() else None,
-        })
+            "source_authority": portfolio_path,
+            "definition": None,
+        }
+        for key in ("installed", "qualification"):
+            if key in example:
+                entry[key] = example[key]
+        entries.append(entry)
+        try:
+            source = within(ROOT, source_path, f"{example_id} entry source")
+        except (OSError, ValueError) as error:
+            if manifest_path is None:
+                errors.append({"manifest": portfolio_path, "diagnostic": str(error)})
+        else:
+            if source.suffix in (".m", ".mm", ".objc3", ".cpp", ".cc", ".cxx"):
+                native_source = source.relative_to(ROOT).as_posix()
+                entry.update(source_path=native_source, definition=package_location(native_source, module_name))
+            elif manifest_path is None:
+                errors.append({"manifest": portfolio_path, "diagnostic": f"{example_id} entry is not a native source file"})
         if manifest_path is None:
             continue
         try:
-            path = (ROOT / manifest_path).resolve(strict=True)
-            if not path.is_relative_to(ROOT):
-                raise ValueError("workspace manifest escaped the repository")
-            graph = load_graph(path)
+            graph = load_graph(within(ROOT, manifest_path, "workspace manifest"))
         except (OSError, ValueError) as error:
             errors.append({"manifest": manifest_path, "diagnostic": str(error)})
             continue
-        manifests.update({path.relative_to(ROOT).as_posix(): digest
-                          for path, digest in graph["manifests"].items()})
-        application_source = graph["application"]["input"].relative_to(ROOT).as_posix()
-        entries[-1].update(source_path=application_source, definition=package_location(application_source, module_name))
-        providers = {name: f"workspace:{example_id}:{name}" for name in graph["order"]}
-        consumers = [(package_id, graph["application"])]
+        manifests.update({
+            path.relative_to(ROOT).as_posix(): digest
+            for path, digest in graph["manifests"].items()
+        })
+        application = graph["application"]
+        application_source = application["input"].relative_to(ROOT).as_posix()
+        mode_keys = ("language", "standard", "ownership")
+        entry.update(
+            source_path=application_source,
+            definition=package_location(application_source, module_name),
+            source_authority=manifest_path,
+            **{key: application[key] for key in mode_keys},
+        )
+        providers = {name: f"workspace:{example_id}:{name}" for name in sorted(graph["packages"])}
+        selected = set(graph["order"])
+        consumers = [(package_id, application)]
         for name, provider_id in providers.items():
             provider = graph["packages"][name]
             location = provider["input"].relative_to(ROOT).as_posix()
+            provider_manifest = provider["manifest"].relative_to(ROOT).as_posix()
             entries.append({
-                "package_id": provider_id, "package_kind": "workspace-provider",
-                "module_name": name, "source_path": location,
+                "package_id": provider_id,
+                "package_kind": "workspace-provider",
+                "module_name": name,
+                "source_path": location,
                 "locked_identity": provider["package"],
-                "manifest_path": provider["manifest"].relative_to(ROOT).as_posix(),
-                "source_authority": manifest_path,
+                "manifest_path": provider_manifest,
+                "workspace_manifest": manifest_path,
+                "selected_by_application": name in selected,
+                "source_authority": provider_manifest,
                 "definition": package_location(location, name),
+                **{key: provider[key] for key in mode_keys},
             })
             consumers.append((provider_id, provider))
         for consumer_id, consumer in consumers:
-            edges.extend({
-                "from_package_id": consumer_id, "to_package_id": providers[edge["name"]],
-                "edge_kind": f'{edge["visibility"]}-package-import',
-                "locked_identity": edge["package"], "source_authority": manifest_path,
-            } for edge in consumer["dependencies"])
+            authority = consumer.get("manifest", graph["workspace"]).relative_to(ROOT).as_posix()
+            for edge in consumer["dependencies"]:
+                record: dict[str, Any] = {
+                    "from_package_id": consumer_id,
+                    "to_package_id": providers[edge["name"]],
+                    "edge_kind": f'{edge["visibility"]}-package-import',
+                    "locked_identity": edge["package"],
+                    "source_authority": authority,
+                }
+                if "spi" in edge:
+                    record["spi"] = edge["spi"]
+                edges.append(record)
+    checks = {
+        "native_workspace_locks_valid": all(error["manifest"] == portfolio_path for error in errors),
+        "showcase_sources_valid": all(error["manifest"] != portfolio_path for error in errors),
+    }
     guardrails = {
         "contract_id": "objc3c.developer.tooling.workspace.package.guardrails.v1",
         "source_contracts": sorted(manifests),
         "manifest_sha256": manifests,
-        "checks": {"native_workspace_locks_valid": not errors},
+        "checks": checks,
         "errors": errors,
         "ok": not errors,
     }
@@ -268,11 +310,9 @@ def build_workspace_index(
     packages = sorted(packages, key=lambda package: str(package["package_id"]))
     package_symbols = package_symbol_records(packages)
     digest_inputs = {
-        "package_ids": [package["package_id"] for package in packages],
-        "source_paths": [package["source_path"] for package in packages],
+        "packages": packages,
         "edges": edges,
-        "guardrail_checks": guardrails["checks"],
-        "workspace_manifests": guardrails["manifest_sha256"],
+        "guardrails": guardrails,
         "source_index_digest": source_index.get("source_index_digest", "")
         if isinstance(source_index, dict)
         else "",

@@ -43,7 +43,7 @@
     },
     {
       "file": "0004-objc3-ownership.patch",
-      "sha256": "b411bf5609a29c12ddec5f9de366e14b279cadb6c31610d1f90704a9812713bb"
+      "sha256": "fb63b4dc8da8d5771f0f1b920bac8129e11ae2d2d5258b9c55f30b0a3c8aee7d"
     },
     {
       "file": "0004-objc3-parser.patch",
@@ -51,7 +51,7 @@
     },
     {
       "file": "0004-objc3-sema.patch",
-      "sha256": "5f5c9971f316a1b8b1bcdd3e738dc82ec5988ed8f0353fb18f2b48b5556f5299"
+      "sha256": "96a70e7806b5e2dcde89a6f53d29fa1e5c322908a2cee80766768da3e95d1c57"
     },
     {
       "file": "0004-objc3-sema-tests.patch",
@@ -111,7 +111,7 @@
     },
     {
       "file": "0012-objc3-locked-package-module-declaration.patch",
-      "sha256": "566990ff7113c7b04bf95219bff3f7bcb6dcae0ecc67c8f974ff239ba70a9e12"
+      "sha256": "f4466731722f2b5bc3b5e61c91991129765c8369ef5c1ff94b61d068795e918d"
     }
   ],
   "pristine_baseline_build_id": "llvmorg-23.1.5-392dfff97d29-pristine-v1",

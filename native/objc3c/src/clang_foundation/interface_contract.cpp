@@ -771,6 +771,16 @@ InterfaceContractValidation ValidateSemanticInterface(
   const bool resource_typed_paths = std::find(sidecar.required_semantics.begin(),sidecar.required_semantics.end(),"objc3.typed-keypaths.v2")!=sidecar.required_semantics.end();
   if (resource_paths!=resource_path_capability || (resource_path_capability && !resource_typed_paths))
     Add(result,"O3IFC106","resource key-path identity and required resource/key-path capabilities must agree",expected.canonical_name);
+  const bool checked_keypath_access = std::ranges::any_of(
+      sidecar.declarations, HasCheckedKeyPathAccessIdentity);
+  const auto checked_keypath_capability = std::ranges::find(
+      sidecar.required_semantics, kCheckedKeyPathAccessSemantic);
+  const auto typed_keypath_capability = std::ranges::find(
+      sidecar.required_semantics, "objc3.typed-keypaths.v2");
+  if (checked_keypath_access != (checked_keypath_capability != sidecar.required_semantics.end()) ||
+      (checked_keypath_access && typed_keypath_capability == sidecar.required_semantics.end()))
+    Add(result, "O3IFC194", "checked key-path accessor identity and required capabilities must agree",
+        expected.canonical_name);
   const bool nullable_writes = std::any_of(sidecar.declarations.begin(),sidecar.declarations.end(),HasNullableKeyPathWriteIdentity);
   const bool nullable_write_capability = std::find(sidecar.required_semantics.begin(),sidecar.required_semantics.end(),kNullableKeyPathWriteSemantic)!=sidecar.required_semantics.end();
   const bool nullable_write_paths = std::find(sidecar.required_semantics.begin(),sidecar.required_semantics.end(),"objc3.typed-keypaths.v2")!=sidecar.required_semantics.end();

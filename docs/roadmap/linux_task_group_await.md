@@ -71,6 +71,33 @@ returned as retained handles; their ordinary `result()` operations report the
 failure or cancellation. First-failure sibling cancellation precedes result
 reservation as it precedes ordinary group completion publication.
 
+Hosts can poll the same stream with `objc3_task_group_next_typed` or
+`group.try_next<T>()`. Both return immediately and may be used while the group
+is still open. The type check and claim happen under the same lock as async
+reservation. A type mismatch leaves the earliest result available, including
+when a later result has the requested type. Async waiters keep any results
+they have already reserved.
+
+```cpp
+auto observed = group.try_next<int>();
+if (!observed) {
+  // No result is ready. The host can retry after processing other work.
+} else if (*observed) {
+  consume(observed->result());
+} else {
+  // The closed group has no more direct results.
+}
+```
+
+The C function returns `NOT_READY` for a pending poll and `CLOSED` for drain.
+Only `OK` writes a retained task to the output slot. Explicit group cancellation
+with no ready result returns `CANCELLED`; C++ throws `task_cancelled`. A child
+that completes afterward can still be polled. Both APIs return failed or
+cancelled children as terminal handles, so their underlying error or
+cancellation can be observed through ordinary result access. Full tree and
+frame quiescence still use the separate join operation. The typed C entrypoint
+is additive to service ABI 4 and requires the matching runtime archive.
+
 Cancellation before reservation consumes nothing. Once reservation assigns an
 owned task to the live parent frame, that task remains consumed. Later parent
 cancellation or dispatch failure releases the reserved owner through frame

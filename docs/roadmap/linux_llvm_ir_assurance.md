@@ -37,18 +37,21 @@ For each translation unit the runner retains:
 4. `opt -verify-each`, `llc -verify-machineinstrs`, DWARF verification and real
    source line tables. Target triple, layout, CPU and feature attributes are
    recorded from the actual frontend module.
-5. Production ThinLTO prelink bitcode and every saved per-module backend stage,
-   including import, optimization and pre-codegen IR. The combined link index
-   and `preopt.bc` alone cannot satisfy this coverage requirement.
+5. Production ThinLTO prelink bitcode, the combined index, and six individually
+   verified backend IR stages per translation unit: preopt, promote, internalize,
+   import, opt and precodegen. The admitted LLD runs the machine verifier during
+   the actual link and retains the pass trace, each backend's native object and
+   its DWARF verification. The expected-stage inventory names the checks for
+   every translation unit.
 
 All-optnone O2/size modules fail admission. Canonical instruction-body comparison
 must show real O2 transformation; metadata renumbering is ignored. Expected and
 executed cases, translation units, routes and named stages are reconciled.
-Timeouts retain an incomplete failure report. Repeated whole-module verification
-made the 2,034-function async provider exceed its 900-second O2 cap, so this lane
-selects the original `native_leaf` and `native_parent` implementations with a
-focused client and exact runtime oracle. The broad async witness remains in the
-ordinary source/runtime qualification. Other commands default to 180 seconds.
+The runner waits for each command to finish by default. The optional `--timeout`
+deadline retains an incomplete failure report when it expires. This lane selects
+the original `native_leaf` and `native_parent` implementations with a focused
+client and exact runtime oracle to limit repeated IR verification work. The
+broad async witness remains in the ordinary source/runtime qualification.
 
 ## Fork and pipeline identity
 
@@ -101,9 +104,11 @@ python3 -B -m scripts.objc3c_toolchain.llvm_campaign \
 still rebuilds required development targets and executes every selected witness.
 The [CI workflow](../../.github/workflows/llvm-assurance.yml) runs this campaign
 on explicit manual dispatch; routine PR checks do not launch a cold LLVM build. It retains receipts,
-diagnostics, source bundles and IR on success or failure. The campaign reconciles
-the inner case/stage/control inventories before reporting success. First cold
-hosted execution and measured runner cost remain under #8283.
+diagnostics, source bundles, IR and the individual ThinLTO backend objects on
+success or failure. The campaign derives the required cases and stages from the
+reviewed corpus and matches each ThinLTO verifier to its link output before
+reporting success. First cold hosted execution and measured runner cost remain
+under #8283.
 
 After building the compiler instrumentation foundation and the three development
 tools, select the ordinary owned runtime archive and GNUstep dependency:

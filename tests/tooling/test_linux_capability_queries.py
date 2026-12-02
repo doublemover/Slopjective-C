@@ -2,11 +2,13 @@ from contextlib import nullcontext
 import json
 import shutil
 import subprocess
+import sys
 
 import pytest
 
 from scripts.objc3c_toolchain import qualify_linux_capabilities as queries
 from scripts.objc3c_toolchain.generate_features import AUTHORITY, generated
+from scripts.objc3c_toolchain.package import install_source_build_helpers
 
 
 @pytest.mark.parametrize('target', queries.LINUX_TARGETS)
@@ -69,3 +71,27 @@ def test_failed_installed_check_removes_a_previous_pass(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match='missing feature macro'):
         queries.qualify(sdk, AUTHORITY, report_path)
     assert not report_path.exists()
+
+
+def test_relocated_helper_loads_the_bundled_catalog(tmp_path):
+    sdk = tmp_path / 'relocated sdk'
+    helper = sdk / 'share/objc3c/source-build'
+    helper.mkdir(parents=True)
+    install_source_build_helpers(helper)
+    (sdk / 'bin').mkdir()
+    clang = sdk / 'bin/clang'
+    clang.write_text('#!/bin/sh\ncat >/dev/null\n')
+    clang.chmod(0o755)
+    (helper.parent / 'verify-sdk.py').write_text('pass\n')
+    (sdk / 'objc3-sdk.json').write_text(json.dumps({
+        'target': queries.LINUX_TARGETS[0], 'seal_sha256': 'sealed', 'source_build_id': 'source',
+    }))
+    result = tmp_path / 'queries.json'
+    _, expected_view = generated(json.loads(AUTHORITY.read_bytes()))
+
+    subprocess.run([sys.executable, '-EB', helper / 'qualify_linux_capabilities.py',
+                    '--sdk-root', sdk, '--output', result], cwd=tmp_path, check=True)
+
+    report = json.loads(result.read_bytes())
+    assert report['authority_sha256'] == json.loads(expected_view)['authority_sha256']
+    assert len(report['commands']) == 10

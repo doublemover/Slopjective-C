@@ -163,7 +163,17 @@ private func checkGeneratedSynchronousError() throws {
     }
 }
 
-private func checkGeneratedOwnedResults() async throws {
+private func waitForResourceRetirement(_ expected: CInt) async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now + .seconds(5)
+    // The native callback can still be releasing its result when Swift resumes.
+    while objc3_swift_resources_retired() < expected && clock.now < deadline {
+        try await Task.sleep(for: .milliseconds(1))
+    }
+    precondition(objc3_swift_resources_retired() == expected, "unexpected opaque resource retirement count")
+}
+
+private func checkGeneratedOwnedResults() async throws -> CInt {
     let before = objc3_swift_resources_retired()
     var checked: ForeignAsyncNativeObject? = try ForeignAsyncNative.swift_bridge_owned_checked(42)
     precondition(checked!.withBorrowedNativeObject { objc3_swift_resource_is_live($0) } == 1)
@@ -177,8 +187,22 @@ private func checkGeneratedOwnedResults() async throws {
     } catch let error as ForeignAsyncNativeError {
         precondition(error.withBorrowedNativeError { objc3_swift_error_code($0) } == 3)
     }
-    let asynchronous = try await ForeignAsyncNative.swift_bridge_owned_async(41)
-    precondition(asynchronous.withBorrowedNativeObject { objc3_swift_resource_is_live($0) } == 1)
+    var asynchronous: ForeignAsyncNativeObject? = try await ForeignAsyncNative.swift_bridge_owned_async(41)
+    precondition(asynchronous!.withBorrowedNativeObject {
+        objc3_swift_resource_is_live($0) == 1 && objc3_swift_resources_retired() == before + 1
+    })
+    asynchronous = nil
+    try await waitForResourceRetirement(before + 2)
+
+    _ = try await ForeignAsyncNative.swift_bridge_owned_async(41)
+    try await waitForResourceRetirement(before + 3)
+
+    do {
+        _ = try await ForeignAsyncNative.swift_bridge_owned_async(-3)
+        preconditionFailure("failed async native entry returned an owner")
+    } catch let error as ForeignAsyncNativeError {
+        precondition(error.withBorrowedNativeError { objc3_swift_error_code($0) } == 3)
+    }
 
     let cancelled = Task {
         withUnsafeCurrentTask { $0?.cancel() }
@@ -188,6 +212,9 @@ private func checkGeneratedOwnedResults() async throws {
         _ = try await cancelled.value
         preconditionFailure("cancelled native entry returned an owner")
     } catch is CancellationError {}
+    let retired = objc3_swift_resources_retired() - before
+    precondition(retired == 3)
+    return retired
 }
 
 @main
@@ -267,7 +294,7 @@ private struct Consumer {
         try ForeignAsyncNative.swift_bridge_checked_void(true)
         try checkGeneratedSynchronousError()
         precondition(objc3_swift_sync_errors_retired() == 1)
-        try await checkGeneratedOwnedResults()
+        let retiredResources = try await checkGeneratedOwnedResults()
         print(#"""
             {
                 "value": \#(value), "checked_error": true, "cancellation": true,
@@ -280,7 +307,8 @@ private struct Consumer {
                 "generated_async_record": \#(asyncRecord.values.0),
                 "generated_checked_record": \#(checkedRecord.values.2),
                 "generated_async_vector": \#(Int(vector[0])),
-                "generated_checked_vector": \#(checkedVector[0]), "generated_owned_result": true
+                "generated_checked_vector": \#(checkedVector[0]), "generated_owned_result": true,
+                "generated_owned_resources_retired": \#(retiredResources)
             }
             """#)
     }

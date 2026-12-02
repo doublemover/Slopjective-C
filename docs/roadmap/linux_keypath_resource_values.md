@@ -60,3 +60,28 @@ All 24 source/PCH native key-path configurations pass in 156 commands.
 Eight smaller x86-64 executions and AArch64 IR cover the new destructor
 path. Four interface replays retain the resource capability, and five
 compiler controls cover positive and rejected cases.
+
+## Checked accessors and writeback
+
+On native x86-64 and AArch64 Linux, an inferred key path can carry the
+synchronous checked error effect of a nonisolated property with a by-value
+C++ resource owner. A checked access uses `tryValue(KeyPathSet(...))` or
+`tryValue(KeyPathGet(...))` and the ordinary checked-error handling forms.
+Each operation carries the error type of the accessors it invokes.
+`KeyPathAsReadOnly` retains the read effect.
+
+A nested field update reads an owning snapshot, updates that snapshot and
+invokes the record property's setter once. A checked getter failure skips
+the setter. A checked setter failure propagates the same error object and
+releases the snapshot and setter argument. The witness setter checks for
+failure before committing, so the failed write preserves the stored value.
+A nullable receiver skips the later accessors after evaluating the
+independent write value once and destroys its resources.
+
+Published inline bodies that use checked key paths require
+`objc3.keypath-checked-access.v1`. Source-free replay reconstructs the
+accessors from the published method effects and the written key-path
+operations. The qualified source form uses inferred paths within functions
+and explicit `KeyPathGet` and `KeyPathSet`. Public spellings for checked path
+types, checked subscripts and checked object-routing accessors are follow-up
+work. Actor hops remain a separate change.

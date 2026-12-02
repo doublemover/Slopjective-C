@@ -966,6 +966,31 @@ bool HasDeclarationResourceKeyPathValue(const clang::NamedDecl *declaration) {
   });
 }
 
+bool HasDeclarationCheckedKeyPathAccess(const clang::NamedDecl *declaration) {
+  return HasPublishedExpression(declaration, [](const clang::Stmt *statement) {
+    struct Literals : clang::DynamicRecursiveASTVisitor {
+      bool found = false;
+      bool VisitCompoundLiteralExpr(clang::CompoundLiteralExpr *literal) override {
+        clang::ObjC3KeyPathInfo info;
+        if (!clang::getObjC3KeyPathLiteralDescriptor(literal) ||
+            !clang::getObjC3KeyPathInfo(literal->getType(), info))
+          return true;
+        for (const auto *accessor : {info.Get, info.Set}) {
+          if (!accessor)
+            continue;
+          const auto *prototype = accessor->getType()->getPointeeType()
+                                      ->getAs<clang::FunctionProtoType>();
+          found |= prototype &&
+              prototype->getObjC3FunctionEffects().Throws != clang::ObjC3ThrowsKind::None;
+        }
+        return true;
+      }
+    } visitor;
+    visitor.TraverseStmt(const_cast<clang::Stmt *>(statement));
+    return visitor.found;
+  });
+}
+
 bool HasDeclarationNullableKeyPathWrite(const clang::NamedDecl *declaration) {
   return HasPublishedExpression(declaration,[](const clang::Stmt *statement) {
     struct Literals : clang::DynamicRecursiveASTVisitor {

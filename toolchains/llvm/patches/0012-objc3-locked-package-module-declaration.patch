@@ -1,24 +1,30 @@
 diff --git a/clang/include/clang/Basic/DiagnosticParseKinds.td b/clang/include/clang/Basic/DiagnosticParseKinds.td
-index f08daa9..8693620 100644
+index f08daa9..fd346a2 100644
 --- a/clang/include/clang/Basic/DiagnosticParseKinds.td
 +++ b/clang/include/clang/Basic/DiagnosticParseKinds.td
-@@ -1934,6 +1934,14 @@ def err_hlsl_rootsig_non_zero_flag : Error<"flag value is neither a literal 0 no
+@@ -1934,6 +1934,20 @@ def err_hlsl_rootsig_non_zero_flag : Error<"flag value is neither a literal 0 no
  
  def err_objc3_match_binding_required : Error<"this match pattern requires a binding">;
  def err_objc3_match_invalid_pattern : Error<"invalid match pattern">;
 +def err_objc3_module_context : Error<
-+  "@module must be written without attributes in the primary source file">;
++  "@module must be written without attributes at file scope in the primary source file">;
 +def err_objc3_module_duplicate : Error<
 +  "an Objective-C 3 translation unit may declare only one package module">;
++def note_objc3_module_previous_declaration : Note<
++  "previous package module declaration is here">;
 +def err_objc3_module_no_owner : Error<
 +  "module declaration '%0' requires a selected package module">;
 +def err_objc3_module_owner_mismatch : Error<
 +  "module declaration '%0' does not match the selected package module '%1'">;
++def err_objc3_module_self_import : Error<
++  "a package module cannot import itself ('%0')">;
++def err_objc3_module_import_context : Error<
++  "package module import '%0' must appear at file scope">;
  def err_objc3_reserved_behavior_block : Error<
    "property behavior blocks are reserved for a future Objective-C revision">;
  def note_objc3_apply_property_behavior_attribute : Note<
 diff --git a/clang/include/clang/Lex/Preprocessor.h b/clang/include/clang/Lex/Preprocessor.h
-index d921634..f8cf07b 100644
+index d921634..ca9e371 100644
 --- a/clang/include/clang/Lex/Preprocessor.h
 +++ b/clang/include/clang/Lex/Preprocessor.h
 @@ -378,6 +378,8 @@ private:
@@ -26,31 +32,72 @@ index d921634..f8cf07b 100644
    // Registry-backed ObjC3 imports are resolved by Sema at their source position.
    SmallVector<std::string, 4> ObjC3SourceModuleNames;
 +  std::string ObjC3PackageOwner;
-+  bool ObjC3PackageDeclarationSeen = false;
++  SourceLocation ObjC3PackageDeclarationLoc;
  
    /// The source location of the \c module contextual keyword we just
    /// lexed, if any.
-@@ -1850,6 +1852,15 @@ public:
+@@ -1850,6 +1852,21 @@ public:
    bool CollectPPImportSuffixAndEnterStream(SmallVectorImpl<Token> &Toks,
                                             bool StopUntilEOD = false);
  
 +  void setObjC3PackageOwner(StringRef Name) { ObjC3PackageOwner = Name.str(); }
-+  StringRef getObjC3PackageOwner() const { return ObjC3PackageOwner; }
-+  bool markObjC3PackageDeclaration() {
-+    if (ObjC3PackageDeclarationSeen)
-+      return false;
-+    ObjC3PackageDeclarationSeen = true;
-+    return true;
++  StringRef getObjC3PackageOwner() const {
++    if (ObjC3PackageOwner.empty() && ObjC3PackageDeclarationLoc.isValid())
++      return getLangOpts().ModuleName;
++    return ObjC3PackageOwner;
 +  }
++  SourceLocation recordObjC3PackageDeclaration(SourceLocation Loc) {
++    SourceLocation Previous = ObjC3PackageDeclarationLoc;
++    if (Previous.isInvalid())
++      ObjC3PackageDeclarationLoc = Loc;
++    return Previous;
++  }
++
++  bool isObjC3SourceImport(StringRef Name) const;
 +
    void setObjC3SourceModuleNames(ArrayRef<std::string> Names) {
      ObjC3SourceModuleNames.assign(Names.begin(), Names.end());
    }
+diff --git a/clang/lib/Lex/PPDirectives.cpp b/clang/lib/Lex/PPDirectives.cpp
+index 61b1d3b..eae9b0b 100644
+--- a/clang/lib/Lex/PPDirectives.cpp
++++ b/clang/lib/Lex/PPDirectives.cpp
+@@ -4461,6 +4461,13 @@ void Preprocessor::HandleCXXModuleDirective(Token ModuleTok) {
+   EnterModuleSuffixTokenStream(DirToks);
+ }
+ 
++bool Preprocessor::isObjC3SourceImport(StringRef Name) const {
++  return getLangOpts().ObjC3 &&
++         (Name == getObjC3PackageOwner() ||
++          llvm::any_of(ObjC3SourceModuleNames,
++                       [&](StringRef Module) { return Module == Name; }));
++}
++
+ /// Lex a token following the 'import' contextual keyword.
+ ///
+ ///     pp-import:
+@@ -4506,15 +4513,11 @@ void Preprocessor::HandleObjCImportDirective(Token &AtTok, Token &ImportTok) {
+     if (!CanonicalName.empty()) CanonicalName.push_back('.');
+     CanonicalName += Component.getIdentifierInfo()->getName();
+   }
+-  const bool IsObjC3SourceImport = getLangOpts().ObjC3 &&
+-      llvm::any_of(ObjC3SourceModuleNames, [&](StringRef Name) {
+-        return Name == CanonicalName;
+-      });
+   Module *Imported = nullptr;
+   // C++20 preprocessing otherwise asks the native module loader before the
+   // parser can dispatch a claimed ObjC3 registry import to its Sema source.
+   // Unregistered names retain ordinary Clang module loading and macro imports.
+-  if (getLangOpts().Modules && !IsObjC3SourceImport) {
++  if (getLangOpts().Modules && !isObjC3SourceImport(CanonicalName)) {
+     Imported = TheModuleLoader.loadModule(ModuleImportLoc, Path, Module::Hidden,
+                                           /*IsInclusionDirective=*/false);
+     if (Imported)
 diff --git a/clang/lib/Parse/ParseObjc.cpp b/clang/lib/Parse/ParseObjc.cpp
-index 265e88a..990c877 100644
+index 265e88a..0ef440b 100644
 --- a/clang/lib/Parse/ParseObjc.cpp
 +++ b/clang/lib/Parse/ParseObjc.cpp
-@@ -65,6 +65,48 @@ Parser::ParseObjCAtDirectives(ParsedAttributes &DeclAttrs,
+@@ -65,6 +65,49 @@ Parser::ParseObjCAtDirectives(ParsedAttributes &DeclAttrs,
      return nullptr;
    }
  
@@ -59,7 +106,8 @@ index 265e88a..990c877 100644
 +  if (getLangOpts().ObjC3 && Tok.is(tok::identifier) &&
 +      Tok.getIdentifierInfo()->isStr("module")) {
 +    ConsumeToken();
-+    if (!DeclAttrs.empty() || AtLoc.isMacroID() ||
++    if (!DeclAttrs.empty() || !Actions.CurContext->isTranslationUnit() ||
++        AtLoc.isMacroID() ||
 +        !PP.getSourceManager().isWrittenInMainFile(AtLoc)) {
 +      Diag(AtLoc, diag::err_objc3_module_context);
 +      SkipUntil(tok::semi, StopAtSemi);
@@ -82,13 +130,13 @@ index 265e88a..990c877 100644
 +    } while (TryConsumeToken(tok::period));
 +    if (ExpectAndConsume(tok::semi, diag::err_module_expected_semi))
 +      return nullptr;
-+    if (!PP.markObjC3PackageDeclaration()) {
++    if (SourceLocation Previous = PP.recordObjC3PackageDeclaration(AtLoc);
++        Previous.isValid()) {
 +      Diag(AtLoc, diag::err_objc3_module_duplicate);
++      Diag(Previous, diag::note_objc3_module_previous_declaration);
 +      return nullptr;
 +    }
 +    StringRef Owner = PP.getObjC3PackageOwner();
-+    if (Owner.empty())
-+      Owner = getLangOpts().ModuleName;
 +    if (Owner.empty())
 +      Diag(NameLoc, diag::err_objc3_module_no_owner) << Name.str();
 +    else if (Owner != Name)
@@ -99,6 +147,47 @@ index 265e88a..990c877 100644
    switch (Tok.getObjCKeywordID()) {
    case tok::objc_interface:
    case tok::objc_protocol:
+diff --git a/clang/lib/Parse/Parser.cpp b/clang/lib/Parse/Parser.cpp
+index 6a821be..db95d6d 100644
+--- a/clang/lib/Parse/Parser.cpp
++++ b/clang/lib/Parse/Parser.cpp
+@@ -2525,14 +2525,26 @@ Decl *Parser::ParseModuleImport(SourceLocation AtLoc,
+   // ObjC3 source imports are registry-backed and position-sensitive. Let a
+   // non-claiming extension source fall through to native @import; once a
+   // registry claims the canonical name, do not silently change loaders.
+-  if (!SeenError && Tok.is(tok::semi) && IsObjCAtImport && getLangOpts().ObjC3 && !HeaderUnit && !IsPartition &&
+-      !Path.empty()) {
++  if (!SeenError && Tok.is(tok::semi) && IsObjCAtImport && getLangOpts().ObjC3 &&
++      !HeaderUnit && !IsPartition && !Path.empty()) {
+     llvm::SmallString<128> CanonicalName;
+     for (const IdentifierLoc &Component : Path) {
+       if (!CanonicalName.empty())
+         CanonicalName.push_back('.');
+       CanonicalName += Component.getIdentifierInfo()->getName();
+     }
++    if (CanonicalName == PP.getObjC3PackageOwner()) {
++      Diag(Path.front().getLoc(), diag::err_objc3_module_self_import)
++          << CanonicalName;
++      ConsumeToken();
++      return nullptr;
++    }
++    if (PP.isObjC3SourceImport(CanonicalName) &&
++        !Actions.CurContext->isTranslationUnit()) {
++      Diag(ImportLoc, diag::err_objc3_module_import_context) << CanonicalName;
++      ConsumeToken();
++      return nullptr;
++    }
+     if (ExternalSemaSource *Source = Actions.getExternalSource()) {
+       auto Result = Source->HandleObjC3SourceImport(CanonicalName, ImportLoc);
+       if (Result != ObjC3SourceImportResult::NotHandled) {
+diff --git a/clang/test/ObjC3/Parser/Inputs/package-module-owner.h b/clang/test/ObjC3/Parser/Inputs/package-module-owner.h
+new file mode 100644
+index 0000000..b3f4292
+--- /dev/null
++++ b/clang/test/ObjC3/Parser/Inputs/package-module-owner.h
+@@ -0,0 +1,2 @@
++@module Example.Parser; // expected-error {{must be written without attributes at file scope in the primary source file}}
++typedef int SharedValue;
 diff --git a/clang/test/ObjC3/Parser/package-module-mismatch.m b/clang/test/ObjC3/Parser/package-module-mismatch.m
 new file mode 100644
 index 0000000..0b9e4a2
@@ -108,15 +197,9 @@ index 0000000..0b9e4a2
 +// RUN: %clang_cc1 -fsyntax-only -fobjc-version=3 -fmodule-name=Example.Parser -verify %s
 +@module Example.Other; // expected-error {{does not match the selected package module 'Example.Parser'}}
 +int location_after_module_declaration;
-diff --git a/clang/test/ObjC3/Parser/Inputs/package-module-owner.h b/clang/test/ObjC3/Parser/Inputs/package-module-owner.h
-new file mode 100644
---- /dev/null
-+++ b/clang/test/ObjC3/Parser/Inputs/package-module-owner.h
-@@ -0,0 +1,2 @@
-+@module Example.Parser; // expected-error {{must be written without attributes in the primary source file}}
-+typedef int SharedValue;
 diff --git a/clang/test/ObjC3/Parser/package-module-pch.m b/clang/test/ObjC3/Parser/package-module-pch.m
 new file mode 100644
+index 0000000..055781d
 --- /dev/null
 +++ b/clang/test/ObjC3/Parser/package-module-pch.m
 @@ -0,0 +1,6 @@
@@ -126,16 +209,48 @@ new file mode 100644
 +
 +@module Example.Parser;
 +SharedValue validate_replayed_declaration(void);
+diff --git a/clang/test/ObjC3/Parser/package-module-scope.mm b/clang/test/ObjC3/Parser/package-module-scope.mm
+new file mode 100644
+index 0000000..0bf6d11
+--- /dev/null
++++ b/clang/test/ObjC3/Parser/package-module-scope.mm
+@@ -0,0 +1,12 @@
++// RUN: %clang_cc1 -fsyntax-only -std=c++20 -fobjc-version=3 -fmodule-name=Example.Parser -fobjc3-source-module=Example.Dependency -verify %s
++
++namespace Hidden {
++@module Example.Parser; // expected-error {{must be written without attributes at file scope in the primary source file}}
++@import Example.Dependency; // expected-error {{package module import 'Example.Dependency' must appear at file scope}}
++}
++
++extern "C" {
++@module Example.Parser; // expected-error {{must be written without attributes at file scope in the primary source file}}
++}
++
++@module Example.Parser;
+diff --git a/clang/test/ObjC3/Parser/package-module-self-import.m b/clang/test/ObjC3/Parser/package-module-self-import.m
+new file mode 100644
+index 0000000..4fd0645
+--- /dev/null
++++ b/clang/test/ObjC3/Parser/package-module-self-import.m
+@@ -0,0 +1,6 @@
++// RUN: %clang_cc1 -fsyntax-only -fobjc-version=3 -fmodule-name=Example.Parser -verify %s
++// RUN: %clang_cc1 -fsyntax-only -x objective-c++ -std=c++20 -fobjc-version=3 -fmodules -fmodule-name=Example.Parser -verify %s
++
++@module Example.Parser;
++@import Example.Parser; // expected-error {{a package module cannot import itself ('Example.Parser')}}
++int retained_after_self_import(void);
 diff --git a/clang/test/ObjC3/Parser/package-module.m b/clang/test/ObjC3/Parser/package-module.m
 new file mode 100644
-index 0000000..dba06c9
+index 0000000..787abd3
 --- /dev/null
 +++ b/clang/test/ObjC3/Parser/package-module.m
-@@ -0,0 +1,8 @@
+@@ -0,0 +1,10 @@
 +// RUN: %clang_cc1 -fsyntax-only -fobjc-version=3 -fmodule-name=Example.Parser -verify=package %s
 +// RUN: %clang_cc1 -fsyntax-only -fobjc-version=3 -verify=unlocked %s
 +// RUN: %clang_cc1 -fsyntax-only -x objective-c++ -std=c++20 -fobjc-version=3 -fmodule-name=Example.Parser -verify=package %s
 +@module Example.Parser; // unlocked-error {{requires a selected package module}}
++// package-note@-1 {{previous package module declaration is here}}
++// unlocked-note@-2 {{previous package module declaration is here}}
 +int retained_source_declaration(void);
 +@module Other.Name; // package-error {{may declare only one package module}} unlocked-error {{may declare only one package module}}
 +@module Example.; // package-error {{expected identifier}} unlocked-error {{expected identifier}}

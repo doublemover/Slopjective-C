@@ -95,4 +95,26 @@ WritableKeyPath<RuntimePathNode *, long> runtime_inherited_path(void);
 + (instancetype)stringWithUTF8String:(const char *)bytes;
 - (const char *)UTF8String;
 @end
+#ifdef __cplusplus
+struct PathResourceValue;
+struct PathThrowingResource;
+struct PathResourcePair;
+union PathResourceUnion;
+
+@interface RuntimePathResourceError : RuntimePathNode <Error>
+@end
+@interface RuntimeResourcePathNode : RuntimePathNode {
+  __unsafe_unretained RuntimeResourcePathNode *_resourceNext;
+}
+@property(nonatomic) PathResourceValue resource;
+@property(nonatomic) PathThrowingResource throwingResource;
+@property(nonatomic) PathResourcePair resources;
+@property(nonatomic) PathResourcePair checkedResources;
+- (PathResourcePair)checkedResources __objc3_throws(id<Error>);
+- (void)setCheckedResources:(PathResourcePair)value __objc3_throws(id<Error>);
+@property(nonatomic) PathResourceUnion activeResource;
+@property(nonatomic,assign) RuntimeResourcePathNode * _Nullable resourceNext;
+@end
+#endif
+
 #endif
