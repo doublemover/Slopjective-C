@@ -270,10 +270,11 @@ def build_navigation_payload(
     source_graph: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     document_symbols = document_symbol_records(source_display, module_name, symbols)
-    workspace_symbols = [
-        *document_symbols,
-        *workspace_index.get("package_symbols", []),
-    ]
+    workspace_symbols = (
+        [*document_symbols, *workspace_index.get("package_symbols", [])]
+        if workspace_index.get("available") is True
+        else []
+    )
     definition_targets = [
         {
             "name": record["name"],

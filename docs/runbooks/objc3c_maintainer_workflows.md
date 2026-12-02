@@ -56,6 +56,28 @@ The contributor guide and both command appendices are maintained documentation,
 not outputs of the historical command generators. Reader routes must use the
 current native CLI and supported helper entrypoints.
 
+## Editor workspace checks
+
+Run the language-service replay and focused index tests.
+
+```sh
+uv run python -m scripts.objc3c_workflow validate-language-service
+uv run pytest -q tests/tooling/test_developer_tooling_source_graph_surface.py \
+  tests/tooling/test_developer_tooling_source_index_surface.py \
+  tests/tooling/test_developer_tooling_workspace_index_surface.py \
+  tests/tooling/test_developer_tooling_language_service_core.py
+```
+
+The workspace index reads the [showcase catalog](../../showcase/portfolio.json),
+the standard library module inventory and native package manifests. The catalog
+can name a source entry inside a project directory, as it does for the installed
+managed example. Workspace manifests supply the application source, declared
+providers and dependency locks. The index records which providers the
+application selects. Lexical imports stay unverified until the compiler supplies
+resolution evidence. Workspace symbol requests return an explicit unavailable
+result when the semantic index lacks a compiler manifest or its package checks
+fail.
+
 ## Coordinated Linux delivery
 
 When an implementation batch is ready, finish its postponed validation and run:

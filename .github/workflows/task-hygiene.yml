@@ -113,9 +113,12 @@ jobs:
           tests/tooling/test_linux_sdk_publication.py
           tests/tooling/test_source_graph.py
           tests/tooling/test_developer_tooling_source_graph_surface.py
+          tests/tooling/test_developer_tooling_source_index_surface.py
           tests/tooling/test_developer_tooling_workspace_index_surface.py
+          tests/tooling/test_developer_tooling_language_service_core.py
           tests/tooling/test_sdk_source_modules.py
           tests/tooling/test_binary_packages.py
+          tests/tooling/test_package_registry.py
           tests/tooling/test_current_onboarding.py
           tests/tooling/test_tooling_source_syntax.py
           tests/tooling/test_environment_tool_lookup_owner_split.py
@@ -141,6 +144,10 @@ jobs:
           tests/tooling/test_native_validation_plan.py
           tests/tooling/test_native_validation_artifacts.py
           tests/tooling/test_native_validation_cli.py
+      - name: Replay editor and language-service requests
+        run: |
+          uv run python -m scripts.objc3c_workflow validate-language-service
+          cp tmp/reports/developer-tooling/language-service-summary.json out/tooling/
       - name: Describe quick-check scope
         if: always()
         run: |

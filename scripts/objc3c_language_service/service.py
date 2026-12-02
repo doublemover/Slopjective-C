@@ -293,6 +293,19 @@ class ObjectiveC3LanguageService:
 
     def workspace_symbol(self, params: dict[str, Any]) -> dict[str, Any]:
         query = str(params.get("query", "") or "").lower()
+        if not self._workspace_index_available():
+            reason = self.source_graph.get("package_provenance", {}).get("workspace_index_unavailable_reason")
+            return self._fail_closed(
+                "workspace/symbol",
+                reason or "workspace index evidence is unavailable",
+                uri=self._uri(params),
+                extra={
+                    "query": query,
+                    "symbols": [],
+                    "symbol_count": 0,
+                    "workspace_file_count": len(self.workspace_files),
+                },
+            )
         symbols = []
         for node in self.source_graph.get("nodes", []):
             if not isinstance(node, dict):
@@ -314,6 +327,7 @@ class ObjectiveC3LanguageService:
             )
         symbols = sorted(symbols, key=lambda symbol: (symbol["name"], symbol["kind"]))
         return {
+            "supported": True,
             "query": query,
             "symbols": symbols,
             "symbol_count": len(symbols),
@@ -431,16 +445,17 @@ class ObjectiveC3LanguageService:
         return stable_digest(self.workspace_files)
 
     def _capability_matrix(self) -> dict[str, Any]:
+        declaration_coordinates = self.source_graph.get("available") is True
         semantic_tokens = self.source_graph.get("semantic_tokens", {})
         semantic_tokens_supported = (
             isinstance(semantic_tokens, dict) and semantic_tokens.get("supported") is True
         )
         return {
             "textDocumentSync": {"openClose": True, "change": "full"},
-            "hoverProvider": True,
-            "definitionProvider": True,
-            "documentSymbolProvider": True,
-            "workspaceSymbolProvider": True,
+            "hoverProvider": declaration_coordinates,
+            "definitionProvider": declaration_coordinates,
+            "documentSymbolProvider": declaration_coordinates,
+            "workspaceSymbolProvider": self._workspace_index_available(),
             "publishDiagnosticsProvider": True,
             "semanticTokensProvider": {
                 "supported": semantic_tokens_supported,
@@ -452,6 +467,11 @@ class ObjectiveC3LanguageService:
             "codeActionProvider": False,
             "unsupported_request_policy": "stable fail-closed response payloads",
         }
+
+    def _workspace_index_available(self) -> bool:
+        return self.source_graph.get("package_provenance", {}).get(
+            "workspace_index_available", self.source_graph.get("available")
+        ) is True
 
     def _text_document(self, params: dict[str, Any]) -> dict[str, Any]:
         value = params.get("textDocument", {})
