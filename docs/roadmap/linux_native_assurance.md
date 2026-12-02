@@ -63,9 +63,9 @@ dispatch. One producer builds and seals the SDK, then one native consumer
 installs the archive and runs independent Swift interop, the owned C17 frame
 PCH/source-free matrix, and the closed C ABI projection matrix. The terminal
 receipt binds all three to the tested revision, archive SHA-256, source build ID
-and SDK seal. This mode covers the installed witnesses for #8358, #8359 and
-#8350. Release distribution qualification and extended native assurance have
-their own gates.
+and SDK seal. This mode covers the installed witnesses for issues #8350,
+8358 and 8359. Release distribution qualification and extended native assurance
+have their own gates.
 
 ```sh
 gh workflow run native-assurance.yml --ref feat/objc3-issue-closeout \

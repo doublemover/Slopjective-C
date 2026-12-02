@@ -63,8 +63,11 @@ unused packages, and the application and package readiness stages. For each node
 locks. For each package, `reexports` lists the modules its importers can see via
 public edges. Source-directed modes still need to import the relevant direct
 module, and SPI grants apply only to their explicit locks. Paths are
-relative to the workspace and the report includes the manifest hashes.
-Planning needs no SDK or output directory.
+relative to the workspace. The report hashes those manifests and gives the plan
+its own SHA-256. The subsequent build records that SHA-256, including on a warm
+parallel run. Lock failures identify the importing node, relative manifest and
+expected identity. Cycle diagnostics list the complete cycle. Planning needs no
+SDK or output directory.
 
 The v4 manifests require every mode field and reject earlier versions. Supported modes are:
 
@@ -157,6 +160,16 @@ Packaging reserves graph workers within its global compiler-process budget
 and reduces the number of other concurrent gates accordingly.
 A failed case joins the remaining workers and replaces any prior success receipt
 with a failure report.
+
+The Objective-C++20 ARC O2 diamond also compiles and runs its application with
+a PCH and the same locked native imports. The PCH supplies an ordinary typedef.
+The application resolves `@import fixture.Top;` against the selected interfaces
+during each compilation. Native dependency records bind the admitted module
+identities and show which imports are visible. The witness rejects missing or
+mismatched package selection and malformed module declarations. A stale lock
+or private transitive use must preserve the previous object. It then removes
+the provider source and build tree, compares archive and relocated package
+inspection, and runs the relocated source-free consumer.
 
 The [acceptance receipt](../support/linux_explicit_source_graph_acceptance.json) records
 the exact shipped archive, implementation hashes, test cases and distribution

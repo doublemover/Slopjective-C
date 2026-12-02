@@ -175,35 +175,41 @@ def load_graph(workspace: Path) -> dict:
            'dependencies': locks(app['dependencies'], 'application')}
     validate_mode(app, app['input'])
     metaprogramming_inputs(app, app_root)
-    ordered, active, visited = [], set(), set()
+    ordered, active, visited = [], {}, set()
 
-    def visit(config):
+    def visit_edges(owner, config):
+        manifest = config.get('manifest', workspace).relative_to(root).as_posix()
         for dependency in config['dependencies']:
-            name = dependency['name']
-            if name not in packages or packages[name]['package'] != dependency['package']:
-                raise ValueError(f'package identity lock cannot be resolved: {name}')
-            selected = packages[name]
-            if selected['language'] != config['language']:
-                raise ValueError(f'language lock differs across package edge: {name}')
-            if selected['standard'] != config['standard']:
-                raise ValueError(f'standard lock differs across package edge: {name}')
-            if selected['ownership'] != config['ownership']:
-                raise ValueError(f'ownership lock differs across package edge: {name}')
-            if name in active:
-                raise ValueError(f'cyclic source-package dependency: {name}')
-            if name not in visited:
-                active.add(name)
-                visit(selected)
-                active.remove(name)
-                visited.add(name)
-                ordered.append(name)
+            name, expected = dependency['name'], dependency['package']
+            selected = packages.get(name)
+            edge = f'{owner} -> {name} ({manifest})'
+            if selected is None:
+                raise ValueError(f'package identity lock cannot be resolved: {edge}, missing package {expected!r}')
+            if selected['package'] != expected:
+                raise ValueError(f'package identity lock cannot be resolved: {edge}, '
+                                 f'expected {expected!r}, declared {selected["package"]!r}')
+            for mode in ('language', 'standard', 'ownership'):
+                if selected[mode] != config[mode]:
+                    raise ValueError(f'{mode} lock differs across package edge: {edge}')
+            visit(name)
+
+    def visit(name):
+        if name in active:
+            cycle = ' -> '.join([*list(active)[active[name]:], name])
+            raise ValueError(f'cyclic source-package dependency: {cycle}')
+        if name not in visited:
+            active[name] = len(active)
+            visit_edges(name, packages[name])
+            del active[name]
+            visited.add(name)
+            ordered.append(name)
 
     # Validate even unused declarations; build only the application's closure.
-    for config in packages.values():
-        visit(config)
+    for name in sorted(packages):
+        visit(name)
     ordered.clear()
     visited.clear()
-    visit(app)
+    visit_edges(APP, app)
     return {'workspace': workspace, 'packages': packages, 'application': app,
             'order': ordered, 'manifests': manifests}
 
@@ -247,7 +253,10 @@ def dependency_graph(configs: dict) -> dict:
 
 
 def workspace_plan(workspace: Path) -> dict:
-    graph = load_graph(workspace)
+    return _workspace_plan(load_graph(workspace))
+
+
+def _workspace_plan(graph: dict) -> dict:
     configs, order = graph['packages'], graph['order']
     selected = {name: configs[name] for name in order}
     schedule = TopologicalSorter(dependency_graph({**selected, APP: graph['application']}))
@@ -288,12 +297,14 @@ def workspace_plan(workspace: Path) -> dict:
         packages[name]['source'] = config['input'].relative_to(root).as_posix()
         packages[name]['visible_imports'] = visible_imports(config['dependencies'])
         packages[name]['reexports'] = reexports[name]
-    return {'schema': 'objc3c.source-workspace-plan.v1', 'status': 'PASS',
+    plan = {'schema': 'objc3c.source-workspace-plan.v1', 'status': 'PASS',
             'workspace': workspace.name, 'application': app, 'packages': packages,
             'selected': order, 'unused': sorted(configs.keys() - selected.keys()),
             'readiness_stages': stages,
             'manifests': {path.relative_to(root).as_posix(): signature
                           for path, signature in sorted(graph['manifests'].items())}}
+    return {**plan, 'plan_sha256': hashlib.sha256(
+        json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest()}
 
 
 def _build_nodes(configs, compile_node, jobs):
@@ -310,7 +321,7 @@ def _build_nodes(configs, compile_node, jobs):
                 imports = {module: results[module][1] for module in dependencies[name]}
                 active[workers.submit(compile_node, name, configs[name], imports)] = name
             finished, _ = wait(active, return_when=FIRST_COMPLETED)
-            for completed in finished:
+            for completed in sorted(finished, key=active.__getitem__):
                 name = active.pop(completed)
                 results[name] = completed.result()
                 schedule.done(name)
@@ -494,6 +505,7 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int) -
     inventory['content_sha256'] = hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
     write_json(inventory_path, inventory)
     report = {'schema': REPORT, 'status': 'PASS', 'sdk_seal': seal, 'target': target,
+              'workspace_plan_sha256': _workspace_plan(graph)['plan_sha256'],
               'workspace_manifests': {str(path): sha for path, sha in graph['manifests'].items()},
               'nodes': nodes, 'order': graph['order'], 'modules': identities,
               'executable': str(executable), 'executable_sha256': digest(executable),
