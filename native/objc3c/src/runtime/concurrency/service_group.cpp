@@ -358,31 +358,44 @@ JoinState cleanup_join_state_locked(const TaskGroup *group) {
   return failed ? JoinState::Failed : JoinState::Ready;
 }
 
+TaskGroup::TaskEntry *next_completed_locked(TaskGroup *group) {
+  TaskGroup::TaskEntry *entry = nullptr;
+  for (auto &candidate : group->tasks)
+    if (candidate.completed && !candidate.consumed &&
+        (!entry || candidate.completion_order < entry->completion_order))
+      entry = &candidate;
+  return entry;
+}
+
+objc3_service_status no_completed_task_status_locked(const TaskGroup *group) {
+  if (group->failure_propagation_failed) return OBJC3_SERVICE_NOT_READY;
+  if (group->explicitly_cancelled) return OBJC3_SERVICE_CANCELLED;
+  return group->closed && all_tasks_complete_locked(group)
+             ? OBJC3_SERVICE_CLOSED : OBJC3_SERVICE_NOT_READY;
+}
+
+objc3_service_status completed_task_type_status(
+    objc3_task_t *task, const objc3_async_result_type *expected_type) {
+  if (!expected_type) return OBJC3_SERVICE_OK;
+  const objc3_async_result_type *type = nullptr;
+  if (objc3_task_get_result_type(task, &type) != OBJC3_SERVICE_OK ||
+      !objc3_async_result_type_equal(type, expected_type))
+    return OBJC3_SERVICE_TYPE_MISMATCH;
+  return OBJC3_SERVICE_OK;
+}
+
 void take_next_notifications_locked(
     TaskGroup *group, std::list<TaskGroup::NextWaiter> &ready) {
   while (!group->next_waiters.empty()) {
-    TaskGroup::TaskEntry *entry = nullptr;
-    for (auto &candidate : group->tasks)
-      if (candidate.completed && !candidate.consumed &&
-          (!entry || candidate.completion_order < entry->completion_order))
-        entry = &candidate;
-    objc3_service_status status = OBJC3_SERVICE_OK;
-    if (!entry) {
-      if (group->failure_propagation_failed) status = OBJC3_SERVICE_NOT_READY;
-      else if (group->explicitly_cancelled) status = OBJC3_SERVICE_CANCELLED;
-      else if (group->closed && all_tasks_complete_locked(group))
-        status = OBJC3_SERVICE_CLOSED;
-      else
-        break;
-    }
+    auto *entry = next_completed_locked(group);
     auto &waiter = group->next_waiters.front();
+    const auto *expected = waiter.typed ? &waiter.expected : nullptr;
+    auto status = entry ? completed_task_type_status(entry->task, expected)
+                        : no_completed_task_status_locked(group);
+    if (!entry && status == OBJC3_SERVICE_NOT_READY &&
+        !group->failure_propagation_failed)
+      break;
     waiter.retirement->linked = false;
-    if (entry && waiter.typed) {
-      const objc3_async_result_type *type = nullptr;
-      if (objc3_task_get_result_type(entry->task, &type) != OBJC3_SERVICE_OK ||
-          !objc3_async_result_type_equal(type, &waiter.expected))
-        status = OBJC3_SERVICE_TYPE_MISMATCH;
-    }
     objc3_task_t *result = nullptr;
     if (status == OBJC3_SERVICE_OK) {
       result = objc3_task_retain(entry->task);
@@ -521,26 +534,18 @@ void task_quiescent(void *opaque) {
   notify_ancestors(std::move(parent_link));
 }
 
-objc3_service_status take_completed_locked(TaskGroup *group,
-                                             objc3_task_t **out_task,
-                                             bool *available = nullptr) {
-  if (available) *available = false;
-  TaskGroup::TaskEntry *next = nullptr;
-  for (auto &entry : group->tasks)
-    if (entry.completed && !entry.consumed &&
-        (!next || entry.completion_order < next->completion_order))
-      next = &entry;
-  if (next) {
-    if (available) *available = true;
-    *out_task = objc3_task_retain(next->task);
-    if (!*out_task) return OBJC3_SERVICE_NOT_READY;
-    next->consumed = true;
-    return OBJC3_SERVICE_OK;
-  }
-  if (group->failure_propagation_failed) return OBJC3_SERVICE_NOT_READY;
-  if (group->explicitly_cancelled) return OBJC3_SERVICE_CANCELLED;
-  return group->closed && all_tasks_complete_locked(group)
-             ? OBJC3_SERVICE_CLOSED : OBJC3_SERVICE_NOT_READY;
+objc3_service_status take_completed_locked(
+    TaskGroup *group, const objc3_async_result_type *expected_type,
+    objc3_task_t **out_task, bool *available = nullptr) {
+  auto *next = next_completed_locked(group);
+  if (available) *available = next != nullptr;
+  if (!next) return no_completed_task_status_locked(group);
+  const auto status = completed_task_type_status(next->task, expected_type);
+  if (status != OBJC3_SERVICE_OK) return status;
+  *out_task = objc3_task_retain(next->task);
+  if (!*out_task) return OBJC3_SERVICE_NOT_READY;
+  next->consumed = true;
+  return OBJC3_SERVICE_OK;
 }
 
 void task_completed(void *opaque, const objc3_completion *completion) {
@@ -890,7 +895,8 @@ objc3_service_status task_group_next_completed(TaskGroup *group,
   std::unique_lock<std::mutex> lock(group->mutex);
   for (;;) {
     bool available = false;
-    const auto result = take_completed_locked(group, out_task, &available);
+    const auto result =
+        take_completed_locked(group, nullptr, out_task, &available);
     if (result != OBJC3_SERVICE_NOT_READY || available || group->failure_propagation_failed)
       return result;
     if (executor_current_identity() != 0) return OBJC3_SERVICE_NOT_READY;
@@ -905,13 +911,18 @@ objc3_service_status task_group_next_completed(TaskGroup *group,
   }
 }
 
-objc3_service_status task_group_try_next_completed(TaskGroup *group,
-                                                   objc3_task_t **out_task) {
+objc3_service_status task_group_try_next_completed(
+    TaskGroup *group, objc3_task_t **out_task,
+    const objc3_async_result_type *expected_type) {
   if (!out_task) return OBJC3_SERVICE_INVALID_ARGUMENT;
   *out_task = nullptr;
   if (!group) return OBJC3_SERVICE_INVALID_ARGUMENT;
+  if (expected_type) {
+    const auto status = objc3_async_result_type_validate(expected_type);
+    if (status != OBJC3_SERVICE_OK) return status;
+  }
   std::lock_guard<std::mutex> lock(group->mutex);
-  return take_completed_locked(group, out_task);
+  return take_completed_locked(group, expected_type, out_task);
 }
 
 objc3_service_status task_group_join(TaskGroup *group) {
