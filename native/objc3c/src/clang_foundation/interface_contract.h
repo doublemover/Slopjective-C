@@ -502,6 +502,10 @@ inline bool HasResourceKeyPathValueIdentity(const InterfaceDeclarationIdentity &
   return d.canonical_type_identity.find(";keypath-resource-values:v2;") != std::string::npos ||
          d.effects.ownership_identity.find(";keypath-resource-values:v2;") != std::string::npos;
 }
+inline constexpr const char *kCheckedKeyPathAccessSemantic = "objc3.keypath-checked-access.v1";
+inline bool HasCheckedKeyPathAccessIdentity(const InterfaceDeclarationIdentity &d) {
+  return d.canonical_type_identity.find(";keypath-checked-access:v1;") != std::string::npos;
+}
 inline constexpr const char *kNullableKeyPathWriteSemantic = "objc3.keypath-nullable-writes.v1";
 inline bool HasNullableKeyPathWriteIdentity(const InterfaceDeclarationIdentity &d) {
   return d.canonical_type_identity.find(";keypath-nullable-writes:v1;") != std::string::npos;

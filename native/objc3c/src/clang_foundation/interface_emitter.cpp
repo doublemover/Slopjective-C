@@ -1247,6 +1247,8 @@ InterfaceEmissionArtifact EmitSemanticInterface(
       sidecar.required_semantics.push_back(kCppCarrierCallSemantic);
     if (HasResourceKeyPathValueIdentity(declaration))
       sidecar.required_semantics.push_back(kResourceKeyPathValueSemantic);
+    if (HasCheckedKeyPathAccessIdentity(declaration))
+      sidecar.required_semantics.push_back(kCheckedKeyPathAccessSemantic);
     if (HasNullableKeyPathWriteIdentity(declaration))
       sidecar.required_semantics.push_back(kNullableKeyPathWriteSemantic);
     if (!declaration.spi_group.empty())

@@ -56,3 +56,9 @@ writeback preserve native lifetimes through copy and setter faults. The ordinary
 C++ active-member precondition applies; no implicit discriminator is introduced.
 `cxx_resources.h` also covers scalar field paths inside explicitly owned native
 resource arms, including source/PCH execution with copy elision disabled.
+
+The checked resource witness loads the written accessor effects from
+`runtime.h` in the PCH cases. It checks exact temporary cleanup and original
+error identity at both the getter and setter failure boundaries, preservation
+of the stored field, and a nullable write that skips both checked accessors
+while still evaluating and releasing its independent argument.
