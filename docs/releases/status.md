@@ -20,8 +20,8 @@
 The Linux version is the exact base of the published patched compiler. Source
 builds admit the pinned host LLVM toolchain. The experimental Apple Silicon
 package uses that LLVM release as bootstrap and requires an arm64 host with
-Xcode 16.4 build `16F6` and macOS SDK 15.5. These checks identify specific tool
-combinations. [Linux host pins](../../toolchains/linux-hosts.json) · [Darwin package admission](../../scripts/objc3c_toolchain/darwin_sdk.py)
+Xcode 16.4 build `16F6` and macOS SDK 15.5 or Xcode 26.3 build `17C529` and
+macOS SDK 26.2. These checks identify specific tool combinations. [Linux host pins](../../toolchains/linux-hosts.json) · [Darwin package admission](../../scripts/objc3c_toolchain/darwin_sdk.py)
 
 The capability matrix tracks the reviewed production profiles. The Linux
 preview manifest defines the published Linux install scope. [Platform hardening runbook](../runbooks/objc3c_platform_hardening.md#8206-umbrella-closure-boundary)
