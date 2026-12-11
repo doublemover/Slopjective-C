@@ -185,7 +185,10 @@ main thread's pool holds a different live object. The static and dynamic routes
 verify the executable's imports and run after relocation. At O0 and O2 the
 installed driver builds a C++20 ARC consumer with the selected Xcode libc++
 headers and stub. A separate C17 MRC provider transfers ownership into a C++
-member. The consumer copies an owning Block and drops its other object
+member. The runtime invokes the root class's `- (void)dealloc` on final release.
+An MRC subclass cannot define its own finalizer because it lacks ARC's
+compiler-generated call to the superclass finalizer. The consumer copies an
+owning Block and drops its other object
 references before a cross-library callback. It checks weak zeroing and exact
 destruction counts for the Objective-C object, initialized C++ members, and
 complete C++ object.

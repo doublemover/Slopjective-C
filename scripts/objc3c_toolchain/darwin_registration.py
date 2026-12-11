@@ -491,6 +491,8 @@ def _exercise(run, clang: Path, llvm_root: Path, sdk: str, linker: str, output: 
     for fixture, label, diagnostic in (
         ('unsupported.m', 'unsupported-subclass-layout', 'a single plain int root ivar'),
         ('unsupported_instance_layout.m', 'unsupported-instance-layout', 'a single plain int root ivar'),
+        ('unsupported_mrc_subclass_dealloc.m', 'unsupported-mrc-subclass-dealloc',
+         'supported typed methods'),
         ('unsupported_instance_signature.m', 'unsupported-instance-signature',
          'supported typed methods'),
     ):

@@ -839,7 +839,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
      const std::string Name =
          GetIVarOffsetVariableName(ContainingInterface, Ivar);
      llvm::GlobalVariable *IvarOffsetPointer = TheModule.getNamedGlobal(Name);
-@@ -1773,6 +2004,79 @@
+@@ -1773,6 +2004,86 @@
      // Get the class name
      ObjCInterfaceDecl *classDecl =
          const_cast<ObjCInterfaceDecl *>(OID->getClassInterface());
@@ -906,10 +906,17 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
 +        return;
 +      }
 +      for (const auto *Method : OID->methods()) {
-+        bool ARCDealloc = CGM.getLangOpts().ObjCAutoRefCount &&
-+                          Method->isInstanceMethod() &&
-+                          Method->getMethodFamily() == OMF_dealloc;
-+        if (!ARCDealloc && !isDarwinRegistrationMethod(CGM, Method)) {
++        // The runtime invokes a root finalizer directly at last release.
++        // Only ARC emits the super-dealloc chain needed by subclasses.
++        bool Finalizer =
++            (CGM.getLangOpts().ObjCAutoRefCount || !classDecl->getSuperClass()) &&
++            Method->isInstanceMethod() && Method->getMethodFamily() == OMF_dealloc &&
++            Method->getSelector().getAsString() == "dealloc" &&
++            Method->getReturnType()->isVoidType() && !Method->isVariadic() &&
++            !Method->isDirectMethod() && !Method->getObjC3FunctionEffects().Async &&
++            !Method->getObjC3FunctionEffects().AsyncFrame &&
++            Method->getObjC3FunctionEffects().Throws == ObjC3ThrowsKind::None;
++        if (!Finalizer && !isDarwinRegistrationMethod(CGM, Method)) {
 +          CGM.Error(Method->getLocation(),
 +                    "experimental Darwin registration requires supported typed methods");
 +          return;
@@ -919,7 +926,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
      std::string className = classDecl->getObjCRuntimeNameAsString().str();
      auto *classNameConstant = MakeConstantString(className);
  
-@@ -1865,22 +2169,24 @@
+@@ -1865,22 +2176,24 @@
      // const char *name;
      classFields.add(classNameConstant);
      // long version;
@@ -954,7 +961,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
  
      if (classDecl->all_declared_ivar_begin() == nullptr)
        classFields.addNullPointer(PtrTy);
-@@ -1920,8 +2226,11 @@
+@@ -1920,8 +2233,11 @@
          uint64_t BaseOffset = ComputeIvarBaseOffset(CGM, OID, IVD);
          // A subclass may reuse superclass tail padding. The nonfragile
          // displacement is signed even when the absolute layout offsets are not.
@@ -968,7 +975,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
          if (!llvm::isIntN(IntTy->getBitWidth(), Offset)) {
            CGM.Error(IVD->getLocation(), "GNUstep ivar offset exceeds the signed runtime ABI range");
            Offset = 0;
-@@ -1935,15 +2244,21 @@
+@@ -1935,15 +2251,21 @@
            OffsetVar = new llvm::GlobalVariable(TheModule, IntTy,
              false, llvm::GlobalValue::ExternalLinkage,
              OffsetValue, OffsetName);
@@ -993,7 +1000,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
          ivarBuilder.add(OffsetVar);
          // Ivar size
          ivarBuilder.addInt(Int32Ty,
-@@ -2023,7 +2338,8 @@
+@@ -2023,7 +2345,8 @@
          CGM.getPointerAlign(), false, llvm::GlobalValue::ExternalLinkage);
  
      auto *classRefSymbol = GetClassVar(className);
@@ -1003,7 +1010,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
      classRefSymbol->setInitializer(classStruct);
  
      if (IsCOFF) {
-@@ -2063,6 +2379,11 @@
+@@ -2063,6 +2386,11 @@
      }
      assert(classStruct->getName() == SymbolForClass(className));
  
@@ -1015,7 +1022,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
      auto classInitRef = new llvm::GlobalVariable(TheModule,
          classStruct->getType(), false, llvm::GlobalValue::ExternalLinkage,
          classStruct, ManglePublicSymbol("OBJC_INIT_CLASS_") + className);
-@@ -2654,7 +2975,7 @@
+@@ -2654,7 +2982,7 @@
  
  llvm::Value *CGObjCGNU::GetSelector(CodeGenFunction &CGF,
                                      const ObjCMethodDecl *Method) {
@@ -1024,7 +1031,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
    return GetTypedSelector(CGF, Method->getSelector(), SelTypes);
  }
  
-@@ -2829,6 +3150,16 @@
+@@ -2829,6 +3157,16 @@
                                      const CallArgList &CallArgs,
                                      const ObjCMethodDecl *Method) {
    CGBuilderTy &Builder = CGF.Builder;
@@ -1041,7 +1048,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
    if (CGM.getLangOpts().getGC() == LangOptions::GCOnly) {
      if (Sel == RetainSel || Sel == AutoreleaseSel) {
        return RValue::get(EnforceType(Builder, Receiver,
-@@ -2839,7 +3170,7 @@
+@@ -2839,7 +3177,7 @@
      }
    }
  
@@ -1050,7 +1057,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
    CallArgList ActualArgs;
  
    ActualArgs.add(RValue::get(EnforceType(Builder, Receiver, IdTy)), ASTIdTy);
-@@ -2860,6 +3191,12 @@
+@@ -2860,6 +3198,12 @@
          Builder.CreateAlignedLoad(IdTy, ReceiverClass, CGF.getPointerAlign());
      }
      ReceiverClass = EnforceType(Builder, ReceiverClass, IdTy);
@@ -1063,7 +1070,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
    } else {
      if (isCategoryImpl) {
        llvm::FunctionCallee classLookupFunction = nullptr;
-@@ -2947,6 +3284,13 @@
+@@ -2947,6 +3291,13 @@
                                 const ObjCInterfaceDecl *Class,
                                 const ObjCMethodDecl *Method) {
    CGBuilderTy &Builder = CGF.Builder;
@@ -1077,7 +1084,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
  
    // Strip out message sends to retain / release in GC mode
    if (CGM.getLangOpts().getGC() == LangOptions::GCOnly) {
-@@ -3029,6 +3373,15 @@
+@@ -3029,6 +3380,15 @@
        }
      }
  
@@ -1093,7 +1100,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
      // If the return value isn't flagged as unused, and the result
      // type isn't in our narrow set where we assume compatibility,
      // we need a nil check to ensure a nil value.
-@@ -3097,6 +3450,8 @@
+@@ -3097,6 +3457,8 @@
    // If this is a direct method, just emit it here.
    if (isDirect)
      imp = GenerateMethod(Method, Method->getClassInterface());
@@ -1102,7 +1109,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
    else
      // If we have non-legacy dispatch specified, we try using the
      // objc_msgSend() functions.  These are not supported on all platforms
-@@ -3173,7 +3528,12 @@
+@@ -3173,7 +3535,12 @@
        if (llvm::Value *v = msgRet.getScalarVal()) {
          llvm::PHINode *phi = Builder.CreatePHI(v->getType(), 2);
          phi->addIncoming(v, nonNilPathBB);
@@ -1116,7 +1123,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
          msgRet = RValue::get(phi);
        }
      } else if (msgRet.isAggregate()) {
-@@ -3255,8 +3615,7 @@
+@@ -3255,8 +3622,7 @@
      auto Method = MethodArray.beginStruct(ObjCMethodTy);
      if (isV2ABI) {
        Method.add(FnPtr);
@@ -1126,7 +1133,7 @@ index dc61dffcea5cd6375f4f253487a006f97c791a50..64b8cceb0138e1b65a9e0ac5103dc58b
        Method.add(MakeConstantString(Context.getObjCEncodingForMethodDecl(OMD, true)));
      } else {
        Method.add(MakeConstantString(OMD->getSelector().getAsString()));
-@@ -3672,6 +4031,20 @@
+@@ -3672,6 +4038,20 @@
  
    // Collect the names of referenced protocols
    const ObjCCategoryDecl *CatDecl = OCD->getCategoryDecl();
