@@ -232,13 +232,25 @@ def test_package_manifest_admits_only_its_sealed_portable_files(tmp_path, struct
         sources[source] = _file_hash(sdk.ROOT / source)
     put(stage, services.LIBRARY, thin_archive('runtime.o', macho(1)))
     manifest['files'] = inventory(stage)
-    manifest['compiler_host_libcxx'] = {'header_config_sha256': 'a'*64, 'library_stub_sha256': 'b'*64,
-                                      'reported_version': 'Xcode libc++ 190102'}
+    manifest['compiler_host_libcxx'] = {
+        'header_config_sha256': 'a'*64, 'library_stub_sha256': 'b'*64,
+        'header_tree_sha256': 'c'*64, 'apple_clang_sha256': 'd'*64,
+        'reported_version': 'Xcode libc++ 190102',
+    }
     manifest[services.KEY] = {'schema': services.SCHEMA, 'abi': services.ABI, 'build_inputs': sources,
                               'objects': {name: 'c'*64 for name in services.MEMBERS},
                               'files': {name: manifest['files'][name]['sha256']
                                         for name in (services.LIBRARY, services.EXAMPLE, *services.HEADERS)}}
     assert sdk._validate_manifest(manifest, structural_host) == manifest['resource_dir']
+    identity = manifest['compiler_host_libcxx']
+    for field in ('header_tree_sha256', 'apple_clang_sha256'):
+        original = identity.pop(field)
+        with pytest.raises(ValueError, match='Xcode libc'):
+            sdk._validate_manifest(manifest, structural_host)
+        identity[field] = 'invalid'
+        with pytest.raises(ValueError, match='Xcode libc'):
+            sdk._validate_manifest(manifest, structural_host)
+        identity[field] = original
     manifest.pop(services.KEY)
     with pytest.raises(ValueError, match='payload inventory'):
         sdk._validate_manifest(manifest, structural_host)

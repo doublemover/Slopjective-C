@@ -48,7 +48,8 @@ def test_optional_portable_scope_attests_the_two_compiled_macho_members(tmp_path
     descriptor = portable.stage_payload(prefix, registration)
     normalize_permissions(prefix)
     data = {portable.KEY: descriptor, 'files': inventory(prefix), 'compiler_host_libcxx': {
-        'header_config_sha256': 'a'*64, 'library_stub_sha256': 'b'*64, 'reported_version': 'Xcode libc++ 190000'}}
+        'header_config_sha256': 'a'*64, 'library_stub_sha256': 'b'*64,
+        'header_tree_sha256': 'c'*64, 'apple_clang_sha256': 'd'*64, 'reported_version': 'Xcode libc++ 190000'}}
     assert portable.manifest_files(data) == {portable.LIBRARY, portable.EXAMPLE, *portable.HEADERS}
     portable.validate_payload(prefix, data)
     with pytest.raises(ValueError, match=r'Xcode libc\+\+ identity'):

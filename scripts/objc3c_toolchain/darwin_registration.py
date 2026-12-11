@@ -24,6 +24,8 @@ from .darwin_bootstrap import DEPLOYMENT_TARGET, HOST_PAIRS, ROOT, file_digest, 
 PROFILE_DIR = ROOT / 'toolchains/llvm/experimental'
 FIXTURES = ROOT / 'tests/clang_foundation/darwin_registration'
 RUNTIME = ROOT / 'native/objc3c/src/runtime/platform/darwin_registration.c'
+LIBCXX_DIGESTS = ('header_config_sha256', 'header_tree_sha256', 'library_stub_sha256', 'apple_clang_sha256')
+LIBCXX_FIELDS = (*LIBCXX_DIGESTS, 'reported_version')
 NATIVE = ROOT / 'native/objc3c'
 RUNTIME_HEADER = NATIVE / 'src/runtime/public/objc3_darwin.h'
 PORTABLE_SERVICES = {
@@ -316,9 +318,7 @@ def qualify(bootstrap_report: Path, output: Path, *, fetch: bool, package_sdk: b
                 'apple_tools': apple_hashes,
                 'tool_files': {str(tool): file_digest(Path(tool))
                                for tool in (cmake, ninja, stage0_c, stage0_cxx, linker, sys.executable)},
-                'libcxx': {key: report['cxx_toolchain'][key] for key in
-                           ('header_config_sha256', 'header_tree_sha256', 'library_stub_sha256',
-                            'apple_clang_sha256', 'reported_version')},
+                'libcxx': {key: report['cxx_toolchain'][key] for key in LIBCXX_FIELDS},
             }
             report['compiler_inputs_key'] = darwin_compiler_cache.input_key(inputs)
             if expected_compiler_inputs is not None and report['compiler_inputs_key'] != expected_compiler_inputs:

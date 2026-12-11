@@ -21,7 +21,7 @@ from .darwin_registration import (
     CARRIER_DISPATCH_WITNESS, CARRIER_METHOD_DIAGNOSTIC,
     LATE_REGISTRATION_IMPORTS, LATE_REGISTRATION_WITNESS,
     MANAGED_LAYOUT_IMPORTS, MANAGED_LAYOUT_SOURCES, MANAGED_LAYOUT_WITNESS,
-    NATIVE, PORTABLE_HEADERS, PORTABLE_SERVICES, RUNTIME, RUNTIME_HEADER,
+    LIBCXX_FIELDS, NATIVE, PORTABLE_HEADERS, PORTABLE_SERVICES, RUNTIME, RUNTIME_HEADER,
     TYPED_ERROR_IMPORTS, TYPED_ERROR_SOURCES, TYPED_ERROR_WITNESS,
     TYPED_METHOD_IMPORTS, TYPED_METHOD_SOURCES, TYPED_METHOD_WITNESS,
     file_digest, load_profile, verify_fixed_layout_dwarf, verify_int_method_ir,
@@ -312,8 +312,7 @@ def compiler_producer(root: Path, report: dict, first: dict, labels: dict) -> No
             inputs['target'] != profile['target'] or inputs['xcode'] != apple['developer_tools_version'] or
             any(inputs[key] != host[key] for key in row_fields) or inputs['apple_tools'] != apple['sha256'] or
             inputs['bootstrap_tools'] != {key: value['sha256'] for key, value in first['llvm_identity']['tools'].items()} or
-            inputs['libcxx'] != {key: cxx[key] for key in ('header_config_sha256', 'header_tree_sha256',
-                                'library_stub_sha256', 'apple_clang_sha256', 'reported_version')} or
+            inputs['libcxx'] != {key: cxx[key] for key in LIBCXX_FIELDS} or
             any(inputs[key] != compiler[key] for key in compiler_fields) or
             compiler['base_build_id'] != base['build_id'] or compiler['patch_digest'] != patch_digest or
             compiler['configuration_sha256'] != configuration_sha256 or

@@ -7,7 +7,9 @@ import shutil
 import tempfile
 
 from .darwin_bootstrap import ROOT, verify_macho
-from .darwin_registration import NATIVE, PORTABLE_HEADERS, PORTABLE_SERVICES, xcode_cxx_headers
+from .darwin_registration import (
+    LIBCXX_DIGESTS, LIBCXX_FIELDS, NATIVE, PORTABLE_HEADERS, PORTABLE_SERVICES, libcxx_header_tree, xcode_cxx_headers,
+)
 from .package import _file_hash
 from .sdk_example import dependencies
 
@@ -46,9 +48,9 @@ def manifest_files(data: dict) -> set[str]:
         raise ValueError('unexpected Darwin collections/text payload descriptor')
     libcxx = data.get('compiler_host_libcxx', {})
     if (not isinstance(libcxx, dict) or
-            set(libcxx) != {'header_config_sha256', 'library_stub_sha256', 'reported_version'} or
+            set(libcxx) != set(LIBCXX_FIELDS) or
             any(not isinstance(libcxx[key], str) or not re.fullmatch('[a-f0-9]{64}', libcxx[key])
-                for key in ('header_config_sha256', 'library_stub_sha256')) or
+                for key in LIBCXX_DIGESTS) or
             not isinstance(libcxx['reported_version'], str) or
             not re.fullmatch(r'Xcode libc\+\+ [0-9]+', libcxx['reported_version'])):
         raise ValueError('Darwin collections/text payload lacks the admitted Xcode libc++ identity')
@@ -143,7 +145,9 @@ def _installed_cxx(data: dict, host: dict, commands: list) -> list[str]:
          '/dev/null', '-o', '/dev/null', commands=commands)
     headers = xcode_cxx_headers(commands[-1]['stderr'], developer)
     expected = data['compiler_host_libcxx']
-    if (_file_hash(headers / '__config') != expected['header_config_sha256'] or
+    if (_file_hash(apple) != expected['apple_clang_sha256'] or
+            libcxx_header_tree(headers, developer) != expected['header_tree_sha256'] or
+            _file_hash(headers / '__config') != expected['header_config_sha256'] or
             _file_hash(sdk / 'usr/lib/libc++.tbd') != expected['library_stub_sha256']):
         raise ValueError('relocated collections/text consumer has a different Xcode libc++ identity')
     return ['-stdlib=libc++', '-nostdinc++', '-isystem', str(headers)]
