@@ -97,7 +97,7 @@ diff --git a/clang/lib/Parse/ParseObjc.cpp b/clang/lib/Parse/ParseObjc.cpp
 index 265e88a..0ef440b 100644
 --- a/clang/lib/Parse/ParseObjc.cpp
 +++ b/clang/lib/Parse/ParseObjc.cpp
-@@ -65,6 +65,49 @@ Parser::ParseObjCAtDirectives(ParsedAttributes &DeclAttrs,
+@@ -65,6 +65,53 @@ Parser::ParseObjCAtDirectives(ParsedAttributes &DeclAttrs,
      return nullptr;
    }
  
@@ -128,10 +128,14 @@ index 265e88a..0ef440b 100644
 +      Name += Tok.getIdentifierInfo()->getName();
 +      ConsumeToken();
 +    } while (TryConsumeToken(tok::period));
-+    if (ExpectAndConsume(tok::semi, diag::err_module_expected_semi))
++    if (Tok.isNot(tok::semi)) {
++      ExpectAndConsume(tok::semi, diag::err_module_expected_semi);
 +      return nullptr;
-+    if (SourceLocation Previous = PP.recordObjC3PackageDeclaration(AtLoc);
-+        Previous.isValid()) {
++    }
++    // Consuming ';' can lex the next @import and invoke the module loader.
++    SourceLocation Previous = PP.recordObjC3PackageDeclaration(AtLoc);
++    ConsumeToken();
++    if (Previous.isValid()) {
 +      Diag(AtLoc, diag::err_objc3_module_duplicate);
 +      Diag(Previous, diag::note_objc3_module_previous_declaration);
 +      return nullptr;
@@ -232,13 +236,15 @@ new file mode 100644
 index 0000000..4fd0645
 --- /dev/null
 +++ b/clang/test/ObjC3/Parser/package-module-self-import.m
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,8 @@
 +// RUN: %clang_cc1 -fsyntax-only -fobjc-version=3 -fmodule-name=Example.Parser -verify %s
 +// RUN: %clang_cc1 -fsyntax-only -x objective-c++ -std=c++20 -fobjc-version=3 -fmodules -fmodule-name=Example.Parser -verify %s
 +
 +@module Example.Parser;
 +@import Example.Parser; // expected-error {{a package module cannot import itself ('Example.Parser')}}
 +int retained_after_self_import(void);
++@import Example.Parser; // expected-error {{a package module cannot import itself ('Example.Parser')}}
++int retained_after_second_import(void);
 diff --git a/clang/test/ObjC3/Parser/package-module.m b/clang/test/ObjC3/Parser/package-module.m
 new file mode 100644
 index 0000000..787abd3
