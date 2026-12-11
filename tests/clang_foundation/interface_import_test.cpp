@@ -70,11 +70,14 @@ void TestProviderReplayOmitsClientPCH() {
   InterfaceImportTarget target;
   const auto args = BuildInterfaceASTArguments(
       {"-include-pch", "client with spaces.pch", "-Xclang", "-include-pch",
-       "-Xclang", "forwarded.pch", "-isystem", "owned headers", "-DABI_VERSION=42"},
+       "-Xclang", "forwarded.pch", "-isystem", "owned headers", "-DABI_VERSION=42",
+       "-Xclang", "-fno-spell-checking"},
       "objective-c++", "c++20", target);
+  // The driver renders joined macro definitions as separate arguments.
   const std::vector<std::string> expected = {
       "-fsyntax-only", "-x", "objective-c++", "-std=c++20",
-      "-isystem", "owned headers", "-DABI_VERSION=42"};
+      "-isystem", "owned headers", "-D", "ABI_VERSION=42",
+      "-Xclang", "-fno-spell-checking"};
   assert(args == expected);
 }
 
