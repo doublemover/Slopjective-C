@@ -20,6 +20,8 @@ import sys
 import time
 
 from .binary_packages import digest, disjoint, write_json
+from .compiler_instrumentation import archive_members, archive_owners
+from .implementation_analysis import dependencies as ninja_dependencies, dependency_query, inventory
 from .linux_host import native_linux_host
 from .sanitizer_policy import strict_environment
 
@@ -92,6 +94,69 @@ def _installed_header_isolation(compiler_root: Path) -> tuple[list[str], list[Pa
     return ['-nostdinc'], [config.resolve(strict=True)]
 
 
+def _canonical_runtime_target(build: Path, source: Path):
+    reply = build / '.cmake/api/v1/reply'
+    indexes = list(reply.glob('index-*.json'))
+    if len(indexes) != 1:
+        raise ValueError('runtime File API reply is not from one fresh configuration')
+    index = json.loads(indexes[0].read_text())
+    cmake_files_path = reply / index['reply']['cmakeFiles-v1']['jsonFile']
+    cmake_files = json.loads(cmake_files_path.read_text())
+    if cmake_files['paths'] != {'source': str(source), 'build': str(build)}:
+        raise ValueError('runtime File API configuration belongs to another build')
+    configuration_inputs = {(source / row['path']).resolve(strict=True) for row in cmake_files['inputs']}
+    codemodel_path = reply / index['reply']['codemodel-v2']['jsonFile']
+    codemodel = json.loads(codemodel_path.read_text())
+    configuration, = codemodel['configurations']
+    target_entry, = (entry for entry in configuration['targets'] if entry['name'] == 'objc3_runtime_services')
+    target_path = reply / target_entry['jsonFile']
+    target = json.loads(target_path.read_text())
+    archive = build / 'libobjc3_runtime_services.a'
+    if target['type'] != 'STATIC_LIBRARY' or [build / row['path'] for row in target['artifacts']] != [archive]:
+        raise ValueError('runtime File API does not own the expected static archive')
+    units = [(source / row['path']).resolve(strict=True) for row in target['sources']
+             if 'compileGroupIndex' in row]
+    if not units or len(units) != len(set(units)) or any(not unit.is_relative_to(source) for unit in units):
+        raise ValueError('runtime File API does not identify unique owned translation units')
+    return archive, units, configuration_inputs, [*indexes, cmake_files_path, codemodel_path, target_path]
+
+
+def _verify_compile_flags(record: dict, compiler: Path, resource: Path, sanitizer: str, optimization: str):
+    argv = record['arguments']
+    response_arguments = [arg for response in record['response_files']
+                          for arg in shlex.split(Path(response).read_text())]
+    flags = [*argv[1:], *response_arguments]
+    resource_dirs = [flags[index+1] for index, flag in enumerate(flags) if flag == '-resource-dir']
+    optimizations = [arg[1:] for arg in flags if re.fullmatch(r'-O(?:[0-9]+|[szg]|fast)?', arg)]
+    if (Path(argv[0]).resolve(strict=True) != compiler or record['build_launcher'] or
+            resource_dirs != [str(resource)] or optimizations != [optimization] or
+            [arg for arg in flags if arg.startswith('-fsanitize=')] != ['-fsanitize='+sanitizer] or
+            not {'-g', '-fno-omit-frame-pointer', '-fno-sanitize-recover=undefined'}.issubset(flags) or
+            any(arg.startswith(('-fno-sanitize=', '-fsanitize-recover', '-fsanitize-ignorelist',
+                                '-fsanitize-blacklist', '-fno-sanitize-ignorelist', '-fomit-frame-pointer',
+                                '-resource-dir=', '-g0')) for arg in flags) or
+            any(arg.startswith('@') for arg in response_arguments)):
+        raise ValueError('owned runtime translation unit lacks its instrumentation/optimization: '+record['file'])
+
+
+def _checked_archive_members(archive: Path, ordered_objects: list[str], evidence: dict) -> dict:
+    members = archive_members(archive)
+    expected = {Path(path).name: evidence[path] for path in ordered_objects}
+    if len(expected) != len(ordered_objects) or [row['name'] for row in members] != list(expected):
+        raise ValueError('runtime archive differs from the ordered canonical Ninja inputs')
+    for member in members:
+        if member['sha256'] != expected[member['name']]:
+            raise ValueError('runtime archive member differs from its instrumented object: '+member['name'])
+    return expected
+
+
+def _require_unchanged(hashes: dict, description: str):
+    for path, expected in hashes.items():
+        file = Path(path)
+        if not file.is_file() or digest(file) != expected:
+            raise ValueError(f'runtime instrumentation {description} changed: {path}')
+
+
 class RuntimeProfiles:
     """One immutable set per qualification; each configuration has its own tree."""
     def __init__(self, repo: Path, compiler_root: Path, resource: Path, output: Path, *, jobs=2):
@@ -158,9 +223,8 @@ class RuntimeProfiles:
             if digest(profile.receipt) != profile.receipt_sha256:
                 raise ValueError('runtime instrumentation receipt changed')
             report = json.loads(profile.receipt.read_text())
-            if digest(profile.archive) != report['archive_sha256'] or any(
-                    digest(Path(path)) != value for path, value in report['inputs'].items()):
-                raise ValueError('runtime instrumentation inputs or artifact changed')
+            _require_unchanged(report['inputs'], 'inputs')
+            _require_unchanged(report['build_evidence'], 'build evidence')
             return profile
         dependency = self._dependency(sanitizer, objc_runtime)
         output = self.output / (sanitizer.replace(',', '-')+'-'+optimization)
@@ -169,10 +233,13 @@ class RuntimeProfiles:
         query = build / '.cmake/api/v1/query'
         query.mkdir(parents=True)
         (query / 'codemodel-v2').touch()
+        (query / 'cmakeFiles-v1').touch()
         source = self.repo / 'native/objc3c/src/runtime'
         inputs = [path for path in source.rglob('*') if path.is_file() and
                   (path.suffix in ('.cpp', '.h', '.hpp', '.mm') or path.name == 'CMakeLists.txt')]
         inputs += [Path(__file__), *self.tools.values()]
+        inputs += [Path(function.__code__.co_filename).resolve(strict=True)
+                   for function in (archive_owners, inventory, strict_environment)]
         header_flags, header_inputs = _installed_header_isolation(self.compiler_root)
         inputs += header_inputs
         lock = self.repo / 'out/.objc3-gnustep-instrumentation.lock'
@@ -189,7 +256,7 @@ class RuntimeProfiles:
             dependency_evidence['original_build_receipt'] = str(original_receipt)
             dependency_evidence['build_receipt'] = str(snapshot)
         inputs += [dependency, snapshot]
-        report = {'schema': 'objc3c.owned-runtime-instrumentation.v1', 'status': 'running',
+        report = {'schema': 'objc3c.owned-runtime-instrumentation.v2', 'status': 'running',
                   'subject': 'owned-services-and-native-runtime-dependency', 'sanitizer': sanitizer,
                   'optimization': optimization, 'compiler_implementation_instrumented': False,
                   'inputs': {str(path): digest(path) for path in inputs},
@@ -219,62 +286,63 @@ class RuntimeProfiles:
                 '-DBUILD_TESTING=OFF', '-DCMAKE_BUILD_TYPE=RelWithDebInfo',
                 '-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',
                 '-DCMAKE_MAKE_PROGRAM='+str(self.tools['ninja']),
+                '-DCMAKE_AR='+str(self.tools['ar']),
                 '-DCMAKE_CXX_COMPILER='+str(self.tools['compiler']),
                 '-DCMAKE_CXX_COMPILER_ARG1=--driver-mode=g++', '-DCMAKE_CXX_FLAGS='+flags])
+            archive, units, configuration_inputs, file_api = _canonical_runtime_target(build, source)
+            report['inputs'].update({str(path): digest(path) for path in sorted(configuration_inputs)
+                                     if str(path) not in report['inputs']})
+            database = build / 'compile_commands.json'
+            evidence = {str(path): digest(path) for path in
+                        [*file_api, database, build / 'build.ninja', build / 'CMakeFiles/rules.ninja']}
             run('build', [self.tools['cmake'], '--build', build, '--target',
                           'objc3_runtime_services', '--parallel', str(self.jobs)])
-            reply = build / '.cmake/api/v1/reply'
-            indexes = list(reply.glob('index-*.json'))
-            if len(indexes) != 1:
-                raise ValueError('runtime File API reply is not from one fresh configuration')
-            index = json.loads(indexes[0].read_text())
-            codemodel = json.loads((reply / index['reply']['codemodel-v2']['jsonFile']).read_text())
-            configuration, = codemodel['configurations']
-            target_entry, = [target for target in configuration['targets'] if target['name'] == 'objc3_runtime_services']
-            target = json.loads((reply / target_entry['jsonFile']).read_text())
-            owned = {(source / item['path']).resolve(strict=True) for item in target['sources']
-                     if 'compileGroupIndex' in item}
-            commands = json.loads((build / 'compile_commands.json').read_text())
-            if not owned or {Path(command['file']).resolve(strict=True) for command in commands} != owned:
+            rows = json.loads(database.read_text())
+            if (len(rows) != len(units) or {Path(row['file']).resolve(strict=True) for row in rows} != set(units)
+                    or any(Path(row['directory']).resolve(strict=True) != build for row in rows)):
                 raise ValueError('runtime compile commands omit or add canonical target sources')
-            for command in commands:
-                argv = command.get('arguments') or shlex.split(command['command'])
-                effective_optimization = [arg[1:] for arg in argv if re.fullmatch(r'-O(?:[0-3szg]|fast)', arg)]
-                if ('-fsanitize='+sanitizer not in argv or effective_optimization != [optimization] or
-                        any(arg.startswith('-fno-sanitize=') for arg in argv)):
-                    raise ValueError('owned runtime translation unit lacks its instrumentation/optimization')
-                object_path = Path(command['directory']) / (command.get('output') or argv[argv.index('-o')+1])
+            ninja = self.tools['ninja']
+            ordered_objects = archive_owners(build, [archive], ninja, run=run)[str(archive)]
+            graph = run('object-commands', [ninja, '-C', build, '-t', 'commands', '-s',
+                *(Path(path).relative_to(build) for path in ordered_objects)])
+            records = {row['output']: row for row in inventory(database, graph, units)}
+            if records.keys() != set(ordered_objects):
+                raise ValueError('runtime Ninja archive inputs differ from verified compilation outputs')
+            deps = ninja_dependencies(run('object-dependencies', dependency_query(ninja, build, ordered_objects)),
+                                      build=build)
+            if deps.keys() != records.keys() or any(row['file'] not in deps[path] for path, row in records.items()):
+                raise ValueError('runtime dependency records omit a canonical translation unit')
+            header_inputs = {path for dependencies in deps.values() for path in dependencies}
+            report['inputs'].update({path: digest(Path(path)) for path in sorted(header_inputs)
+                                     if path not in report['inputs']})
+            evidence[str(build / '.ninja_deps')] = digest(build / '.ninja_deps')
+            prefix = '__tsan_' if sanitizer == 'thread' else '__asan_'
+            required_prefixes = (prefix, '__ubsan_') if sanitizer == 'address,undefined' else (prefix,)
+            for path in ordered_objects:
+                record = records[path]
+                _verify_compile_flags(record, self.tools['compiler'], self.resource, sanitizer, optimization)
+                evidence.update(record['response_files'])
+                evidence[path] = digest(Path(path))
                 symbols = run('object-'+str(len(report['objects']))+'-symbols',
-                              [self.tools['nm'], '--undefined-only', object_path])
-                prefix = '__tsan_' if sanitizer == 'thread' else '__asan_'
-                if prefix not in symbols or (sanitizer == 'address,undefined' and '__ubsan_' not in symbols):
-                    raise ValueError('owned object has no requested instrumentation symbols: '+command['file'])
-                report['objects'].append({'source': command['file'], 'object': str(object_path),
-                    'argv': argv, 'sha256': digest(object_path),
-                    'instrumentation_symbols': sorted({line.split()[-1] for line in symbols.splitlines() if prefix in line or '__ubsan_' in line})})
-            archive = build / 'libobjc3_runtime_services.a'
-            members = run('archive-members', [self.tools['ar'], 't', archive]).splitlines()
-            expected_members = {Path(obj['object']).name: obj['sha256'] for obj in report['objects']}
-            if (len(members) != len(owned) or len(set(members)) != len(members) or
-                    set(members) != set(expected_members)):
-                raise ValueError('runtime archive does not contain exactly the canonical owned objects')
-            for member, expected in expected_members.items():
-                command = [self.tools['ar'], 'p', archive, member]
-                started = time.monotonic()
-                extracted = subprocess.run(command, env=self.environment, stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE)
-                actual = hashlib.sha256(extracted.stdout).hexdigest()
-                report['commands'].append({'name': 'verify-member-'+member, 'argv': list(map(str, command)),
-                    'exit_code': extracted.returncode, 'elapsed_seconds': round(time.monotonic()-started, 6),
-                    'stdout_sha256': actual, 'stderr_sha256': hashlib.sha256(extracted.stderr).hexdigest()})
-                if extracted.returncode or actual != expected:
-                    raise ValueError('runtime archive member differs from its instrumented object: '+member)
-            report['archive_members'] = expected_members
-            if any(digest(Path(path)) != value for path, value in report['inputs'].items()):
-                raise ValueError('runtime instrumentation inputs changed during build')
-            report.update(status='PASS', archive=str(archive), archive_sha256=digest(archive),
-                compile_commands_sha256=digest(build / 'compile_commands.json'),
-                canonical_target_sha256=digest(reply / target_entry['jsonFile']),
+                              [self.tools['nm'], '--undefined-only', path])
+                names = {line.split()[-1] for line in symbols.splitlines() if line.strip()}
+                if not all(any(name.startswith(required) for name in names) for required in required_prefixes):
+                    raise ValueError('owned object has no requested instrumentation symbols: '+record['file'])
+                report['objects'].append({'source': record['file'], 'object': path,
+                    'argv': record['arguments'], 'sha256': evidence[path], 'dependencies': deps[path],
+                    'instrumentation_symbols': sorted(name for name in names if name.startswith(required_prefixes))})
+            report['ordered_archive_inputs'] = ordered_objects
+            evidence[str(archive)] = digest(archive)
+            report['archive_members'] = _checked_archive_members(archive, ordered_objects, evidence)
+            readiness = run('verify-current-graph', [ninja, '-C', build, '-n', 'objc3_runtime_services'])
+            if 'ninja: no work to do.' not in readiness:
+                raise ValueError('runtime Ninja graph has outstanding work after qualification')
+            evidence.update({row['log']: row['log_sha256'] for row in report['commands']})
+            _require_unchanged(report['inputs'], 'inputs during build')
+            _require_unchanged(evidence, 'build evidence during qualification')
+            report.update(status='PASS', archive=str(archive), archive_sha256=evidence[str(archive)],
+                build_evidence=evidence, compile_commands_sha256=evidence[str(database)],
+                canonical_target_sha256=evidence[str(file_api[-1])],
                 coverage_boundary='Every canonical services object is instrumented. Executed paths are established by the consuming witnesses, not by this build receipt.')
         except BaseException as error:
             report.update(status='FAIL', error=str(error))

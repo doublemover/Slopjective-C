@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -336,9 +337,7 @@ void next_completion_order_and_type_reservation() {
   pending(first.native_handle());
   pending(second.native_handle());
   complete_value(tasks[1], 20);
-  objc3_task_t *polled = nullptr;
-  assert(objc3_task_group_next(group.native_handle(), &polled) == OBJC3_SERVICE_NOT_READY);
-  assert(!polled); // A poll cannot steal an async waiter's reserved task.
+  assert(!group.try_next<int>()); // A poll cannot steal a queued reservation.
   complete_value(tasks[0], 10);
   pump(destination);
   bool mismatch = false;
@@ -362,6 +361,68 @@ void next_completion_order_and_type_reservation() {
   assert(!drained.result());
   group.wait();
   for (auto *task : tasks) objc3_task_release(task);
+  objc3_executor_release(destination);
+}
+
+void typed_poll_preserves_completion_order_and_ownership() {
+  auto *destination = executor();
+  auto group = objc3::task_group_handle::create();
+  HeldFrame int_frame, unsigned_frame;
+  auto *integer = start_held(destination, int_frame,
+                            objc3::task_detail::result_type<int>());
+  auto *natural = start_held(destination, unsigned_frame,
+                            objc3::task_detail::result_type<unsigned>());
+  assert(objc3_task_group_add(group.native_handle(), integer) == OBJC3_SERVICE_OK);
+  assert(objc3_task_group_add(group.native_handle(), natural) == OBJC3_SERVICE_OK);
+  assert(!group.try_next<int>());
+  complete_value(natural, 7u);
+  complete_value(integer, 42);
+
+  auto invalid_type = *objc3::task_detail::result_type<unsigned>();
+  ++invalid_type.version;
+  auto *output = integer;
+  assert(objc3_task_group_next_typed(group.native_handle(), &invalid_type,
+                                    &output) == OBJC3_SERVICE_UNSUPPORTED_VERSION);
+  assert(!output);
+  bool mismatch = false;
+  try { (void)group.try_next<int>(); }
+  catch (const objc3::service_failure &failure) {
+    mismatch = failure.status() == OBJC3_SERVICE_TYPE_MISMATCH;
+  }
+  assert(mismatch); // The later int cannot overtake the earlier unsigned.
+  auto first = group.try_next<unsigned>();
+  assert(first && first->native_handle() == natural);
+  group.close();
+  auto second = next_task<int>(group).start(destination);
+  pump(destination);
+  assert(second.result().native_handle() == integer && second.result().result() == 42);
+  auto drained = group.try_next<int>();
+  assert(drained && !*drained);
+  group.wait();
+  group = {};
+  objc3_task_release(natural);
+  objc3_task_release(integer);
+  assert(first->result() == 7u);
+  objc3_executor_release(destination);
+}
+
+void concurrent_typed_poll_selects_one_owner() {
+  auto *destination = executor();
+  auto child = value().start(destination);
+  pump(destination);
+  for (unsigned iteration = 0; iteration != 32; ++iteration) {
+    auto group = objc3::task_group_handle::create();
+    group.add(child);
+    group.close();
+    std::optional<objc3::task_handle<>> first, second;
+    std::thread a([group, &first] { first = group.try_next(); });
+    std::thread b([group, &second] { second = group.try_next(); });
+    a.join();
+    b.join();
+    assert(first && second && (static_cast<bool>(*first) != static_cast<bool>(*second)));
+    assert((*first ? *first : *second).native_handle() == child.native_handle());
+    group.wait();
+  }
   objc3_executor_release(destination);
 }
 
@@ -547,20 +608,27 @@ void next_explicit_group_cancellation() {
   objc3_task_t *polled = nullptr;
   assert(objc3_task_group_next(nested.native_handle(), &polled) == OBJC3_SERVICE_CANCELLED);
   assert(!polled && objc3_task_is_cancel_requested(child));
+  bool cancelled = false;
+  try { (void)nested.try_next<int>(); }
+  catch (const objc3::task_cancelled &) { cancelled = true; }
+  assert(cancelled);
   assert(!objc3_task_is_cancel_requested(raw));
   pump(destination);
   assert(raw_frame.resumes == 2 && raw_frame.destroyed == 1 && !raw_frame.result);
   assert(raw_frame.status == OBJC3_SERVICE_CANCELLED);
-  bool cancelled = false;
+  cancelled = false;
   try { (void)cpp.result(); }
   catch (const objc3::task_cancelled &) { cancelled = true; }
   assert(cancelled);
   pending(child);
 
   complete(child, OBJC3_COMPLETION_CANCELLED);
-  assert(objc3_task_group_next(nested.native_handle(), &polled) == OBJC3_SERVICE_OK);
-  assert(polled == child);
-  objc3_task_release(polled);
+  auto ready = nested.try_next<int>();
+  assert(ready && ready->native_handle() == child);
+  cancelled = false;
+  try { (void)ready->result(); }
+  catch (const objc3::task_cancelled &) { cancelled = true; }
+  assert(cancelled);
   assert(objc3_task_group_next(nested.native_handle(), &polled) == OBJC3_SERVICE_CANCELLED);
   assert(!polled);
   group.wait();
@@ -623,6 +691,7 @@ void next_worker_registration_races() {
 void next_failed_and_cancelled_results() {
   auto *destination = executor();
   auto group = objc3::task_group_handle::create();
+  auto polling_group = objc3::task_group_handle::create();
   HeldFrame failed_frame, cancelled_frame;
   auto *failed = start_held(destination, failed_frame,
                             objc3::task_detail::result_type<int>());
@@ -630,6 +699,8 @@ void next_failed_and_cancelled_results() {
                                objc3::task_detail::result_type<int>());
   assert(objc3_task_group_add(group.native_handle(), failed) == OBJC3_SERVICE_OK);
   assert(objc3_task_group_add(group.native_handle(), cancelled) == OBJC3_SERVICE_OK);
+  assert(objc3_task_group_add(polling_group.native_handle(), failed) == OBJC3_SERVICE_OK);
+  polling_group.close();
   group.close();
   auto first = next_task<int>(group).start(destination);
   pump(destination);
@@ -654,6 +725,14 @@ void next_failed_and_cancelled_results() {
     caught = *static_cast<const int *>(objc3_error_payload(failure.native_handle())) == 73;
   }
   assert(caught);
+  auto polled = polling_group.try_next<int>();
+  assert(polled && polled->native_handle() == failed);
+  caught = false;
+  try { (void)polled->result(); }
+  catch (const objc3::task_error &failure) {
+    caught = failure.native_handle() == error;
+  }
+  assert(caught);
   auto second = next_task<int>(group).start(destination);
   pump(destination);
   auto cancelled_result = second.result();
@@ -662,6 +741,7 @@ void next_failed_and_cancelled_results() {
   catch (const objc3::task_cancelled &) { caught = true; }
   assert(caught && cancelled_result.native_handle() == cancelled);
   group.wait();
+  polling_group.wait();
   objc3_task_release(failed);
   objc3_task_release(cancelled);
   objc3_executor_release(destination);
@@ -1626,6 +1706,8 @@ int main() {
   actor_destination_and_dispatch_failure();
   worker_registration_races();
   next_completion_order_and_type_reservation();
+  typed_poll_preserves_completion_order_and_ownership();
+  concurrent_typed_poll_selects_one_owner();
   next_cancellation_ownership();
   next_dispatch_failure_cleanup();
   next_c_slots_and_descriptor_copy();

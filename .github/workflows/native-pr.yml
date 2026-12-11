@@ -70,7 +70,7 @@ jobs:
         run: |
           if ! git cat-file -e "$PR_BASE:docs/releases/preview-manifest.json"; then
             if [[ "$INSTALL_WITNESS" == true ]]; then
-              echo 'Package changes require the base revision to identify a published archive.' >&2
+              echo 'Installer compatibility checks require the base revision to identify a published archive.' >&2
               exit 1
             fi
             echo 'No published foundation is recorded at the base revision. Build current source.'
@@ -84,7 +84,7 @@ jobs:
         if: steps.preview-manifest.outputs.path != ''
         with:
           manifest: ${{ steps.preview-manifest.outputs.path }}
-      - name: Install the exact base SDK and execute the selected relocation witness
+      - name: Install the exact base SDK and check published archive compatibility when selected
         if: steps.preview-manifest.outputs.path != ''
         shell: bash
         env:
@@ -102,7 +102,7 @@ jobs:
             --archive-cache "$PREVIEW_CACHE" \
             "${witness[@]}" > out/native-pr/preview-install.json
           unlink "$PREVIEW_ARCHIVE"
-      - name: Execute the native source suites and implementation analysis
+      - name: Execute the native source suites, selected installed consumers, and implementation analysis
         id: run
         shell: bash
         run: |

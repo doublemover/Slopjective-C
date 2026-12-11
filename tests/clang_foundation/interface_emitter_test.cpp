@@ -1384,12 +1384,25 @@ void TestResourceKeyPathReplay() {
         explicit PublishedPathUnion(int);PublishedPathUnion(const PublishedPathUnion &);
         PublishedPathUnion(PublishedPathUnion &&) noexcept;~PublishedPathUnion() noexcept;
       };
+      @protocol Error @end
       __attribute__((objc_root_class)) @interface PublishedResourcePath
       @property(nonatomic) PublishedPathOwner owner;
       @property(nonatomic) PublishedPathPair pair;
+      @property(nonatomic) PublishedPathPair checkedPair;
+      - (PublishedPathPair)checkedPair __objc3_throws(id<Error>);
+      - (void)setCheckedPair:(PublishedPathPair)value __objc3_throws(id<Error>);
       @property(nonatomic) PublishedPathUnion active;
       @property(nonatomic,strong) PublishedResourcePath *_Nullable next;
       @end
+      inline void published_checked_resource_write(PublishedResourcePath *_Nonnull root, int value)
+          __objc3_throws(id<Error>) {
+        auto path = @keypath(PublishedResourcePath, next.checkedPair.first.value);
+        __objc3_try(KeyPathSet(path, root, value));
+      }
+      inline int published_checked_resource_read(PublishedResourcePath *_Nonnull root)
+          __objc3_throws(id<Error>) {
+        return __objc3_try(KeyPathGet(@keypath(PublishedResourcePath, checkedPair.first.value), root));
+      }
       inline int published_resource_plain() {return 0;}
       KeyPath<PublishedResourcePath *,PublishedPathUnion> published_union_signature();
       inline PublishedPathUnion published_union_get(PublishedResourcePath *_Nonnull root) {
@@ -1410,8 +1423,9 @@ void TestResourceKeyPathReplay() {
     auto emit=[&](const std::string &text,const char *name) {
       auto ast=parse(text,name);assert(ast && !ast->getDiagnostics().hasErrorOccurred());
       auto emitted=EmitSemanticInterface(ast->getASTContext(),"fixture.resource_paths","test",{},{},{},
-          {"published_path_close","PublishedPathHandle","PublishedPathOwner","PublishedPathPair","PublishedPathUnion","PublishedResourcePath",
-           "published_union_signature","published_union_get","published_resource_signature","published_resource_get","published_resource_set","published_resource_field"});
+          {"published_path_close","PublishedPathHandle","PublishedPathOwner","PublishedPathPair","PublishedPathUnion","Error","PublishedResourcePath",
+           "published_union_signature","published_union_get","published_resource_signature","published_resource_get","published_resource_set","published_resource_field",
+           "published_checked_resource_write","published_checked_resource_read"});
       for(const auto &d:emitted.diagnostics)std::fprintf(stderr,"%s: %s (%s)\n",d.code.c_str(),d.message.c_str(),d.subject.c_str());
       assert(emitted.success);return emitted;
     };
@@ -1427,15 +1441,37 @@ void TestResourceKeyPathReplay() {
     auto rejected=DecodeSemanticInterfaceSidecar(first.sidecar_json,first.source_bytes,older);assert(!rejected);llvm::consumeError(rejected.takeError());
     auto missing=*decoded;std::erase(missing.required_semantics,kResourceKeyPathValueSemantic);
     auto invalid=EncodeSemanticInterfaceSidecar(missing,supported);assert(!invalid);llvm::consumeError(invalid.takeError());
+    assert(llvm::is_contained(decoded->required_semantics, std::string(kCheckedKeyPathAccessSemantic)));
+    auto before_checked = supported;
+    std::erase(before_checked, llvm::StringRef(kCheckedKeyPathAccessSemantic));
+    auto mixed_reader = DecodeSemanticInterfaceSidecar(
+        first.sidecar_json, first.source_bytes, before_checked);
+    assert(!mixed_reader);
+    assert(llvm::StringRef(llvm::toString(mixed_reader.takeError()))
+               .contains(kCheckedKeyPathAccessSemantic));
+    auto missing_checked = *decoded;
+    std::erase(missing_checked.required_semantics, kCheckedKeyPathAccessSemantic);
+    auto invalid_checked = EncodeSemanticInterfaceSidecar(missing_checked, supported);
+    assert(!invalid_checked);
+    llvm::consumeError(invalid_checked.takeError());
     auto selected=parse(source,"resource-path-selected.mm");assert(selected && !selected->getDiagnostics().hasErrorOccurred());
-    for(const std::string &name:{"published_union_signature","published_union_get","published_resource_signature","published_resource_field","published_resource_plain"}) {
+    for(const std::string &name:{"published_union_signature","published_union_get","published_resource_signature","published_resource_field","published_resource_plain","published_checked_resource_write","published_checked_resource_read"}) {
       auto subset=EmitSemanticInterface(selected->getASTContext(),"fixture.resource_paths","test",{},{},{},
-          {"published_path_close","PublishedPathHandle","PublishedPathOwner","PublishedPathPair","PublishedPathUnion","PublishedResourcePath",name});
+          {"published_path_close","PublishedPathHandle","PublishedPathOwner","PublishedPathPair","PublishedPathUnion","Error","PublishedResourcePath",name});
       for(const auto &d:subset.diagnostics)std::fprintf(stderr,"subset %s %s: %s (%s)\n",name.c_str(),d.code.c_str(),d.message.c_str(),d.subject.c_str());
       assert(subset.success);
       auto read=DecodeSemanticInterfaceSidecar(subset.sidecar_json,subset.source_bytes,supported);assert(read);
       const bool required=name!="published_resource_plain";
       assert(llvm::is_contained(read->required_semantics,std::string(kResourceKeyPathValueSemantic))==required);
+      const bool checked = llvm::StringRef(name).starts_with("published_checked_resource_");
+      assert(llvm::is_contained(read->required_semantics, std::string(kCheckedKeyPathAccessSemantic)) == checked);
+      if (!checked) {
+        auto invented = *read;
+        invented.required_semantics.push_back(kCheckedKeyPathAccessSemantic);
+        auto invalid = EncodeSemanticInterfaceSidecar(invented, supported);
+        assert(!invalid);
+        llvm::consumeError(invalid.takeError());
+      }
       if(!required) {
         read->required_semantics.push_back(kResourceKeyPathValueSemantic);
         auto invented=EncodeSemanticInterfaceSidecar(*read,supported);assert(!invented);llvm::consumeError(invented.takeError());
@@ -1444,10 +1480,26 @@ void TestResourceKeyPathReplay() {
 
     auto consumer=parse(first.source_bytes+R"(
       int resource_path_consumer(PublishedResourcePath *_Nonnull object) {
-        return published_resource_field(object,41);
+        __objc3_try_force(published_checked_resource_write(object, 41));
+        __objc3_try_force(KeyPathSet(@keypath(PublishedResourcePath, checkedPair.first.value), object, 43));
+        return __objc3_try_force(published_checked_resource_read(object));
       }
     )","resource-path-consumer.mm");
     assert(consumer && !consumer->getDiagnostics().hasErrorOccurred());
+    auto unchecked=parse(first.source_bytes+R"(
+      void unchecked_resource_path(PublishedResourcePath *_Nonnull object) {
+        KeyPathSet(@keypath(PublishedResourcePath, checkedPair.first.value), object, 43);
+      }
+    )","resource-path-unchecked-rejection.mm");
+    assert(unchecked && unchecked->getDiagnostics().hasErrorOccurred());
+    auto mismatched=parse(first.source_bytes+R"(
+      @protocol OtherPathError <Error> @end
+      void mismatched_resource_path(PublishedResourcePath *_Nonnull object)
+          __objc3_throws(id<OtherPathError>) {
+        __objc3_try(KeyPathSet(@keypath(PublishedResourcePath, checkedPair.first.value), object, 43));
+      }
+    )","resource-path-error-type-rejection.mm");
+    assert(mismatched && mismatched->getDiagnostics().hasErrorOccurred());
     auto bad=parse(first.source_bytes+R"(
       PublishedPathHandle raw_resource_consumer(PublishedResourcePath *_Nonnull object) {
         return KeyPathGet(@keypath(PublishedResourcePath,owner.handle),object);

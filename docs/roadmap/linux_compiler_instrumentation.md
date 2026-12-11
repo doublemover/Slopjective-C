@@ -126,10 +126,14 @@ regression witness. Original failed receipts and compressed failing binaries/sou
 snapshots remain retained. All subsequent frontend tests pass.
 
 Dedicated owned-runtime qualification additionally passes ASan/UBSan and TSan at
-O0/O2, with all seventeen canonical service TUs and matching GNUstep dependencies.
-Each project executable's loader graph confirms the selected native dependency.
-Fresh source patch materialization, strict detector controls and standalone lock
-contract CTests pass. This is separate from the compiler implementation profile.
+O0/O2. The runtime receipt takes its current translation-unit inventory from the
+CMake File API and matches each source and flag set to the Ninja command for its
+archive object. Ordered members must match the exact Ninja inputs and their
+instrumented bytes. The receipt records CMake inputs, each object's compiler-read
+dependency list and the retained build evidence. Changes to those inputs or that
+evidence invalidate reuse. Each project executable's loader graph confirms its
+selected GNUstep dependency. Fresh source patch materialization, strict detector
+controls and standalone lock contract CTests pass.
 
 The final qualification evidence interval is approximately **470 seconds**, with
 **191 MB** of receipts/logs; frontend execution accounts for **294 seconds**. The

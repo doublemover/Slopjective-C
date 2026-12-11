@@ -4512,7 +4512,7 @@ diff --git a/clang/lib/Sema/SemaObjC3Propagation.cpp b/clang/lib/Sema/SemaObjC3P
 new file mode 100644
 --- /dev/null
 +++ b/clang/lib/Sema/SemaObjC3Propagation.cpp
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,327 @@
 +//===--- SemaObjC3Propagation.cpp - ObjC3 typed propagation semantics -----===//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 +// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -4524,6 +4524,7 @@ new file mode 100644
 +#include "clang/AST/EvaluatedExprVisitor.h"
 +#include "clang/AST/Expr.h"
 +#include "clang/AST/ObjC3Async.h"
++#include "clang/AST/ObjC3KeyPath.h"
 +#include "clang/Sema/Lookup.h"
 +#include "clang/AST/ExprObjC.h"
 +#include "clang/AST/Stmt.h"
@@ -4631,6 +4632,30 @@ new file mode 100644
 +  ExprResult Resolved=CheckPlaceholderExpr(Operand);
 +  if(Resolved.isInvalid())return ExprError();
 +  Operand=Resolved.get();
++  // The semantic call shares captured operands with the rest of the key-path
++  // application. Check it inside those mappings, including void writes which
++  // have no pseudo-object result expression.
++  if (auto *Pseudo = dyn_cast<PseudoObjectExpr>(Operand->IgnoreParenImpCasts())) {
++    ObjC3KeyPathApplicationInfo Application;
++    if (getObjC3KeyPathApplication(Pseudo, Application) &&
++        Application.Operation < 2) {
++      const unsigned CallIndex = Pseudo->getNumSemanticExprs() - 1;
++      ExprResult Checked = ActOnObjC3TryExpr(
++          Kind, KeywordLoc, LParenLoc, Pseudo->getSemanticExpr(CallIndex),
++          RParenLoc);
++      if (Checked.isInvalid())
++        return ExprError();
++      SmallVector<Expr *, 4> Semantics(Pseudo->semantics());
++      Semantics[CallIndex] = Checked.get();
++      auto *Syntax = ObjC3TryExpr::Create(
++          Context, static_cast<ObjC3TryExpr::Kind>(Kind),
++          Pseudo->getSyntacticForm(), Checked.get()->getType(), KeywordLoc,
++          LParenLoc, RParenLoc);
++      return PseudoObjectExpr::Create(
++          Context, Syntax, Semantics, Checked.get()->getType()->isVoidType()
++                                          ? PseudoObjectExpr::NoResult : CallIndex);
++    }
++  }
 +  // Preserve a property's receiver mappings while placing the checked form
 +  // directly around its getter. A C++ getter's temporary must not bind until
 +  // the error output has confirmed a constructed result.

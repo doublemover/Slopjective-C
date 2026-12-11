@@ -115,9 +115,11 @@ select `annotate("objc3.swift-owned-result:objc3_c_object_release")`. The
 generated Swift owner retains the opaque object before the native pool or
 completion returns, and releases it in `deinit`. Use
 `withBorrowedNativeObject` for temporary native calls. The wrapper calls the
-existing C result and error entry points. The Swift witness tests successful
-retention and release, checked failure and cancellation. The emitter rejects
-an unmanaged pointer given the same annotation.
+existing C result and error entry points. The Swift witness checks retirement
+of a held checked result, a held async result and an immediately discarded
+async result. It also checks native error identity for checked and async
+failures and verifies cancellation. The emitter requires one explicit
+release annotation and rejects nullable objects and unmanaged pointers.
 
 Reports retain compiler versions, targets, resources, loader graphs, input and
 artifact hashes, commands, environments, diagnostics and exact results. The

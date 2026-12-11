@@ -418,6 +418,15 @@ objc3_service_status objc3_task_group_cancel(objc3_task_group_t *group);
  * groups are joined recursively, not flattened here. */
 objc3_service_status objc3_task_group_next(objc3_task_group_t *group,
                                           objc3_task_t **out_task);
+/* Poll the same completion-order stream with an optional canonical result
+ * descriptor. A valid descriptor is compared before consuming the earliest
+ * ready task, including failed and cancelled tasks. TYPE_MISMATCH leaves that
+ * task available and does not skip it. A null descriptor uses untyped polling.
+ * The descriptor is borrowed for this call only. When out_task is supplied,
+ * every result except OK clears it. */
+objc3_service_status objc3_task_group_next_typed(
+    objc3_task_group_t *group, const objc3_async_result_type *expected_type,
+    objc3_task_t **out_task);
 /* join waits for closed groups, terminal tasks, callbacks and frame cleanup.
  * A wait that would block a runtime executor callback or a manual task returns
  * NOT_READY. The caller can pump a manual executor and retry. */

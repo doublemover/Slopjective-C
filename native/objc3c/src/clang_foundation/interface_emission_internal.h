@@ -233,6 +233,7 @@ bool HasDeclarationCheckedCppMessage(const clang::NamedDecl *declaration);
 bool HasDeclarationCppCarrierComposition(const clang::NamedDecl *declaration);
 bool HasDeclarationCppCarrierCall(const clang::NamedDecl *declaration);
 bool HasDeclarationResourceKeyPathValue(const clang::NamedDecl *declaration);
+bool HasDeclarationCheckedKeyPathAccess(const clang::NamedDecl *declaration);
 bool HasDeclarationNullableKeyPathWrite(const clang::NamedDecl *declaration);
 bool HasDeclarationCheckedKeyPathRead(const clang::NamedDecl *declaration);
 bool HasDeclarationDependentKeyPathLiteral(const clang::NamedDecl *declaration);
@@ -397,6 +398,7 @@ bool IsTopLevel(const clang::NamedDecl *declaration);
 bool IsWithinFactoryResult(const clang::TagDecl *tag,const clang::TagDecl *result);
 
 clang::Expr *KeyPathSubscriptSyntax(clang::PseudoObjectExpr *expression);
+clang::Expr *CheckedKeyPathApplicationSyntax(clang::PseudoObjectExpr *expression);
 
 std::string NamespaceAttributeText(const clang::Attr *attribute,
                                   const clang::ASTContext &context);

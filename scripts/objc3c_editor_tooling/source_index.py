@@ -241,8 +241,11 @@ def _reference_records(
 
 def _import_records(source_path: str, source_text: str) -> list[dict[str, Any]]:
     offsets = _line_start_offsets(source_text)
+    skipped = _skip_mask(source_text)
     records: list[dict[str, Any]] = []
     for match in IMPORT_RE.finditer(source_text):
+        if skipped[match.start(1)]:
+            continue
         module_name = match.group(1)
         line, column = _line_column_for_offset(offsets, match.start(1))
         records.append(
@@ -256,6 +259,8 @@ def _import_records(source_path: str, source_text: str) -> list[dict[str, Any]]:
                     end_column=column + len(module_name),
                 ),
                 "origin": "source-import-statement",
+                "resolution_status": "unresolved-unverified",
+                "semantic_proof": False,
             }
         )
     return records
@@ -404,21 +409,6 @@ def _range_sort_key(location: dict[str, Any]) -> tuple[int, int, int, int]:
         int(compiler_range.get("column", 0) or 0),
         int(compiler_range.get("end_line", 0) or 0),
         int(compiler_range.get("end_column", 0) or 0),
-    )
-
-
-def _graph_location_for_package(package: dict[str, Any]) -> dict[str, Any]:
-    definition = package.get("definition")
-    if isinstance(definition, dict) and "compiler_range" in definition:
-        return definition
-    source_path = str(package.get("source_path", "") or "package")
-    module_name = str(package.get("module_name", "") or package.get("package_id", "") or "package")
-    return _source_location(
-        source_path,
-        line=1,
-        column=1,
-        end_line=1,
-        end_column=max(len(module_name), 1) + 1,
     )
 
 
@@ -870,7 +860,8 @@ def build_source_graph(
         if not isinstance(package, dict):
             continue
         package_id = str(package.get("package_id", "") or "")
-        if not package_id:
+        location = package.get("definition")
+        if not package_id or not isinstance(location, dict) or "compiler_range" not in location:
             continue
         package_kind = str(package.get("package_kind", "") or "")
         package_node = _graph_node(
@@ -879,7 +870,7 @@ def build_source_graph(
             canonical_name=f"package:{package_id}",
             owning_module=str(package.get("module_name", "") or module_name),
             owning_package=package_id,
-            location=_graph_location_for_package(package),
+            location=location,
             visibility="internal" if package_kind == "primary-source" else "public",
             source_truth_kind=str(package.get("source_authority", "") or "workspace-index"),
             evidence_ids=["workspace-semantic-index-guardrails"],
@@ -1166,7 +1157,9 @@ def build_source_graph(
         "package_provenance": {
             "local_package_id": local_package_id,
             "package_count": int(workspace_index.get("package_count", 0) or 0),
+            "workspace_index_available": workspace_index.get("available") is True,
             "workspace_index_digest": str(workspace_index.get("workspace_index_digest", "") or ""),
+            "workspace_index_unavailable_reason": workspace_index.get("retired_route_reason", ""),
             "package_dependencies": workspace_index.get("cross_package_edges", []),
         },
         "consumer_capabilities": {

@@ -19,6 +19,7 @@
     {
       "id": "managed-modules",
       "source": "tests/clang_foundation/native_package",
+      "entry_source": "tests/clang_foundation/native_package/consumer-source.m",
       "installed": "share/objc3c/examples/managed/build.py",
       "tutorial": "docs/tutorials/guided_walkthrough.md",
       "qualification": "installed_source_modules"

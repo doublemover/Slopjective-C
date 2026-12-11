@@ -76,7 +76,14 @@ def validate_replay(replay: dict[str, Any]) -> list[str]:
     expect(responses.get("textDocument/documentSymbol", {}).get("symbol_count") == 2, "documentSymbol did not return fixture declarations", failures)
     expect(responses.get("textDocument/definition", {}).get("supported") is True, "definition from declaration coordinate failed", failures)
     expect(responses.get("textDocument/hover", {}).get("supported") is True, "hover from declaration coordinate failed", failures)
-    expect(responses.get("workspace/symbol", {}).get("symbol_count", 0) >= 1, "workspace/symbol did not index fixture symbols", failures)
+    managed_symbols = responses.get("workspace/symbol", {}).get("symbols", [])
+    expect(
+        [symbol["location"]["uri"] for symbol in managed_symbols] == [
+            "tests/clang_foundation/native_package/consumer-source.m"
+        ],
+        "workspace/symbol did not resolve the installed managed example's entry source",
+        failures,
+    )
     for method in (
         "textDocument/references",
         "textDocument/rename",

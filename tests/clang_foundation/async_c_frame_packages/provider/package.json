@@ -11,7 +11,11 @@
     "c_frame_factory",
     "c_frame_destroyed",
     "c_frame_scoped",
-    "c_frame_owned_qualification"
+    "CFrameOwned",
+    "Error",
+    "c_frame_owned_destroyed",
+    "c_frame_owned_entered",
+    "c_frame_owned_cleaned"
   ],
   "dependencies": []
 }

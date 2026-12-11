@@ -117,6 +117,7 @@ def input_identity(repo: Path, sdk: Path) -> dict:
     for node in qualification['selected_nodes']:
         files.update(repo / name for name in node['identity_inputs'])
     files.add(repo / 'scripts/install_objc3c_linux.sh')
+    files.add(repo / 'schemas/objc3-language-capabilities.json')
     files.add(repo / 'stdlib/module_inventory.json')
     from .package import distribution_license
     license_file = distribution_license(repo)

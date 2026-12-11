@@ -94,7 +94,8 @@ def test_editor_qualification_changes_invalidate_release_reuse(tmp_path, monkeyp
     from scripts.objc3c_native_validation import plan
     repo = tmp_path / 'project'
     fixture = 'tests/tooling/fixtures/objc3_editor/qualification-cases.json'
-    for name in ('scripts/install_objc3c_linux.sh', 'stdlib/module_inventory.json', 'toolchains/linux-hosts.json',
+    for name in ('scripts/install_objc3c_linux.sh', 'schemas/objc3-language-capabilities.json',
+                 'stdlib/module_inventory.json', 'toolchains/linux-hosts.json',
                  f'out/toolchains/objc3-development/build-{native_linux_host()}/bin/llvm-tblgen',
                  f'out/toolchains/objc3-development/build-{native_linux_host()}/bin/FileCheck', fixture):
         path = repo / name
@@ -115,7 +116,8 @@ def identity_project(tmp_path, monkeypatch, configure):
     from scripts.objc3c_toolchain import linux_sdk
     from scripts.objc3c_native_validation import plan
     repo = tmp_path / 'project'
-    for name in ('scripts/install_objc3c_linux.sh', 'stdlib/module_inventory.json', 'toolchains/linux-hosts.json',
+    for name in ('scripts/install_objc3c_linux.sh', 'schemas/objc3-language-capabilities.json',
+                 'stdlib/module_inventory.json', 'toolchains/linux-hosts.json',
                  f'out/toolchains/objc3-development/build-{native_linux_host()}/bin/llvm-tblgen',
                  f'out/toolchains/objc3-development/build-{native_linux_host()}/bin/FileCheck'):
         path = repo / name
@@ -126,6 +128,14 @@ def identity_project(tmp_path, monkeypatch, configure):
     monkeypatch.setattr(linux_sdk, 'discover_native_headers', lambda *a: {'sha256': 'native-headers'})
     monkeypatch.setattr(plan, 'build_plan', lambda *a, **kw: {'selected_nodes': []})
     return repo, sdk(tmp_path / 'sdk')
+
+
+def test_bundled_capability_catalog_changes_release_reuse_identity(tmp_path, monkeypatch):
+    from scripts.objc3c_toolchain import linux_sdk
+    repo, prefix = identity_project(tmp_path, monkeypatch, {'identity': 'foundation'})
+    before = linux_sdk.input_identity(repo, prefix)['sha256']
+    (repo / 'schemas/objc3-language-capabilities.json').write_text('new capability catalog')
+    assert linux_sdk.input_identity(repo, prefix)['sha256'] != before
 
 
 def test_reclaiming_foundation_outputs_preserves_release_reuse(tmp_path, monkeypatch):

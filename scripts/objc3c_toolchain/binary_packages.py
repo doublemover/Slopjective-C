@@ -41,6 +41,15 @@ def content_hash(value: dict) -> str:
     return hashlib.sha256(canonical_json(value)).hexdigest()
 
 
+def unique_json_object(entries: list[tuple[str, object]]) -> dict:
+    values = {}
+    for key, value in entries:
+        if key in values:
+            raise ValueError(f'binary package JSON contains a duplicate key: {key!r}')
+        values[key] = value
+    return values
+
+
 def check_hash(value):
     if not isinstance(value, str) or not HASH.fullmatch(value):
         raise ValueError('expected a lowercase SHA-256 content identity')
@@ -185,7 +194,7 @@ def verify_sidecars(manifest: dict, read):
     for row in manifest['packages']:
         name = row['module']['canonical_name']
         interface = f'modules/{name}/{name}.objc3i'
-        sidecar = json.loads(read(interface + '.json'))
+        sidecar = json.loads(read(interface + '.json'), object_pairs_hook=unique_json_object)
         if not isinstance(sidecar, dict) or sidecar.get('module') != row['module']:
             raise ValueError('binary package sidecar differs from its module identity')
         # Schema 2.2 binds export ownership in native metadata. A declaration
@@ -221,7 +230,7 @@ def verify_sidecars(manifest: dict, read):
                 sidecar.get('schema_major') != 2):
             raise ValueError('binary provider ownership differs from its native projection')
         if projected:
-            producer = json.loads(projection)
+            producer = json.loads(projection, object_pairs_hook=unique_json_object)
             if not isinstance(producer, dict) or not isinstance(producer.get('module'), dict):
                 raise ValueError('binary projection producer must have an object identity')
             identity = producer['module']
@@ -267,19 +276,20 @@ def verify_files(root: Path, manifest: dict, *, exact: bool):
             raise ValueError('binary package artifact hash differs: ' + name)
     verify_sidecars(manifest, lambda name: (root / name).read_bytes())
     if exact:
+        files = {Path(name) for name in expected} | {Path('package.json')}
+        directories = {parent for path in files for parent in path.parents if parent != Path('.')}
         found = set()
         for path in root.rglob('*'):
             if path.is_symlink() or (not path.is_file() and not path.is_dir()):
                 raise ValueError('binary package contains a link or special file')
-            if path.is_file():
-                found.add(path.relative_to(root).as_posix())
-        if found != set(expected) | {'package.json'}:
-            raise ValueError('binary package contains missing or unlisted files')
+            found.add(path.relative_to(root))
+        if found != files | directories:
+            raise ValueError('binary package contains missing or unlisted files or directories')
 
 
 def locked_manifest(data: bytes, expected: str) -> dict:
     check_hash(expected)
-    manifest = json.loads(data)
+    manifest = json.loads(data, object_pairs_hook=unique_json_object)
     if content_hash(manifest) != expected:
         raise ValueError('binary package content identity differs from the requested lock')
     package_rows(manifest)
@@ -456,9 +466,23 @@ def install(source: Path, expected: str, store: Path) -> dict:
                 seal_candidate(candidate, destination)
     else:
         manifest = verify_package(source, expected)
-        destination = copy_package(source, manifest, store)
-        verify_package(source, expected)
+        destination = copy_package(source, manifest, store,
+                                   before_publish=lambda: verify_package(source, expected))
     return {'status': 'PASS', 'content_sha256': expected, 'package': str(destination)}
+
+
+def stage_consumer_modules(staging: Path, order: list[str], rows: dict, owners: dict) -> dict[str, Path]:
+    # Compiler and linker read private copies even if a supplied package changes.
+    modules = {name: staging / 'modules' / name for name in order}
+    for name, directory in modules.items():
+        directory.mkdir(parents=True)
+        source, _ = owners[name]
+        for filename, signature in rows[name]['artifacts'].items():
+            target = staging / filename
+            shutil.copyfile(source / filename, target)
+            if digest(target) != signature:
+                raise ValueError('binary package artifact changed during consumer preparation: ' + filename)
+    return modules
 
 
 def consume(sdk: Path, package: Path, expected: str, application: Path, output: Path,
@@ -497,11 +521,11 @@ def consume(sdk: Path, package: Path, expected: str, application: Path, output: 
                 any(row[key] != config[key] for key in MODE)):
             raise ValueError('consumer dependency identity or mode lock differs')
     order = closure(rows, [edge['name'] for edge in direct])
-    modules = {name: owners[name][0] / 'modules' / name for name in order}
     sources = source_inputs(root)
-    with lock(output, '.consumer.lock'):
+    with lock(output, '.consumer.lock'), tempfile.TemporaryDirectory(prefix='.consumer-inputs-', dir=output) as temporary:
         report_path = output / 'consumer-report.json'
         report_path.unlink(missing_ok=True)
+        modules = stage_consumer_modules(Path(temporary), order, rows, owners)
         obj, executable, depfile = output / 'application.o', output / 'application.bin', output / 'application.d'
         command = [str(sdk / 'bin/objc3c'), str(source), '--target', target, '--emit-object', str(obj)]
         if config['language'] != 'c++':

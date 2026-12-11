@@ -7,6 +7,8 @@ static bool path_resource_active[4096],path_resource_set_fault;
 static bool path_resource_union_owned;
 static int path_resource_union_stored;
 static int path_resource_throw_handle;
+static __unsafe_unretained id<Error> path_resource_checked_error;
+static int path_resource_checked_fault;
 static void path_resource_close(int handle) noexcept {
   if(handle==-1)return;
   assert(handle>0 && handle<4096 && path_resource_active[handle]);
@@ -53,14 +55,7 @@ union PathResourceUnion {
   bool owns_resource() const {return owned.tag!=0;}
   int value() const {return owns_resource()?owned.value:plain.value;}
 };
-@interface RuntimeResourcePathNode : RuntimePathNode {
-  __unsafe_unretained RuntimeResourcePathNode *_resourceNext;
-}
-@property(nonatomic) PathResourceValue resource;
-@property(nonatomic) PathThrowingResource throwingResource;
-@property(nonatomic) PathResourcePair resources;
-@property(nonatomic) PathResourceUnion activeResource;
-@property(nonatomic,assign) RuntimeResourcePathNode * _Nullable resourceNext;
+@implementation RuntimePathResourceError
 @end
 @implementation RuntimeResourcePathNode
 @synthesize resourceNext=_resourceNext;
@@ -81,10 +76,77 @@ union PathResourceUnion {
   ++path_resource_sets;if(path_resource_set_fault)throw 712;path_resource_stored=value.value;
 }
 - (PathResourcePair)resources {++path_resource_gets;return {PathResourceValue(path_resource_stored),PathResourceValue(32)};}
+- (PathResourcePair)checkedResources __objc3_throws(id<Error>) {
+  ++path_resource_gets;
+  PathResourcePair snapshot{PathResourceValue(path_resource_stored),
+                            PathResourceValue(32)};
+  if (path_resource_checked_fault == 1)
+    throwError(path_resource_checked_error);
+  return snapshot;
+}
+- (void)setCheckedResources:(PathResourcePair)value __objc3_throws(id<Error>) {
+  ++path_resource_sets;
+  assert(path_resource_live == 4);
+  assert(value.second.value == 32);
+  if (path_resource_checked_fault == 2)
+    throwError(path_resource_checked_error);
+  path_resource_stored = value.first.value;
+}
 - (void)setResources:(PathResourcePair)value {
   ++path_resource_sets;if(path_resource_set_fault)throw 712;path_resource_stored=value.first.value;
 }
 @end
+static void keypath_checked_resource_writeback(RuntimeResourcePathNode *_Nonnull node) {
+  @autoreleasepool {
+    RuntimePathResourceError *error = [RuntimePathResourceError newWithCount:0];
+    path_resource_checked_error = error;
+    path_resource_stored = 81;
+    auto nested = @keypath(RuntimeResourcePathNode, resourceNext.checkedResources.first.value);
+    auto whole = @keypath(RuntimeResourcePathNode, resourceNext.checkedResources);
+    assert(KeyPathToKVCString(nested) == nil);
+    int gets = path_resource_gets, sets = path_resource_sets;
+    int opened = path_resource_opened, closed = path_resource_closed;
+    path_resource_checked_fault = 2;
+    tryForce(KeyPathSet(whole, node,
+                        (PathResourcePair{PathResourceValue(82), PathResourceValue(32)})));
+    assert(path_resource_gets == gets && path_resource_sets == sets);
+    assert(path_resource_stored == 81 && path_resource_live == 0);
+    assert(path_resource_opened == opened + 2 && path_resource_closed == closed + 2);
+
+    node.resourceNext = node;
+    for (int failure = 1; failure <= 2; ++failure) {
+      path_resource_checked_fault = failure;
+      gets = path_resource_gets;
+      sets = path_resource_sets;
+      opened = path_resource_opened;
+      closed = path_resource_closed;
+      bool caught = false;
+      handle {
+        tryValue(KeyPathSet(nested, node, 83));
+        assert(false);
+      } catch (id<Error> candidate) {
+        assert(candidate == error);
+        caught = true;
+      }
+      assert(caught && path_resource_stored == 81);
+      assert(path_resource_gets == gets + 1);
+      assert(path_resource_sets == sets + (failure == 2));
+      const int expected = failure == 1 ? 2 : 4;
+      assert(path_resource_opened == opened + expected);
+      assert(path_resource_closed == closed + expected && path_resource_live == 0);
+    }
+    path_resource_checked_fault = 0;
+    tryForce(KeyPathSet(nested, node, 84));
+    assert(tryForce(KeyPathGet(KeyPathAsReadOnly(nested), node)) == 84);
+    assert(path_resource_stored == 84 && path_resource_live == 0);
+    assert(path_resource_opened == path_resource_closed);
+    node.resourceNext = nil;
+    path_resource_checked_error = nil;
+#if !__has_feature(objc_arc)
+    objc_release(error);
+#endif
+  }
+}
 static void keypath_cxx_resource_contract() {
   assert(!path_resource_live);
   @autoreleasepool {
@@ -197,6 +259,7 @@ static void keypath_cxx_resource_contract() {
       node.resourceNext=node;KeyPathSet(missing,node,value);node.resourceNext=nil;
       assert(path_resource_stored==71 && path_resource_live==1);
     }
+    keypath_checked_resource_writeback(node);
     assert(!path_resource_live && path_resource_opened==path_resource_closed);
 #if !__has_feature(objc_arc)
     objc_release(node);

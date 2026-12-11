@@ -12,8 +12,9 @@ from scripts.objc3c_toolchain.binary_packages import write_json
 from scripts.objc3c_toolchain.core import planned_development_identity
 from scripts.objc3c_toolchain.linux_host import native_linux_host, native_target
 from scripts.objc3c_toolchain.package import verify_sdk
+from . import pr_installed
 from .evidence import aggregate, artifact
-from .plan import PACKAGE, from_checkout, git, prose
+from .plan import from_checkout, git, prose
 from .preview_download import WITNESS_OUTPUT
 from .runner import run
 
@@ -26,7 +27,8 @@ FOUNDATION_FIELDS = {
 SOURCE_SUITES = ('runtime', 'frontend')
 SCHEMA = 'objc3c.native-pr.v1'
 TOOLING_PATHS = ('.github/', 'scripts/objc3c_assurance/')
-PREVIEW_INSTALL_PATHS = ('scripts/objc3c_assurance/preview_download.py',
+PREVIEW_INSTALL_PATHS = ('scripts/install_objc3c_linux.sh', 'scripts/qualify_linux_archive.sh',
+                         'scripts/objc3c_toolchain/install_sdk.py', 'scripts/objc3c_assurance/preview_download.py',
                          'scripts/objc3c_toolchain/release_install.py',
                          '.github/actions/linux-preview-archive-cache/')
 FRONTEND_WITNESSES = frozenset((
@@ -37,7 +39,7 @@ FRONTEND_WITNESSES = frozenset((
 
 def needs_install_witness(plan: dict) -> bool:
     paths = plan['changed_paths']
-    return not paths or any(path.startswith(PACKAGE + PREVIEW_INSTALL_PATHS) for path in paths)
+    return not paths or any(path.startswith(PREVIEW_INSTALL_PATHS) for path in paths)
 
 
 def frontend_selection(plan: dict) -> frozenset[str] | None:
@@ -89,8 +91,10 @@ def execute(repo: Path, output: Path, *, head: str, base: str, tested: str,
         foundation = matching_foundation(repo, plan, sdk)
         suites = SOURCE_SUITES if foundation else ('foundation', *SOURCE_SUITES)
         frontend_names = frontend_selection(plan) if foundation else None
+        installed_witnesses = pr_installed.selection(plan)
         receipt.update(foundation='verified-release' if foundation else 'current-source-build',
                        foundation_sdk=foundation, suites=list(suites),
+                       installed_witnesses=list(installed_witnesses),
                        frontend_ctests=sorted(frontend_names) if frontend_names is not None else None)
         result = run(repo, plan, output / 'execution', suite_ids=suites,
                      product_sdk=sdk if foundation else None, frontend_names=frontend_names)
@@ -101,6 +105,9 @@ def execute(repo: Path, output: Path, *, head: str, base: str, tested: str,
             raise ValueError('native PR execution omitted a passing selected suite')
         if foundation and matching_foundation(repo, plan, sdk) != foundation:
             raise ValueError('PR foundation SDK changed during native validation')
+        if installed_witnesses:
+            receipt['installed_candidate'] = pr_installed.execute(repo, plan, output / 'installed-candidate',
+                sdk=sdk if foundation else None, source_build_id=planned_development_identity(repo)['build_id'])
         receipt['implementation_pilot'] = pr_pilot.execute(repo, plan, output / 'implementation-pilot',
             sdk=sdk if foundation else None, admitted=foundation,
             foundation_report=output / 'execution/foundation/foundation.json')
@@ -195,11 +202,16 @@ def verify(repo: Path, evidence: Path, *, head: str, base: str, tested: str, exe
     frontend_names = frontend_selection(plan) if foundation == 'verified-release' else None
     if receipt.get('frontend_ctests') != (sorted(frontend_names) if frontend_names is not None else None):
         raise ValueError('native PR receipt omitted the exact frontend CTest selection')
+    if receipt.get('installed_witnesses') != list(pr_installed.selection(plan)):
+        raise ValueError('native PR receipt omitted the exact installed witness selection')
+    installed = receipt.get('installed_candidate')
+    pr_installed.verify(repo, plan, evidence / 'checked/installed-candidate', installed,
+                        source_build_id=planned['build_id'])
     pr_pilot.verify(repo, plan, evidence / 'checked', pilot, admitted=receipt.get('foundation_sdk'),
                     foundation_report=foundation_report)
     result = aggregate(plan, evidence / 'checked/execution', outcomes={'plan': 'success', 'native': execution},
                        tested=tested, suite_ids=suites, frontend_names=frontend_names)
-    return {**result, 'implementation_pilot': pilot}
+    return {**result, 'implementation_pilot': pilot, 'installed_candidate': installed}
 
 
 def main() -> None:

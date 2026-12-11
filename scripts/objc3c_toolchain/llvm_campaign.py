@@ -13,25 +13,32 @@ import sys
 from .binary_packages import digest, write_json
 from .build import build_foundation
 from .llvm_debugger import qualify as qualify_debugger
-from .llvm_ir import qualify as qualify_ir
+from .llvm_ir import corpus as ir_corpus, qualify as qualify_ir
 from .llvm_ir_execution import Execution
+from .llvm_ir_inventory import verify as verify_ir_case
 from .llvm_optimized_debug import qualify as qualify_debug
 from .llvm_tools import foundation as admit_foundation, identity, qualify as qualify_tools, selected
 from .sanitizer_policy import strict_environment
 
 
-def verify_results(ir: dict, debugger: dict, optimized: dict) -> list[dict]:
+def verify_results(ir: dict, debugger: dict, optimized: dict, *, document: dict) -> list[dict]:
     """Reconcile the inner owners rather than accepting three outer PASS labels."""
     if any(row.get('status') != 'PASS' for row in (ir, debugger, optimized)):
         raise ValueError('LLVM campaign contains an incomplete or failed owner')
-    expected = ir.get('expected_cases', [])
-    if (not expected or len(expected) != len(set(expected)) or
-            len(ir.get('cases', [])) != len(expected) or
-            {row['name'] for row in ir['cases'] if row.get('status') == 'PASS'} != set(expected)):
+    selected = [(case, optimization) for case in document['cases'] for optimization in case['optimizations']]
+    expected = [case['name']+'-'+optimization for case, optimization in selected]
+    cases = ir.get('cases', [])
+    if (not expected or ir.get('target') != document['target'] or ir.get('expected_cases') != expected or
+            len(cases) != len(expected) or [row['name'] for row in cases if row.get('status') == 'PASS'] != expected):
         raise ValueError('LLVM campaign IR case inventory is incomplete')
-    if (not ir.get('expected_stages') or
-            not set(ir['expected_stages']).issubset({row['name'] for row in ir['commands'] if row.get('status') == 'PASS'})):
-        raise ValueError('LLVM campaign IR stage inventory is incomplete')
+    expected_stages = []
+    for (case, optimization), row in zip(selected, cases, strict=True):
+        inventory = verify_ir_case(case, optimization, row, ir['commands'])
+        if row.get('configuration') != case or row.get('inventory') != inventory:
+            raise ValueError('LLVM campaign IR case evidence differs from its selected inventory: '+row['name'])
+        expected_stages.extend(inventory['expected_stages'])
+    if ir.get('expected_stages') != expected_stages or ir.get('executed_stages') != expected_stages:
+        raise ValueError('LLVM campaign IR stage inventory differs from the selected corpus')
     controls = debugger.get('shared_sanitizer_controls', [])
     if (set(debugger.get('tools', {})) != {'lldb', 'lldb-server'} or len(controls) != 4 or
             {(row['detector'], row['classification']) for row in controls} !=
@@ -128,7 +135,7 @@ def qualify(repo: Path, output: Path, *, fetch=False, prepared=False, jobs=3,
                                     tools_receipt=output / 'ir/tools.json')
         optimized = qualify_debug(repo, output / 'optimized-debug',
             debugger_receipt=output / 'debugger/qualification.json', ir_receipt=output / 'ir/qualification.json')
-        report['executions'] = verify_results(ir, debugger, optimized)
+        report['executions'] = verify_results(ir, debugger, optimized, document=ir_corpus(repo))
         if tools_receipt is not None and digest(tools_receipt) != receipt_hash:
             raise ValueError('LLVM development tools receipt changed during the campaign')
         if verify_compiler_graph:

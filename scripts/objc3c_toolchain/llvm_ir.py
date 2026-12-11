@@ -18,7 +18,8 @@ import time
 from .binary_packages import digest, installed_shared_library, write_json
 from .compiler_instrumentation import loaded_graph
 from .llvm_ir_execution import Execution, StageFailure
-from .llvm_ir_inventory import stages, thinlto_modules, verify as verify_inventory
+from .llvm_ir_inventory import (THINLTO_MACHINE_VERIFIER, THINLTO_MACHINE_VERIFIER_TRACE,
+                                stages, thinlto_checks, thinlto_index, verify as verify_inventory)
 from .llvm_ir_controls import qualify as qualify_controls
 from .llvm_tools import identity, qualify as qualify_tools, selected, verify_receipt
 
@@ -101,6 +102,29 @@ def pipeline_options(optimization: str, ownership: str) -> list[str]:
     return result
 
 
+def link_thinlto(name: str, link: list, binary: Path, inputs: list[Path], tools: dict, run) -> dict[str, Path]:
+    checks = thinlto_checks(binary, inputs)
+    artifacts = {'index': thinlto_index(binary), **checks}
+    stage = name+'-thinlto-link'
+    run(stage, [*link, '-O2', '-flto=thin', '-Wl,--save-temps', THINLTO_MACHINE_VERIFIER],
+        outputs=[binary, *artifacts.values()], stage='backend-verifier',
+        contains=(THINLTO_MACHINE_VERIFIER_TRACE,))
+    observed = set(binary.parent.glob(binary.name+'.*.bc'))
+    for source in inputs:
+        observed.update(source.parent.glob(source.name+'.*.bc'))
+        observed.update(source.parent.glob(binary.name+'.lto.*.o'))
+    extra = sorted(observed.difference(artifacts.values()))
+    if extra:
+        raise StageFailure(stage, 'infrastructure', 'unexpected ThinLTO outputs: '+', '.join(map(str, extra)))
+    for label, path in checks.items():
+        if path.suffix == '.bc':
+            run(name+'-'+label, [tools['opt'], '-passes=verify', '-disable-output', path],
+                stage='input-verifier')
+        else:
+            run(name+'-'+label, [tools['llvm-dwarfdump'], '--verify', path], stage='debug')
+    return artifacts
+
+
 def capability_controls(repo: Path, output: Path, tools: dict, run) -> dict:
     fixtures = repo / 'tests/tooling/fixtures/llvm_assurance'
     work = output / 'controls'
@@ -146,8 +170,8 @@ def qualify(repo: Path, output: Path, *, runtime: Path, objc_runtime: Path,
     runtime, objc_runtime, facade = (path.resolve(strict=True) for path in (runtime, objc_runtime, facade))
     plan, tools, environment = selected(repo)
     stage = Path(plan['paths']['stage'])
-    target = corpus(repo)['target']
     document = corpus(repo)
+    target = document['target']
     report = {'schema': 'objc3c.llvm-ir-qualification.v1', 'status': 'running',
         'subject': 'real-native-frontend-ir', 'target': target,
         'started_seconds': time.time(), 'cases': [], 'expected_cases': [],
@@ -296,20 +320,21 @@ def qualify(repo: Path, output: Path, *, runtime: Path, objc_runtime: Path,
                     if not inputs:
                         continue
                     binary = work / (route+'.bin')
-                    link = [tools['clang++'], '--no-default-config', '--target='+target, '-fuse-ld=lld',
+                    link = [tools['clang++'], '--no-default-config', '--target='+target,
+                        '--ld-path='+str(tools['ld.lld']),
                         '-B'+str(stage / 'bin'), *inputs, runtime, '-Wl,--no-as-needed', objc_runtime,
                         '-Wl,--as-needed', '-pthread', '-Wl,-rpath,'+str(objc_runtime.parent),
                         '-Wl,-z,dead-reloc-in-nonalloc=.debug_addr=0xffffffffffffffff',
                         '-Wl,-z,dead-reloc-in-nonalloc=.debug_info=0xffffffffffffffff', '-o', binary]
                     if route == 'thinlto':
-                        link += ['-O2', '-flto=thin', '-Wl,--save-temps']
-                    run(name+'-'+route+'-link', link, outputs=[binary])
-                    if route == 'thinlto':
-                        saved = thinlto_modules(work, inputs)
-                        for index, bitcode in enumerate(saved):
-                            run(name+'-thin-postlink-'+str(index), [tools['opt'], '-passes=verify', '-disable-output', bitcode],
-                                stage='input-verifier')
-                        row['thinlto_ir'] = {str(path.relative_to(output)): digest(path) for path in saved}
+                        saved = link_thinlto(name, link, binary, inputs, tools, run)
+                        row['thinlto_artifacts'] = {label: {'path': str(path.relative_to(output)), 'sha256': digest(path)}
+                                                    for label, path in saved.items()}
+                        row['thinlto_ir'] = {artifact['path']: artifact['sha256']
+                                             for label, artifact in row['thinlto_artifacts'].items()
+                                             if label != 'index' and saved[label].suffix == '.bc'}
+                    else:
+                        run(name+'-'+route+'-link', link, outputs=[binary])
                     # Loader identity is checked before executing the real oracle.
                     graph = loaded_graph(binary, native_loader(), [],
                         required=(objc_runtime,), run=lambda suffix, cmd, route=route:

@@ -139,6 +139,7 @@ jobs:
             out/llvm-assurance/**/*.log
             out/llvm-assurance/**/*.ll
             out/llvm-assurance/**/*.bc
+            out/llvm-assurance/ir/**/thinlto.bin.lto.thin.o
             out/llvm-assurance/**/*.mir
             out/llvm-assurance/**/*.s
             out/llvm-assurance/**/*.sh

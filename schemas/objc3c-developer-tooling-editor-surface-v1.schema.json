@@ -912,7 +912,10 @@
           "minLength": 1
         },
         "definition": {
-          "$ref": "#/$defs/sourceLocation"
+          "anyOf": [
+            { "$ref": "#/$defs/sourceLocation" },
+            { "type": "null" }
+          ]
         }
       },
       "additionalProperties": true
@@ -941,6 +944,13 @@
         "source_authority": {
           "type": "string",
           "minLength": 1
+        },
+        "locked_identity": {
+          "type": "string",
+          "minLength": 1
+        },
+        "spi": {
+          "$ref": "#/$defs/stringArray"
         }
       },
       "additionalProperties": false
@@ -959,6 +969,24 @@
         },
         "source_contracts": {
           "$ref": "#/$defs/stringArray"
+        },
+        "manifest_sha256": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/sha256"
+          }
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["manifest", "diagnostic"],
+            "properties": {
+              "manifest": { "type": "string", "minLength": 1 },
+              "diagnostic": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+          }
         },
         "checks": {
           "type": "object",

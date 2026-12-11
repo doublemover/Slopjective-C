@@ -38,7 +38,14 @@ sanitizer profile, fuzz campaign, source coverage or SDK archive.
 
 `Native Linux PR checks` runs the required bounded source gate for the tested
 merge. An admitted base SDK supplies the foundation for matching source edits.
-Foundation changes select a current rebuild. `Extended Linux native assurance`
+Foundation changes select a current rebuild. Packaging and selected source
+module inputs also run consumers from a relocated private stage. The stage
+combines the admitted Clang foundation with the PR's rebuilt facade and runtime
+and the tested merge's source-build helpers and fixtures. The gate rechecks the
+stage seal, exact Git input hashes, producer receipts and selected cases after
+artifact extraction. The published archive separately supplies the installer
+compatibility witness. The PR stage reuses the source gate's foundation build.
+Full archive qualification runs in the release workflow. `Extended Linux native assurance`
 runs by manual dispatch or on its Sunday schedule. `Extended Linux implementation
 analysis` runs by dispatch, on its later Sunday schedule, or from SDK release
 qualification. The extended LLVM campaign remains manual.

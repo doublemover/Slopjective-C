@@ -11,10 +11,11 @@ import time
 
 import pytest
 
-from scripts.objc3c_toolchain.llvm_ir import corpus, instruction_body, module_facts, pipeline_options
+from scripts.objc3c_toolchain.llvm_ir import corpus, instruction_body, link_thinlto, module_facts, pipeline_options
 from scripts.objc3c_toolchain import llvm_ir_execution as execution_owner
 from scripts.objc3c_toolchain.llvm_ir_execution import Execution, StageFailure, classify, command
-from scripts.objc3c_toolchain.llvm_ir_inventory import stages, thinlto_modules, verify as verify_inventory
+from scripts.objc3c_toolchain.llvm_ir_inventory import (THINLTO_MACHINE_VERIFIER, THINLTO_MACHINE_VERIFIER_TRACE,
+                                                       stages, thinlto_checks, verify as verify_inventory)
 from scripts.objc3c_toolchain.llvm_reduce import interesting, matches, validate
 from scripts.objc3c_toolchain.llvm_tools import verify_installation
 from scripts.objc3c_toolchain.sanitizer_policy import strict_environment
@@ -426,22 +427,92 @@ def test_expected_inventory_rejects_missing_execution_even_with_many_commands(mu
             verify_inventory(case, 'O2', row, commands)
 
 
-def test_thinlto_requires_real_per_module_postlink_optimization(tmp_path):
-    # Combined preopt/index IR is a real LLD output, but does not establish
-    # that an individual ThinLTO backend imported or optimized its module.
-    source = tmp_path / 'unit/thin.o'
-    source.parent.mkdir()
-    source.write_bytes(b'bitcode input')
-    for name in ('program.0.0.preopt.bc', 'program.index.bc'):
-        (tmp_path / name).write_bytes(b'combined/link index')
-    with pytest.raises(ValueError, match='per-module preopt'):
-        thinlto_modules(tmp_path, [source])
-    for index, stage in enumerate(('preopt', 'import', 'opt', 'precodegen')):
-        (source.parent / (source.name+'.'+str(index)+'.'+stage+'.bc')).write_bytes(b'backend stage')
-    assert len(thinlto_modules(tmp_path, [source])) == 5
-    (source.parent / (source.name+'.2.opt.bc')).unlink()
-    with pytest.raises(ValueError, match='per-module opt'):
-        thinlto_modules(tmp_path, [source])
+@pytest.mark.parametrize('missing', (None, 'thinlto.bin.index.bc', 'unit-1/thin.o.1.promote.bc',
+                                    'unit-1/thin.o.2.internalize.bc', 'unit-1/thin.o.4.opt.bc',
+                                    'unit-1/thinlto.bin.lto.thin.o', 'machine-verifier-trace', 'extra-opt'))
+def test_thinlto_requires_every_link_artifact_and_machine_verifier(tmp_path, missing):
+    executor, report = execution(tmp_path)
+    binary = tmp_path / 'thinlto.bin'
+    inputs = [tmp_path / f'unit-{index}/thin.o' for index in range(2)]
+    for source in inputs:
+        source.parent.mkdir()
+        source.write_bytes(b'prelink input')
+    checks = {}
+
+    def run(name, argv, *, outputs=(), **kwargs):
+        if name == 'case-O2-thinlto-link':
+            assert argv[-3:] == ['-flto=thin', '-Wl,--save-temps',
+                                 '-Wl,--mllvm=-verify-machineinstrs,--mllvm=-debug-pass=Structure']
+            # Model a successful linker retaining all but one named output.
+            # Keep unrelated files present to ensure they cannot count in its place.
+            (tmp_path / 'unrelated.4.opt.bc').write_bytes(b'unrelated bitcode')
+            if missing == 'extra-opt':
+                (inputs[1].parent / 'thin.o.7.opt.bc').write_bytes(b'unexpected linker output')
+            retained = [path for path in outputs if str(path.relative_to(tmp_path)) != missing]
+            script = ('import pathlib, sys\n'
+                      'for path in sys.argv[1:]: pathlib.Path(path).write_bytes(b"link output")\n')
+            if missing != 'machine-verifier-trace':
+                script += 'print("Verify generated machine code")\n'
+            return executor.run(name, [sys.executable, '-c', script, *retained], outputs=outputs, **kwargs)
+        checks[name] = argv
+
+    link = ['clang++', '--ld-path=/matched/ld.lld', *inputs, '-o', binary]
+    tools = {'opt': 'matched-opt', 'llvm-dwarfdump': 'matched-dwarfdump'}
+    if missing is not None:
+        expected = {'machine-verifier-trace': 'required diagnostic/control signature',
+                    'extra-opt': 'unexpected ThinLTO outputs'}.get(missing, 'missing or empty required output')
+        with pytest.raises(StageFailure, match=expected) as error:
+            link_thinlto('case-O2', link, binary, inputs, tools, run)
+        assert not checks
+        if missing not in ('machine-verifier-trace', 'extra-opt'):
+            assert str(tmp_path / missing) in str(error.value)
+            assert str(tmp_path / missing) in report['commands'][0]['expected_outputs']
+        return
+
+    retained = link_thinlto('case-O2', link, binary, inputs, tools, run)
+    assert retained.pop('index') == tmp_path / 'thinlto.bin.index.bc'
+    assert len(retained) == 16
+    assert checks == {f'case-O2-{label}':
+                     (['matched-opt', '-passes=verify', '-disable-output', path] if path.suffix == '.bc'
+                      else ['matched-dwarfdump', '--verify', path]) for label, path in retained.items()}
+
+
+def test_thinlto_inventory_requires_each_named_postlink_check(tmp_path):
+    case = {'name': 'case', 'transport': 'source', 'sources': ['provider.m', 'main.m'], 'thinlto': True}
+    row = {'units': [{'source': source, 'status': 'PASS'} for source in case['sources']],
+           'executions': [{'route': route, 'status': 'PASS'} for route in ('production', 'split', 'thinlto')]}
+    expected = stages(case, 'O2')
+    commands = {name: {'name': name, 'status': 'PASS'} for name in expected}
+    binary = Path('case-O2/thinlto.bin')
+    checks = thinlto_checks(binary, [binary.parent / f'unit-{index}/thin.o' for index in range(2)])
+    artifacts = {'index': binary.with_name('thinlto.bin.index.bc'), **checks}
+    outputs = {str(tmp_path / path): '0'*64 for path in (binary, *artifacts.values())}
+    link = commands['case-O2-thinlto-link']
+    link.update(cwd=str(tmp_path), argv=['clang++', THINLTO_MACHINE_VERIFIER],
+                outputs=outputs, expected_outputs=list(outputs),
+                expected_diagnostics=[THINLTO_MACHINE_VERIFIER_TRACE])
+    row['thinlto_artifacts'] = {label: {'path': str(path), 'sha256': outputs[str(tmp_path / path)]}
+                                for label, path in artifacts.items()}
+    for label, path in checks.items():
+        args = ['opt', '-passes=verify', '-disable-output'] if path.suffix == '.bc' else ['llvm-dwarfdump', '--verify']
+        commands['case-O2-'+label]['argv'] = [*args, str(tmp_path / path)]
+    assert verify_inventory(case, 'O2', row, list(commands.values()))['executed_stages'] == expected
+    for missing in ('case-O2-thinlto-combined-preopt', 'case-O2-thinlto-unit-0-promote',
+                    'case-O2-thinlto-unit-1-import', 'case-O2-thinlto-unit-1-object-dwarf'):
+        with pytest.raises(ValueError, match=missing):
+            verify_inventory(case, 'O2', row, [command for name, command in commands.items() if name != missing])
+    assert not any('thinlto' in name for name in stages(case, 'O0'))
+    for mutated in (dict.fromkeys(list(outputs)[:-1], '0'*64), {**outputs, '/extra.bc': '0'*64}):
+        link['outputs'] = mutated
+        with pytest.raises(ValueError, match='ThinLTO link output inventory'):
+            verify_inventory(case, 'O2', row, list(commands.values()))
+    link['outputs'] = outputs
+    extra_stage = {'name': 'case-O2-thinlto-unit-2-opt', 'status': 'PASS'}
+    with pytest.raises(ValueError, match='unexpected ThinLTO execution stage'):
+        verify_inventory(case, 'O2', row, [*commands.values(), extra_stage])
+    commands['case-O2-thinlto-unit-1-opt']['argv'] = commands['case-O2-thinlto-unit-0-opt']['argv']
+    with pytest.raises(ValueError, match='did not consume its named link output'):
+        verify_inventory(case, 'O2', row, list(commands.values()))
 
 
 @pytest.mark.parametrize('change', ('runner-only', 'link-only', 'source', 'bootstrap', 'flags', 'tablegen'))
@@ -500,13 +571,21 @@ def test_optimized_debugger_accepts_unavailable_state_but_rejects_wrong_visible_
 
 
 @pytest.mark.parametrize('fault', ('none', 'failed-owner', 'missing-case', 'duplicate-case',
-    'missing-stage', 'missing-detector', 'missing-debugger', 'missing-optimized-case', 'stale-visible-local'))
+    'missing-stage', 'underreported-stage', 'missing-detector', 'missing-debugger', 'missing-optimized-case',
+    'stale-visible-local'))
 def test_campaign_cannot_promote_incomplete_inner_owners(fault):
     from scripts.objc3c_toolchain.llvm_campaign import verify_results
-    ir = {'status': 'PASS', 'expected_cases': ['capture-O2'],
-          'cases': [{'name': 'capture-O2', 'status': 'PASS'}],
-          'expected_stages': ['capture-O2-opt'],
-          'commands': [{'name': 'capture-O2-opt', 'status': 'PASS'}]}
+    case = {'name': 'capture', 'transport': 'source', 'sources': ['capture.m'], 'optimizations': ['O2']}
+    document = {'target': 'x86_64-unknown-linux-gnu', 'cases': [case]}
+    expected_stages = stages(case, 'O2')
+    commands = [{'name': name, 'status': 'PASS'} for name in expected_stages]
+    row = {'name': 'capture-O2', 'status': 'PASS', 'configuration': case,
+           'units': [{'source': 'capture.m', 'status': 'PASS'}],
+           'executions': [{'route': route, 'status': 'PASS'} for route in ('production', 'split')]}
+    row['inventory'] = verify_inventory(case, 'O2', row, commands)
+    ir = {'status': 'PASS', 'target': document['target'], 'expected_cases': ['capture-O2'],
+          'cases': [row], 'expected_stages': expected_stages.copy(), 'executed_stages': expected_stages.copy(),
+          'commands': commands}
     debugger = {'status': 'PASS', 'tools': dict.fromkeys(('lldb', 'lldb-server')),
                 'shared_sanitizer_controls': [{'detector': kind, 'classification': result}
                     for kind in ('asan', 'ubsan') for result in ('clean-control', 'expected-detection')]}
@@ -520,6 +599,10 @@ def test_campaign_cannot_promote_incomplete_inner_owners(fault):
         ir['cases'] += ir['cases']
     elif fault == 'missing-stage':
         ir['commands'] = []
+    elif fault == 'underreported-stage':
+        ir['expected_stages'].pop()
+        ir['executed_stages'].pop()
+        ir['commands'].pop()
     elif fault == 'missing-detector':
         debugger['shared_sanitizer_controls'].pop()
     elif fault == 'missing-debugger':
@@ -529,7 +612,7 @@ def test_campaign_cannot_promote_incomplete_inner_owners(fault):
     elif fault == 'stale-visible-local':
         optimized['cases'][0]['status'] = 'FAIL'
     if fault == 'none':
-        assert len(verify_results(ir, debugger, optimized)) == 5
+        assert len(verify_results(ir, debugger, optimized, document=document)) == 5
     else:
         with pytest.raises(ValueError):
-            verify_results(ir, debugger, optimized)
+            verify_results(ir, debugger, optimized, document=document)

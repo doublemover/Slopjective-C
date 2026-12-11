@@ -23,13 +23,13 @@ SOURCE_GRAPH_ROOT = FIXTURE_ROOT / "source_graph"
 LANGUAGE_SERVICE_FIXTURE = FIXTURE_ROOT / "language_service" / "request_replay.json"
 
 
-def build_fixture_service() -> tuple[str, ObjectiveC3LanguageService]:
+def build_fixture_service(*, include_manifest: bool = True) -> tuple[str, ObjectiveC3LanguageService]:
     contract = load_json_object(SOURCE_GRAPH_ROOT / "source_graph_contract.json")
-    manifest = load_json_object(SOURCE_GRAPH_ROOT / "manifest.json")
+    manifest = load_json_object(SOURCE_GRAPH_ROOT / "manifest.json") if include_manifest else {}
     source_path = str(contract["source_path"])
     source_text = (ROOT / source_path).read_text(encoding="utf-8")
     module_name = str(contract["module_name"])
-    manifest_path = str(contract["manifest_path"])
+    manifest_path = str(contract["manifest_path"]) if include_manifest else None
     symbols = extract_symbols(manifest)
     source_index = build_source_index(
         source_path=source_path,
@@ -91,7 +91,10 @@ def test_language_service_replay_serves_source_graph_backed_editor_features() ->
     assert responses["textDocument/definition"]["supported"] is True
     assert responses["textDocument/definition"]["target"]["compiler_range"]["line"] == 1
     assert responses["textDocument/hover"]["contents"]["value"] == "global globalCounter"
-    assert responses["workspace/symbol"]["symbol_count"] >= 1
+    assert responses["workspace/symbol"]["symbol_count"] == 1
+    assert responses["workspace/symbol"]["symbols"][0]["location"]["uri"] == (
+        "tests/clang_foundation/native_package/consumer-source.m"
+    )
 
 
 def test_language_service_fail_closed_boundaries_and_invalidation_are_explicit() -> None:
@@ -124,6 +127,19 @@ def test_language_service_fail_closed_boundaries_and_invalidation_are_explicit()
     assert did_change_key["source_digest"] != did_open_key["source_digest"]
     assert did_change_key["document_version"] == 2
     assert responses["workspace/didChangeWatchedFiles"]["workspace_file_count"] >= 2
+
+
+def test_workspace_symbol_request_fails_closed_without_semantic_evidence() -> None:
+    _, service = build_fixture_service(include_manifest=False)
+    initialize = service.dispatch({"method": "initialize"})["result"]
+    result = service.dispatch({"method": "workspace/symbol", "params": {"query": "managed-modules"}})["result"]
+
+    for capability in ("workspaceSymbolProvider", "documentSymbolProvider", "definitionProvider", "hoverProvider"):
+        assert initialize["capabilities"][capability] is False
+    assert result["supported"] is False
+    assert result["fail_closed"] is True
+    assert result["symbols"] == []
+    assert result["reason"] == "compile produced no manifest-backed declaration surface"
 
 
 def test_language_service_public_workflow_actions_are_registered() -> None:

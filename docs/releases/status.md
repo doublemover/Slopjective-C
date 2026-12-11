@@ -33,6 +33,10 @@ preview manifest defines the published Linux install scope. [Platform hardening 
   and [AArch64](https://github.com/doublemover/Slopjective-C/actions/runs/45901852382).
 - Both architectures passed fresh installs from the release downloads. All four
   source archives passed checksum verification. [Release rehearsal](https://github.com/doublemover/Slopjective-C/actions/runs/45997026270)
+- The published SDK passed ten compiler feature-query modes per architecture on
+  Debian 13. Each report matches the released archive, SDK seal, and source
+  catalog. The advertised compatibility-mode features were `defer`, optionals,
+  `result`, and `throws`. [Installed query run](https://github.com/doublemover/Slopjective-C/actions/runs/46001394399)
 - The [retained job receipts](preview-qualification.json) record exact-attempt
   outcomes and elapsed time for the qualification jobs. The
   [published manifest](preview-manifest.json) records the install scopes and

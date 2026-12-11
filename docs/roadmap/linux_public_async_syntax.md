@@ -37,10 +37,24 @@ all four new opaque/type-printing controls pass after the repair. Existing async
 AST dump expectations retain the explicit task spelling. Fresh maintained-patch
 reconstruction reproduces every changed compiler/control file.
 
-The installed C17 witness exercises an async Objective-C method with an owned
-receiver, a consumed argument, and an object result. It checks live suspension,
-cancellation both before entry and while suspended, result identity, and exact
-destruction. The MRC fixture releases the consumed argument from a native
-`defer` after activation. The ARC and MRC O0/O2 configurations run from source,
-PCH, and relocated source-free packages. This witness measures the installed
-C17 ownership contract within the development profile.
+The installed C17 witness sends a checked async Objective-C message from a
+separately compiled consumer. The method owns its receiver and consumes its
+argument. The consumer releases both of its claims before running the frame and
+checks unstarted disposal, cancellation before entry, cancellation at a
+confirmed suspension, and destruction when a closed actor rejects the suspended
+frame's resume. Entry, lexical cleanup and each object's destruction have
+separate counters. The MRC method balances the consumed argument in a native
+`defer`.
+
+Successful return and checked failure publish the original argument as the
+result or error. The consumer copies the result or retains the error, releases
+the task, drains its autorelease pool, and checks identity and final
+destruction. The ARC and MRC O0/O2 qualification runs the same sends through a
+source graph, a declaration-only PCH linked with a separate provider object, and
+a relocated package after provider source and build removal. The semantic
+interface check requires the method's C-frame ABI, typed `id<Error>` effect and
+consumed parameter contract.
+
+All four configurations passed with the expanded checkout fixture against the
+verified x86-64 Preview 2 SDK. Fresh native x86-64 and AArch64 SDK qualification
+for this witness is tracked in [#8358](https://github.com/doublemover/Slopjective-C/issues/8358).

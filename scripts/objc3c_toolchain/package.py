@@ -23,6 +23,8 @@ def distribution_license(repo: Path) -> Path | None:
 SOURCE_BUILD_HELPERS = (
     ('source_graph.py', 'build.py'),
     ('sdk_example.py', 'sdk_example.py'),
+    ('generate_features.py', 'generate_features.py'),
+    ('qualify_linux_capabilities.py', 'qualify_linux_capabilities.py'),
     ('diagnostic_termination.py', 'diagnostic_termination.py'),
     ('qualify_source_graph.py', 'qualify.py'),
     ('binary_packages.py', 'binary_packages.py'),
@@ -62,6 +64,8 @@ def install_source_build_helpers(destination: Path, *, repo: Path | None = None)
     for original, installed in SOURCE_BUILD_HELPERS:
         shutil.copyfile(Path(__file__).with_name(original), destination / installed)
     repo = repo or Path(__file__).resolve().parents[2]
+    shutil.copyfile(repo / 'schemas/objc3-language-capabilities.json',
+                    destination / 'objc3-language-capabilities.json')
     for name in ('defer_source.py', 'guard_source.py', 'optional_access_source.py'):
         shutil.copyfile(repo / 'scripts/objc3c_native_validation' / name, destination / name)
 

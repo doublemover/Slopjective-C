@@ -21,8 +21,9 @@ objc3_service_status task_group_close(TaskGroup *group);
 objc3_service_status task_group_cancel(TaskGroup *group);
 objc3_service_status task_group_next_completed(TaskGroup *group,
                                               objc3_task_t **out_task);
-objc3_service_status task_group_try_next_completed(TaskGroup *group,
-                                                  objc3_task_t **out_task);
+objc3_service_status task_group_try_next_completed(
+    TaskGroup *group, objc3_task_t **out_task,
+    const objc3_async_result_type *expected_type = nullptr);
 objc3_service_status task_group_join(TaskGroup *group);
 objc3_service_status task_group_await(TaskGroup *group, objc3_task_t *parent,
                                       objc3_service_status *out_status);

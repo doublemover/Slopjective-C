@@ -269,6 +269,15 @@ bool HasEffectfulTemplateProjection(const clang::NamedDecl *declaration,
   return finder.HasCallableEffects;
 }
 
+clang::Expr *CheckedKeyPathApplicationSyntax(clang::PseudoObjectExpr *expression) {
+  auto *checked = llvm::dyn_cast<clang::ObjC3TryExpr>(expression->getSyntacticForm());
+  if (!checked)
+    return nullptr;
+  const auto *call = llvm::dyn_cast<clang::CallExpr>(checked->getOperand()->IgnoreParenImpCasts());
+  clang::ObjC3KeyPathApplicationInfo application;
+  return clang::getObjC3KeyPathApplication(call, application) ? checked : nullptr;
+}
+
 clang::Expr *KeyPathSubscriptSyntax(clang::PseudoObjectExpr *expression) {
   auto *syntax=expression->getSyntacticForm()->IgnoreParenImpCasts();
   auto *base=syntax;
@@ -1533,6 +1542,8 @@ public:
         if (!TraverseStmt(const_cast<clang::Expr *>(argument))) return false;
       return true;
     }
+    if (auto *syntax = CheckedKeyPathApplicationSyntax(expression))
+      return TraverseStmt(syntax);
     if (auto *syntax=KeyPathSubscriptSyntax(expression)) {
       Add("keypath-subscript");Add(ExpressionType(expression->getType()));
       return TraverseStmt(syntax);
@@ -3543,6 +3554,8 @@ bool ReadInterfaceDeclarationIdentity(
     identity.canonical_type_identity += ";cxx-carrier-call:v2;";
   if (HasDeclarationResourceKeyPathValue(representative))
     identity.canonical_type_identity += ";keypath-resource-values:v2;";
+  if (HasDeclarationCheckedKeyPathAccess(representative))
+    identity.canonical_type_identity += ";keypath-checked-access:v1;";
   if (HasDeclarationNullableKeyPathWrite(representative))
     identity.canonical_type_identity += ";keypath-nullable-writes:v1;";
   if (HasDeclarationConcept(representative) && !llvm::isa<clang::ConceptDecl>(representative))

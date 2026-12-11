@@ -131,12 +131,15 @@ class Execution:
         if any(row['name'] == name for row in self.report['commands']):
             raise ValueError('duplicate LLVM assurance stage: '+name)
         paths = [Path(path) for path in outputs]
+        diagnostics = list(contains)
         if any(path.exists() for path in paths):
             raise StageFailure(name, 'infrastructure', 'output already exists; stale output cannot pass')
         row = command(argv, cwd=cwd or self.output, environment=self.environment,
             log=self.output / 'logs' / (name+'.log'), timeout=self.timeout if timeout is None else timeout)
         text = Path(row['log']).read_text(errors='replace')
         row.update(name=name, stage=stage, expected_exit_code=expected,
+                   expected_diagnostics=diagnostics,
+                   expected_outputs=[str(path) for path in paths],
                    outputs={str(path): digest(path) for path in paths if path.is_file()})
         self.report['commands'].append(row)
         self.save()
@@ -150,9 +153,10 @@ class Execution:
                 raise StageFailure(name, 'tool-crash', str(error)) from error
             if 'Could not parse -passes-ep-' in text or "I'm going to ignore it" in text:
                 raise StageFailure(name, 'infrastructure', 'LLVM ignored an invalid pipeline extension')
-        if any(not path.is_file() or path.stat().st_size == 0 for path in paths):
-            raise StageFailure(name, 'infrastructure', 'missing or empty required output')
-        if any(value not in text for value in contains):
+        missing = [str(path) for path in paths if not path.is_file() or path.stat().st_size == 0]
+        if missing:
+            raise StageFailure(name, 'infrastructure', 'missing or empty required output: '+', '.join(missing))
+        if any(value not in text for value in diagnostics):
             raise StageFailure(name, 'infrastructure', 'required diagnostic/control signature absent')
         row['status'] = 'PASS'
         self.save()
