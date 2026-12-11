@@ -359,7 +359,6 @@ template <class T> class basic_task_handle {
   objc3_task_t *task_ = nullptr;
   explicit basic_task_handle(objc3_task_t *value) noexcept : task_(value) {}
   template <class> friend class basic_task;
-  friend class task_group_handle;
 
 public:
   basic_task_handle() noexcept = default;
@@ -520,8 +519,13 @@ public:
     if (status == OBJC3_SERVICE_CLOSED) return task_handle<U>{};
     if (status == OBJC3_SERVICE_CANCELLED) throw task_cancelled();
     task_detail::check(status);
-    // The runtime checked the type before transferring this reference.
-    return task_handle<U>(result);
+    // Keep ownership local until the typed handle accepts the reference.
+    try {
+      return task_handle<U>::adopt_native(&result);
+    } catch (...) {
+      objc3_task_release(result);
+      throw;
+    }
   }
 };
 
