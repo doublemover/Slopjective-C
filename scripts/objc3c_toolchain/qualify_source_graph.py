@@ -13,12 +13,12 @@ import tempfile
 
 if __package__:
     from . import binary_packages as packages
-    from .source_graph import build_graph, check_reports, suite_matrix
+    from .source_graph import build_graph, check_reports, plan_tests, suite_matrix
     from .diagnostic_termination import require_diagnostic_exit
     from .sdk_example import dependencies, digest, environment, runtime_link_flags, write_json
 else:
     import binary_packages as packages
-    from build import build_graph, check_reports, suite_matrix
+    from build import build_graph, check_reports, plan_tests, suite_matrix
     from diagnostic_termination import require_diagnostic_exit
     from sdk_example import dependencies, digest, environment, runtime_link_flags, write_json
 
@@ -444,8 +444,13 @@ def qualify_applications(sdk: Path, output: Path) -> dict:
             raise ValueError('mixed library publication differs from its declared closure')
         suite = sources / 'tests.json'
         write_json(suite, {'schema': 'objc3c.workspace-tests.v1', 'cases': {
-            name: {'product': name, 'args': [], 'stdin': '', 'stdout': '', 'stderr': '', 'exit': 0}
+            name: {'product': name, 'args': [], 'stdin': '', 'stdout': '', 'stderr': '', 'exit': 0,
+                   'weight': 4 if name == 'Right' else 1}
             for name in applications}})
+        affected = plan_tests(workspace, suite, paths=['client-Right/check.m'])
+        shared = plan_tests(workspace, suite, modules=['fixture.Leaf'])
+        if affected['cases'] != ['Right'] or shared['cases'] != ['Left', 'Right']:
+            raise ValueError('test planning lost application or shared module dependencies')
         workers = []
         for row in suite_matrix(workspace, suite, 2)['include']:
             run = build_graph(sdk, workspace, build, jobs=2, test_suite=suite,
@@ -463,6 +468,8 @@ def qualify_applications(sdk: Path, output: Path) -> dict:
                     path = Path('tests') / (case + '.' + stream)
                     shutil.copyfile(build / path, directory / path)
             workers.append(directory)
+        selected_tests = check_reports(workspace, suite, workers[:1], 'O2', affected['cases'])
+        write_json(output / 'affected.json', selected_tests)
         verified = check_reports(workspace, suite, workers, 'O2')
         write_json(output / 'verified.json', verified)
         for phase, report in [('cold', cold), ('selected', selected), ('edited', warm)]:

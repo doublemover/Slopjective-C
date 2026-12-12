@@ -472,3 +472,67 @@ Unknown paths and installed package changes conservatively include all
 products. The query models declared dependencies. Use a full build for
 changes to the SDK, compiler flags or headers shared outside the declared
 package graph.
+
+## Plan and run tests for a change
+
+From [parcel-quotes](../../showcase/parcel-quotes), inspect the selection
+offline before compiling. Repeat `--changed` and `--changed-module` to
+combine paths and modules in a single query.
+
+```sh
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --changed audit/policy.mm --test-plan
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --changed-module Parcel.Quotes --test-matrix 8
+```
+
+The first command selects only Audit. The second selects all three cases
+because each application uses the shared library. With change selection the
+matrix size is an upper bound. Each emitted worker receives at least one
+case. Use the same change arguments for matrix planning, worker execution
+and report verification.
+
+```sh
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --changed audit/policy.mm --output-dir audit-build
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --changed audit/policy.mm --check-reports audit-build
+```
+
+The plan lists selected cases, covered products, total weight, dependency
+paths and any affected applications without tests in `uncovered`. An empty
+selection or an uncovered affected application stops execution. Check the
+plan before scheduling workers for a library-only edit. Changes to the suite
+or a declared fixture select all applications, even when the file lives
+inside one application's directory. Use a full run for changes outside the
+declared graph. Explicit `--case` filters cannot narrow a change selection.
+
+### Balance long tests
+
+Verified reports include per-case `seconds` and `suggested_weights` rounded
+to milliseconds with a minimum of one. These measure application execution
+and exclude compilation. Compare several runs before adding a positive
+integer `weight` to a case in the suite. Weights are relative. A case with
+weight 10 costs as much as ten default cases.
+
+When any selected case has a weight, the planner assigns the heaviest
+remaining case to the least loaded worker. Ties favor a worker already
+building that product, then the lower worker index. Each matrix row includes
+its assigned weight. Without weights, workers balance case counts and keep
+cases for the same product together where possible.
+
+### Rerun failures after editing source
+
+```sh
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --failed-from worker-1 --failed-from worker-2 --test-plan
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --failed-from worker-1 --failed-from worker-2 --output-dir retry
+```
+
+The runner reads case names from disjoint worker reports. It accepts source
+edits so you can test a fix. Changing the suite or its fixtures requires a
+fresh selection. Duplicate cases, inconsistent failure counts and a selection
+with no failures are errors. Keep the original reports in separate directories
+for retries. A passing retry covers only those selected cases. Run the full
+suite against the final sources before treating the workspace as verified.

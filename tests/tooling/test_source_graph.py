@@ -816,6 +816,7 @@ else:
         build_graph(sdk, applications, output, jobs=3, test_suite=suite)
     rows = json.loads((output / 'tests.json').read_text())['cases']
     assert list(rows) == ['Fail', 'Pass', 'Signal']
+    assert source_graph.failed_cases(suite, [output]) == ['Fail', 'Signal']
     assert len(rows['Fail']['errors']) == 2 and not rows['Pass']['errors']
     assert rows['Signal']['exit'] < 0
     assert (output / 'tests/Fail.stderr').read_bytes() == b'bad\xff'
@@ -914,6 +915,15 @@ def test_suite_matrix_and_relocated_report_validation(applications, tmp_path, mo
         verify(applications, suite, directories, 'O0')
     path = second / 'tests.json'
     original = path.read_bytes()
+    edit(path, lambda data: data['cases']['Gamma'].update(seconds=1.25))
+    verified = verify(applications, suite, directories, 'O2')
+    assert verified['suggested_weights']['Gamma'] == 1250
+    assert all(value >= 1 for value in verified['suggested_weights'].values())
+    for bad_time in (True, -1, '1', None, float('inf'), float('nan')):
+        edit(path, lambda data: data['cases']['Gamma'].update(seconds=bad_time))
+        with pytest.raises(ValueError, match='elapsed time'):
+            verify(applications, suite, directories, 'O2')
+    path.write_bytes(original)
     edit(path, lambda data: data.update(sdk_seal='f' * 64))
     with pytest.raises(ValueError, match='different SDKs'):
         verify(applications, suite, directories, 'O2')
@@ -982,3 +992,93 @@ def test_dependency_impact_identifies_actual_importing_translation_units():
     assert impact['applications'] == ['Audit', 'Quotes', 'Smoke']
     assert next(row for row in impact['edges'] if row['consumer'] == '@application.Audit')['importing_files'] == [
         'audit/policy.mm']
+
+
+def run_suite_cli(workspace, suite, *options):
+    import argparse
+    from scripts.objc3c_toolchain.source_graph import add_build_arguments, run_workspace
+    parser = argparse.ArgumentParser()
+    add_build_arguments(parser)
+    return run_workspace(parser.parse_args(['--workspace', str(workspace), '--test-suite', str(suite), *options]))
+
+
+def test_affected_planning_and_matrix(applications, tmp_path):
+    suite = write_suite(tmp_path, A={}, B={'product': 'Right'}, C={})
+    def run(*args):
+        return run_suite_cli(applications, suite, *args)
+
+    plan = run('--test-plan', '--changed', 'right/deleted.h')
+    assert plan['cases'] == ['B'] and plan['products'] == ['Right'] and not plan['uncovered']
+    assert run('--test-matrix', '8', '--changed-module', 'fixture.Right')['include'] == [
+        {'index': 1, 'count': 1, 'products': ['Right'], 'cases': ['B']}]
+    for args in [('--changed', 'clientLeft/main.m', '--changed-module', 'fixture.Right'),
+                 ('--changed-module', 'fixture.Leaf'), ('--changed', 'shared.h')]:
+        assert run('--test-plan', *args)['cases'] == ['A', 'B', 'C']
+    with pytest.raises(ValueError, match='narrow'):
+        run('--test-plan', '--case', 'B', '--changed', 'clientLeft/main.m')
+    write_suite(tmp_path, A={})
+    assert run('--test-plan', '--changed', 'right/deleted.h')['uncovered'] == ['Right']
+    with pytest.raises(ValueError, match='without test cases'):
+        run('--test-matrix', '1', '--changed', 'right/deleted.h')
+
+
+def test_shared_test_inputs_expand_selection(applications):
+    root = applications.parent
+    suite = write_suite(root / 'clientLeft', A={}, B={'product': 'Right'})
+    (suite.parent / 'fixture.txt').write_text('shared')
+    edit(suite, lambda data: data.update(fixtures=['fixture.txt']))
+    for change in ['clientLeft/fixture.txt', 'clientLeft/suite.json']:
+        plan = run_suite_cli(applications, suite, '--changed', change, '--test-plan')
+        assert plan['cases'] == ['A', 'B']
+        assert plan['impact']['global_inputs'] == [change]
+
+
+@pytest.mark.parametrize('weight', [True, False, None, 0, -1, 1.2, '3'])
+def test_invalid_weights_even_when_not_selected(tmp_path, weight):
+    from scripts.objc3c_toolchain.source_graph import read_suite
+    with pytest.raises(ValueError, match='positive integer'):
+        read_suite(write_suite(tmp_path, A={}, B={'weight': weight}), ('A',))
+
+
+def test_weighted_shards_match_matrix_and_balance_cost(applications, tmp_path):
+    from scripts.objc3c_toolchain.source_graph import read_suite
+    suite = write_suite(tmp_path, A={'weight': 9}, B={'weight': 5}, C={'weight': 3}, D={})
+    rows = run_suite_cli(applications, suite, '--test-matrix', '2')['include']
+    assert [row['weight'] for row in rows] == [9, 9]
+    assert [row['cases'] for row in rows] == [['A'], ['B', 'C', 'D']]
+    for row in rows:
+        assert list(read_suite(suite, (), (row['index'], row['count']))[0]) == row['cases']
+    for n in range(1, 5):
+        rows = run_suite_cli(applications, suite, '--test-matrix', str(n))['include']
+        assert all(row['cases'] for row in rows)
+        assert sorted(name for row in rows for name in row['cases']) == list('ABCD')
+
+
+def test_failed_selection_is_disjoint_and_cannot_become_full_suite(applications, tmp_path):
+    from scripts.objc3c_toolchain.source_graph import read_suite
+    suite = write_suite(tmp_path, A={}, B={}, C={})
+    _, signature = read_suite(suite, ())
+    for name in 'ABC':
+        directory = tmp_path / name
+        directory.mkdir()
+        errors = [] if name == 'B' else ['stdout differs']
+        (directory / 'tests.json').write_text(json.dumps({
+            'schema': 'objc3c.workspace-test-report.v1', 'suite_sha256': signature,
+            'status': 'FAIL' if errors else 'PASS', 'failed': len(errors),
+            'cases': {name: {'product': 'Left', 'errors': errors}}}))
+
+    def run(*names):
+        flags = [part for name in names for part in ('--failed-from', str(tmp_path / name))]
+        return run_suite_cli(applications, suite, '--test-plan', *flags)
+
+    assert run('C', 'A', 'B')['cases'] == ['A', 'C']
+    with pytest.raises(ValueError, match='no failed'):
+        run('B')
+    with pytest.raises(ValueError, match='duplicate'):
+        run('A', 'A')
+    edit(tmp_path / 'A/tests.json', lambda data: data.update(failed=0))
+    with pytest.raises(ValueError, match='inconsistent'):
+        run('A')
+    write_suite(tmp_path, C={'stdout': 'changed'})
+    with pytest.raises(ValueError, match='stale'):
+        run('C')
