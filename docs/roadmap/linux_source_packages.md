@@ -2,8 +2,8 @@
 
 The installed `objc3c-build` command builds an explicit local package graph with
 the qualified native compiler. It resolves exact package identities, builds each
-module once in dependency order, imports locked semantic interfaces, links the
-application and runs it. No dependency is fetched or selected by version range.
+module once in dependency order, imports locked semantic interfaces and produces
+libraries or a linked application. Application builds also run the result. No dependency is fetched or selected by version range.
 
 ```sh
 cp -R "$OBJC3C_SDK_ROOT/share/objc3c/examples/packages" ./packages
@@ -32,8 +32,9 @@ artifact set before testing reuse and invalidation.
 ## Workspace and package contracts
 
 A workspace uses `schema: "objc3c.source-workspace.v4"`, a `packages` array of
-relative package-manifest paths, and an `application` object. The application
-specifies a relative `root`, relative `source`, explicit `language`, `standard`,
+relative package-manifest paths, and one product declaration. Use `application`
+for one executable, `applications` for named executables or `libraries` for
+library roots. Each application specifies a relative `root`, relative `source`, explicit `language`, `standard`,
 `ownership`, and `dependencies`.
 
 Each package manifest uses `schema: "objc3c.source-package.v4"`, a canonical
@@ -51,8 +52,8 @@ A plain C++ provider can specify `"provider_language": "c++"` and
 `"provider_ownership": "none"` to export a checked C ABI to Objective-C++.
 Its dependency-free provider source uses the same C++ standard as the application.
 Unknown fields, duplicate modules/edges, unresolved locks and cycles are errors.
-Unused declarations are validated, but only the application's dependency closure
-is built.
+The planner validates unused declarations and builds the dependencies reachable
+from the requested application or library roots.
 
 Use `objc3c-build --workspace ./packages/workspace.json --plan` or
 `npm run objc3c -- build-packages --workspace ./packages/workspace.json --plan`
@@ -105,6 +106,93 @@ flowchart TD
   Left -->|public| Leaf[fixture.Leaf]
   Right -->|private| Leaf
 ```
+
+## Build several applications together
+
+The development builder after Preview 3 can share modules across executables.
+The [Parcel Quotes workspace](../../showcase/parcel-quotes/workspace.json)
+builds a sample client, a smoke test and a rate audit against one Objective-C++ library.
+From the repository root with the SDK activated, run the following commands.
+
+```sh
+python3 -B -m scripts.objc3c_toolchain build-packages \
+  --workspace showcase/parcel-quotes/workspace.json --plan
+python3 -B -m scripts.objc3c_toolchain build-packages \
+  --workspace showcase/parcel-quotes/workspace.json --output-dir out/quotes --jobs 2
+cat out/quotes/applications/Quotes/execution.log
+```
+
+Each key in `applications` is an ASCII identifier or a sequence of identifiers
+separated by dots. Its value has the same fields as a single application.
+Give each application its own source root. Refer to a named consumer as
+`@application.Quotes` in a workspace registry lock.
+
+Use `--product Smoke` to build just the smoke test. Repeat `--product` to select
+several executables or several declared library roots. The planner validates
+unselected manifests too. The selected products share one compilation of each
+provider. Each executable has its own dependency order and links only its
+transitive providers, including private dependencies needed at link time.
+Inspect `applications` in the plan for visible imports and link order.
+
+The builder runs up to `--jobs` compiler processes, then up to that many
+linkers. All links must succeed before any executable is replaced or run.
+Applications run in name order. Each gets its own `application.bin`,
+`link.log` and `execution.log` under `applications/NAME/`. A failed execution
+stops the build. Pass `--build-only` to skip execution, for example when the
+application needs interactive input. The build report records `executed`
+and the executable digest for each selected application.
+
+When you switch products, the last successful report retains inactive
+compilation records. The builder rechecks those records when you select
+the product again. Inactive modules do not enter the current installation
+inventory or the published package.
+
+## Split a library or application across source files
+
+Use `implementation_sources` for additional translation units. Keep exported
+declarations in the primary package source or in headers it includes. Only
+that source emits the public semantic interface. For example, this library
+builds three Objective-C++ files and exposes one public function.
+
+```json
+{
+  "schema": "objc3c.source-package.v4",
+  "name": "Shipping.Rates",
+  "package": "shipping-rates-v1",
+  "source": "rates.mm",
+  "implementation_sources": ["domestic/cost.mm", "international/cost.mm"],
+  "language": "objective-c++",
+  "standard": "c++20",
+  "ownership": "arc",
+  "provider_ownership": "arc",
+  "dependencies": [],
+  "exports": ["quote"]
+}
+```
+
+All source files use the provider's language, standard and ownership mode.
+Paths are relative to the package or application root. Each file must resolve
+to a distinct source inside that root. Repeated basenames in different
+directories have separate output paths. Private functions in library files
+use the same module identity as the primary file. Put shared declarations
+in headers inside the source root.
+
+Each translation unit inherits the direct dependency list. Use `unit_imports`
+to narrow it for a particular file. For example, the
+[rate audit](../../showcase/parcel-quotes/audit/application.json) declares
+`"unit_imports": {"main.mm": []}`. The entry point uses a local header and
+`policy.mm` imports the quotes module. Keys are normalized relative paths.
+Values must name distinct direct dependencies. An override can restrict any
+application file or library implementation file. The library's primary source
+keeps its complete public interface contract.
+
+The builder schedules files within the existing worker budget and tracks
+header lookups and dependencies per file. A private edit recompiles the
+affected file and recombines the module with the SDK's relocatable linker.
+The resulting package still contains one object, one interface and one
+sidecar per module. The build report lists `translation_units`, the primary
+compilation's `primary_reused` flag and the `combined` object's digest and
+reuse status. An unchanged public interface permits reuse by importers.
 
 ## Reuse and retained records
 
@@ -186,3 +274,64 @@ Every package requires an `exports` array. Select native root declaration names
 or use `["*"]` for the complete supported surface. See the
 [public module surface contract](linux_public_module_surfaces.md) for private
 type checks and incremental invalidation rules.
+
+## Build libraries without an application
+
+The development builder after Preview 3 accepts a nonempty `libraries` array
+of exact module and package identities. Choose either libraries or an application
+in one workspace. For example, save this manifest beside the installed package
+example's `workspace.json`.
+
+```json
+{
+  "schema": "objc3c.source-workspace.v4",
+  "packages": ["leaf/package.json", "left/package.json", "right/package.json"],
+  "libraries": [
+    { "name": "fixture.Left", "package": "left-v1" },
+    { "name": "fixture.Right", "package": "right-v1" }
+  ]
+}
+```
+
+```sh
+objc3c-build --workspace ./packages/libraries.json --plan
+objc3c-build --workspace ./packages/libraries.json --output-dir ./libraries --jobs 2
+objc3c-package publish --build-dir ./libraries --store ./published \
+  --module fixture.Left left-v1
+```
+
+The scheduler builds Leaf once, then Left and Right can compile concurrently.
+There is no application compile, link or execution step. The report lists the
+library identities and records null executable fields. The last command publishes
+Left and Leaf. Omit `--module` to publish all three modules.
+
+## Import installed packages into local libraries
+
+A workspace can also declare a `binary_packages` array. Install or restore
+packages under the workspace, separate from every source root and build output.
+Each directory is relative to the workspace manifest. Use the full content digest
+from the publisher for both occurrences of `CONTENT_SHA256` below.
+
+```json
+{
+  "schema": "objc3c.source-workspace.v4",
+  "packages": ["right/package.json", "top/package.json"],
+  "binary_packages": [
+    { "directory": "installed/CONTENT_SHA256", "content_sha256": "CONTENT_SHA256" }
+  ],
+  "libraries": [{ "name": "fixture.Top", "package": "top-v1" }]
+}
+```
+
+With the Left publication above, Top imports installed Left and local Right.
+Both branches share installed Leaf. Keep the usual dependency declarations,
+visibility and package identities in the local manifests. The selected providers
+must match the SDK seal, target and optimization. Identical modules shared by
+installed packages are staged once. A local module with the same name as an
+installed one is an error.
+
+The plan records interface paths and content digests for installed providers.
+The build verifies each supplied package, stages the selected objects and
+interfaces, and checks them again before publication. Warm builds reuse unchanged
+copies. Publishing Top includes its entire selected dependency graph, so the next
+consumer can use the resulting package without either producer workspace.

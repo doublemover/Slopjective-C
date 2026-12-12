@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -40,6 +41,21 @@ def registry_command(sdk: Path, work: Path, *arguments: str, rejection: str | No
     return json.loads(result.stdout)
 
 
+@contextmanager
+def serve_snapshot(publication: dict):
+    host = Path(publication['snapshot']).parent
+    handler = partial(RegistryHandler, directory=host)
+    with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/{Path(publication['snapshot']).name}"
+            yield url
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def qualify_hosted_registry(sdk: Path, root: Path, publication: dict, application: Path,
                             selection: list[tuple[str, str]], modules: list[str]) -> dict:
     host = Path(publication['snapshot']).parent
@@ -58,34 +74,26 @@ def qualify_hosted_registry(sdk: Path, root: Path, publication: dict, applicatio
         return {'sdk_seal': report['sdk_seal'], 'executable_sha256': report['executable_sha256'],
                 'provider_compilations': report['provider_compilations']}
 
-    handler = partial(RegistryHandler, directory=host)
-    with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
-        worker = Thread(target=server.serve_forever)
-        worker.start()
+    with serve_snapshot(publication) as url:
+        lock = ['fetch', '--index-url', url, '--index-sha256', publication['index_sha256']]
+        local = ['--store', str(store)]
+        registry_command(sdk, root, *lock, '--content-sha256', '0' * 64, *module_args, *local,
+                         rejection='registry does not contain the requested package content lock')
+        fetch = [*lock, '--content-sha256', identity]
+        registry_command(sdk, root, *fetch, '--module', selection[0][0], 'wrong-package-lock', *local,
+                         rejection='registry entry does not match the requested module identity locks')
+        unavailable = archive.with_suffix('.unavailable')
+        archive.rename(unavailable)
         try:
-            url = f"http://127.0.0.1:{server.server_port}/{Path(publication['snapshot']).name}"
-            lock = ['fetch', '--index-url', url, '--index-sha256', publication['index_sha256']]
-            local = ['--store', str(store)]
-            registry_command(sdk, root, *lock, '--content-sha256', '0' * 64, *module_args, *local,
-                             rejection='registry does not contain the requested package content lock')
-            fetch = [*lock, '--content-sha256', identity]
-            registry_command(sdk, root, *fetch, '--module', selection[0][0], 'wrong-package-lock', *local,
-                             rejection='registry entry does not match the requested module identity locks')
-            unavailable = archive.with_suffix('.unavailable')
-            archive.rename(unavailable)
-            try:
-                registry_command(sdk, root, *fetch, *module_args, *local, rejection='registry archive is unavailable')
-            finally:
-                unavailable.rename(archive)
-            if (store / identity).exists() or (store / '.registry').exists():
-                raise ValueError('rejected registry fetch populated the cache')
-            online = registry_command(sdk, root, *fetch, *module_args, *local)
-            if online['cache_hit'] or online['archive_sha256'] != publication['archive_sha256']:
-                raise ValueError('hosted consumer did not fetch the pinned archive')
-            online_execution = execute('online', online)
+            registry_command(sdk, root, *fetch, *module_args, *local, rejection='registry archive is unavailable')
         finally:
-            server.shutdown()
-            worker.join()
+            unavailable.rename(archive)
+        if (store / identity).exists() or (store / '.registry').exists():
+            raise ValueError('rejected registry fetch populated the cache')
+        online = registry_command(sdk, root, *fetch, *module_args, *local)
+        if online['cache_hit'] or online['archive_sha256'] != publication['archive_sha256']:
+            raise ValueError('hosted consumer did not fetch the pinned archive')
+        online_execution = execute('online', online)
 
     shutil.rmtree(host)
     relocated = root / 'relocated registry store'
@@ -125,6 +133,30 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
         if old != new:
             old.rename(new)
         app.update(language=language, standard=standard, ownership=ownership, source=new.name)
+        if optimization == 'O0':
+            # Two private translation units with the same basename exercise module
+            # ownership, independent output directories and relocatable publication.
+            leaf = sources / 'leaf'
+            leaf_manifest = leaf / 'package.json'
+            leaf_config = json.loads(leaf_manifest.read_bytes())
+            unit = 'support' + suffix
+            leaf_config['implementation_sources'] = [unit, 'nested/' + unit]
+            packages.write_json(leaf_manifest, leaf_config)
+            primary = leaf / leaf_config['source']
+            body = primary.read_text()
+            if 'int leaf(void) { return 40; }' not in body:
+                raise ValueError('installed leaf no longer contains the expected implementation')
+            primary.write_text(body.replace('int leaf(void) { return 40; }',
+                'int leaf(void) { extern int private_answer(void); return private_answer(); }'))
+            (leaf / unit).write_text('int private_answer(void) { extern int base(void); return base() + 1; }\n')
+            (leaf / 'nested').mkdir()
+            (leaf / 'nested' / unit).write_text('int base(void) { return 39; }\n')
+            app['implementation_sources'] = [unit]
+            new.write_text(new.read_text().replace('int main(void) {',
+                'int check_answer(void);\nint main(void) { if (check_answer()) return 15;'))
+            (new.parent / unit).write_text(
+                '#ifdef __OBJC__\n@import fixture.Top;\nint check_answer(void) { return @fixture.Top.answer() != 42; }\n'
+                '#else\nint check_answer(void) { return answer() != 42; }\n#endif\n')
         workspace.write_text(json.dumps(config))
         built = root / 'built'
         build_graph(sdk, workspace, built, optimization)
@@ -155,14 +187,18 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
         client = root / 'client'
         client.mkdir()
         shutil.copyfile(new, client / new.name)
+        for unit in app.get('implementation_sources', []):
+            shutil.copyfile(new.parent / unit, client / unit)
         application = client / 'application.json'
-        application.write_text(json.dumps({'schema': packages.CONSUMER, **{key: app[key] for key in ('source', *packages.MODE, 'dependencies')}}))
+        application.write_text(json.dumps({'schema': packages.CONSUMER, **{key: value for key, value in app.items() if key != 'root'}}))
         shutil.rmtree(sources)
         shutil.rmtree(built)
         shutil.rmtree(root / 'publication')
         archive.unlink()
         report = packages.consume(sdk, package, published['content_sha256'], application, root / 'consumer')
-        if report['provider_compilations'] or len(report['commands']) != 2 or len(report['modules']) != 4:
+        expected_units = 2 if optimization == 'O0' else 1
+        if (report['provider_compilations'] or report['consumer_compilations'] != expected_units or
+                len(report['commands']) != expected_units + 1 or len(report['modules']) != 4):
             raise ValueError('binary consumer rebuilt a provider or lost its dependency closure')
         packages.write_json(output / (label + '-consumer.json'), report)
         negatives = []
@@ -234,12 +270,106 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
                   'content_sha256': published['content_sha256'], 'sdk_seal': report['sdk_seal'],
                   'archive_sha256': exported['archive_sha256'], 'archive_inspection_reproduced': True,
                   'modules': report['modules'], 'provider_compilations': 0, 'relocated': True,
+                  'consumer_compilations': report['consumer_compilations'],
                   'producer_sources_removed': True, 'failed_consumer_record_removed': True,
                   'rejected_object_preserved': True, 'rejections': negatives}
         if publication is not None:
             result['hosted_registry'] = qualify_hosted_registry(sdk, root, publication, application, selection,
                                                                 report['modules'])
         return result
+
+
+def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: list, expected: dict) -> dict:
+    host = root / 'composed registry'
+    store = root / 'restored providers'
+    lock_file = application.with_name('dependencies.lock.json')
+    for path, signature in providers:
+        publication = registry_command(sdk, root, 'registry-publish', '--package', str(path),
+                                       '--content-sha256', signature, '--registry-dir', str(host))
+    with serve_snapshot(publication) as url:
+        lock = registry_command(sdk, root, 'lock', '--application', str(application), '--index-url', url,
+                                '--index-sha256', publication['index_sha256'], '--resolve')
+        packages.write_json(lock_file, lock)
+        provider_manifest = sdk / 'share/objc3c/examples/packages/top/package.json'
+        library_lock = registry_command(sdk, root, 'lock', '--library', str(provider_manifest), '--index-url', url,
+                                        '--index-sha256', publication['index_sha256'], '--resolve')
+        packages.write_json(root / 'library.lock.json', library_lock)
+        restored = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(store))
+        if len(restored['packages']) != 2 or any(row['cache_hit'] for row in restored['packages']):
+            raise ValueError('cold registry restore did not fetch both independent providers')
+    shutil.rmtree(host)
+    relocated = root / 'moved providers'
+    store.rename(relocated)
+    args = ['build', '--application', str(application), '--lock-file', str(lock_file), '--offline',
+            '--store', str(relocated), '--output-dir', str(root / 'locked consumer')]
+    built = registry_command(sdk, root, *args)
+    receipt = built['registry']
+    if (built['provider_compilations'] or built['module_package_content_sha256'] != expected or
+            len([arg for arg in built['commands'][1] if arg.endswith('/module.o')]) != len(expected) or
+            receipt['lock_sha256'] != restored['lock_sha256'] or len(receipt['packages']) != 2 or
+            not all(row['cache_hit'] for row in receipt['packages'])):
+        raise ValueError('offline registry build failed to reuse the locked shared provider')
+    lock['contract']['dependencies'][0]['package'] = 'wrong-identity'
+    packages.write_json(lock_file, lock)
+    registry_command(sdk, root, *args, rejection='consumer dependencies or mode differ from the registry lock')
+    if (root / 'locked consumer/consumer-report.json').exists():
+        raise ValueError('rejected locked build retained a stale success report')
+    return {'status': 'PASS', 'index_sha256': receipt['index_sha256'], 'lock_sha256': receipt['lock_sha256'],
+            'providers': receipt['providers'], 'executable_sha256': built['executable_sha256'],
+            'offline': True, 'stale_identity_rejected': True}
+
+
+def qualify_mixed_workspace(sdk: Path, root: Path, providers: list) -> dict:
+    """Compile a local re-exporter over two relocated providers and republish the closure."""
+    example = sdk / 'share/objc3c/examples/packages'
+    for name in ('app', 'top'):
+        shutil.copytree(example / name, root / name)
+    config = json.loads((example / 'workspace.json').read_bytes())
+    config['packages'] = ['top/package.json']
+    config['binary_packages'] = [{'directory': path.relative_to(root).as_posix(), 'content_sha256': sha}
+                                 for path, sha in providers]
+    workspace = root / 'mixed.json'
+    packages.write_json(workspace, config)
+    output = root / 'mixed build'
+    cold = build_graph(sdk, workspace, output, 'O2')
+    warm = build_graph(sdk, workspace, output, 'O2')
+    imported = sorted(name for name, node in cold['nodes'].items() if 'binary_sha256' in node)
+    if (imported != ['fixture.Leaf', 'fixture.Left', 'fixture.Right'] or
+            any('argv' in cold['nodes'][name] for name in imported) or
+            not all(node['reused'] for node in warm['nodes'].values()) or
+            cold['executable_sha256'] != warm['executable_sha256']):
+        raise ValueError('mixed package build did not reuse its verified providers and local compilation')
+    library = {key: value for key, value in config.items() if key != 'application'}
+    library['binary_packages'] = [{'consumer': 'fixture.Top', 'store': 'moved providers',
+                                   'lock_file': 'library.lock.json'}]
+    library['libraries'] = [{'name': 'fixture.Top', 'package': 'top-v1'}]
+    packages.write_json(workspace, library)
+    shutil.rmtree(output)
+    libraries = build_graph(sdk, workspace, output, 'O2')
+    if (libraries['executable'] is not None or (output / 'application.bin').exists() or
+            '@application' in libraries['nodes'] or libraries['modules'] != cold['modules']):
+        raise ValueError('library-only build ran an application or changed the module interfaces')
+    selected = {}
+    for side, (_, expected) in zip(('Left', 'Right'), providers, strict=True):
+        name = 'fixture.' + side
+        subset = packages.publish(sdk, output, root / 'combined', selections=[(name, side.lower() + '-v1')])
+        if subset['content_sha256'] != expected:
+            raise ValueError('selective publication changed the installed closure: ' + name)
+        selected[name] = expected
+    published = packages.publish(sdk, output, root / 'combined')
+    shutil.rmtree(output)
+    shutil.rmtree(root / 'top')
+    client = root / 'app/application.json'
+    app = dict(config['application'])
+    del app['root']
+    packages.write_json(client, {**app, 'schema': packages.CONSUMER})
+    final = packages.consume(sdk, Path(published['package']), published['content_sha256'], client,
+                             root / 'combined consumer')
+    if final['modules'] != cold['order'] or final['provider_compilations']:
+        raise ValueError('republished mixed closure lost an installed dependency')
+    return {'status': 'PASS', 'binary_modules': imported, 'warm_reuse': sorted(warm['nodes']),
+            'content_sha256': published['content_sha256'], 'republished_modules': final['modules'],
+            'selected_publications': selected, 'libraries': libraries['libraries']}
 
 
 def qualify_composition(sdk: Path, output: Path) -> dict:
@@ -292,6 +422,8 @@ def qualify_composition(sdk: Path, output: Path) -> dict:
                 result['module_package_content_sha256'] != expected or len(objects) != len(expected)):
             raise ValueError('composed consumer did not link the expected unique provider objects')
 
+        locked = qualify_locked_build(sdk, root, application, [primary, additional], expected)
+        mixed = qualify_mixed_workspace(sdk, root, [primary, additional])
         # The presence of the left closure cannot expose its public path when
         # the client imports only the right closure's private dependency.
         config['dependencies'] = direct[1:]
@@ -310,7 +442,8 @@ def qualify_composition(sdk: Path, output: Path) -> dict:
             raise ValueError('unselected package exposed a private transitive module')
         packages.write_json(output / 'composition-consumer.json', result)
         return {'status': 'PASS', 'packages': result['package_content_sha256s'],
-                'module_packages': expected, 'linked_objects': len(objects),
+                'module_packages': expected, 'linked_objects': len(objects), 'locked_build': locked,
+                'mixed_workspace': mixed,
                 'relocated': True, 'producer_sources_removed': True, 'private_visibility_rejected': True}
 
 

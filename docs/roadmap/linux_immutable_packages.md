@@ -74,7 +74,8 @@ together and supply the index digest from a trusted release record. The fetch
 command verifies the index, archive bytes, exact native module locks and
 producing SDK before installation. Add `--offline` to replay the same index
 and package locks from the verified local store without a network request.
-[Hosted package registry](linux_hosted_package_registry.md)
+For an application with several direct imports, [lock and build the application](linux_hosted_package_registry.md#lock-and-build-an-application)
+from one registry snapshot and reuse the entire store offline.
 
 ```sh
 objc3c-package registry-publish --package ./published/CONTENT_SHA256 \
@@ -144,3 +145,42 @@ leaf do not export siblings. Class static members and friend functions belong
 to their class root. Native import regenerates and compares these root identities
 against the parsed source, and semantic fingerprints bind them. Schema 2.1
 interfaces require regeneration for this cutover.
+
+## Publish selected libraries
+
+In the development CLI after Preview 3, repeat `--module NAME PACKAGE` on
+`publish` to select exact roots from a completed build. The publisher verifies
+the entire installation inventory first. It includes every provider needed
+to link those roots, including private dependencies, without changing import
+visibility. Duplicate or unknown locks fail before publication. Selection order
+does not affect the digest.
+
+```sh
+objc3c-package publish --build-dir ./package-build --store ./published \
+  --module fixture.Left left-v1 --module fixture.Right right-v1
+```
+
+The [library workspace guide](linux_source_packages.md#build-libraries-without-an-application)
+shows how to build only the requested libraries, combine local modules with
+installed providers and republish the result.
+
+## Link without running
+
+The development CLI accepts `--build-only` on both `objc3c-package consume`
+and `objc3c-package build`. It compiles and links the client, verifies the
+inputs and records the executable digest with `executed` set to false.
+The output directory contains `application.bin`. The builder clears the
+previous execution log so a link-only build cannot appear to have run.
+
+## Multi-file consumers
+
+Both `consume` and registry `build` accept [multi-file applications](linux_source_packages.md#split-a-library-or-application-across-source-files).
+Use `--jobs N` to compile up to N source files concurrently. Each file gets
+its own dependency record, object and command log. The linker receives the
+primary object first, then the implementation objects in manifest order and
+the verified provider objects. The report records `consumer_compilations`
+separately from `provider_compilations`.
+
+The O0 qualification cases exercise a three-file provider and a two-file client
+across the eight supported language, standard and ownership combinations. The
+client runs after the producer sources and original build tree have been removed.

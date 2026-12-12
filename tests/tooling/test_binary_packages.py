@@ -18,6 +18,7 @@ import pytest
 
 from scripts.objc3c_toolchain import binary_packages as packages
 from scripts.objc3c_toolchain import package_registry as registry
+from scripts.objc3c_toolchain import source_graph as graph
 
 
 def test_installed_shared_library_accepts_one_versioned_soname_without_a_development_link(tmp_path):
@@ -745,3 +746,450 @@ def test_namespace_ancestors_do_not_expand_leaf_export_policy(bundle, tmp_path):
         row['artifacts'][str(path.relative_to(source))] = packages.digest(path)
     (source / 'package.json').write_text(json.dumps(manifest))
     assert packages.install(source, packages.content_hash(manifest), tmp_path / 'store')['status'] == 'PASS'
+
+
+@pytest.fixture
+def locked_client(bundle, tmp_path):
+    _, _, signature = bundle
+    client = tmp_path / 'client'
+    client.mkdir()
+    (client / 'main.mm').write_text('int main() { return 0; }')
+    application = client / 'application.json'
+    config = {'schema': packages.CONSUMER, 'language': 'objective-c++', 'standard': 'c++20',
+              'ownership': 'arc', 'source': 'main.mm', 'dependencies': [
+                  {'name': 'fixture.Top', 'package': 'top-v1', 'visibility': 'private', 'spi': ['Tools', 'Admin']},
+                  {'name': 'fixture.Leaf', 'package': 'leaf-v1', 'visibility': 'public'}]}
+    application.write_text(json.dumps(config))
+    pins = [(edge['name'], signature) for edge in config['dependencies']]
+    return application, config, pins
+
+
+def test_lock_cli_is_canonical_and_requires_no_sdk(locked_client, tmp_path):
+    application, config, pins = locked_client
+    args = ['lock', '--application', application, '--index-url', 'https://example.org/index.json',
+            '--index-sha256', 'd' * 64]
+    first, _ = package_cli(tmp_path, 'default', [*args, '--provider', *pins[0], '--provider', *pins[1]])
+    assert first.returncode == 0, first.stderr
+    config['dependencies'][0]['spi'].reverse()
+    config['dependencies'].reverse()
+    application.write_text(json.dumps(config))
+    second, _ = package_cli(tmp_path, 'default', [*args, '--provider', *pins[1], '--provider', *pins[0]])
+    assert first.stdout == second.stdout
+    assert json.loads(first.stdout)['providers'] == dict(pins)
+    assert str(tmp_path) not in first.stdout
+    for extra in ([], ['--provider', *pins[0]], ['--provider', 'Unexpected', pins[1][1]]):
+        bad, _ = package_cli(tmp_path, 'default', [*args, '--provider', *pins[0], *extra])
+        assert bad.returncode == 1 and not bad.stdout and 'provider' in bad.stderr
+
+
+@pytest.mark.parametrize('change', ['ownership', 'standard', 'identity', 'visibility', 'spi', 'duplicate', 'extra'])
+def test_build_rejects_drift_before_fetch(locked_client, tmp_path, monkeypatch, change):
+    application, config, pins = locked_client
+    lock = registry.make_lock(application, 'https://example.org/index.json', 'a' * 64, pins)
+    edge = config['dependencies'][0]
+    if change == 'ownership':
+        config['ownership'] = 'mrc'
+    elif change == 'standard':
+        config['standard'] = 'c++23'
+    elif change == 'identity':
+        edge['package'] = 'top-v2'
+    elif change == 'visibility':
+        edge['visibility'] = 'public'
+    elif change == 'spi':
+        del edge['spi']
+    elif change == 'extra':
+        lock['extra'] = True
+    application.write_text(json.dumps(config))
+    path = tmp_path / 'lock.json'
+    path.write_text(('{"providers":{},' + json.dumps(lock)[1:]) if change == 'duplicate' else json.dumps(lock))
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    monkeypatch.setattr(registry, 'fetch_many', lambda *a, **kw: pytest.fail('unexpected fetch'))
+    with pytest.raises(ValueError, match='differ from the registry lock|duplicate package registry|expected fields'):
+        registry.build(sdk, path, tmp_path / 'store', application, tmp_path / 'out')
+    assert not (tmp_path / 'out/consumer-report.json').exists()
+    assert not (tmp_path / 'store').exists()
+
+
+def test_registry_lock_online_restore_offline_build_and_recheck(bundle, locked_client, tmp_path, monkeypatch):
+    source, manifest, signature = bundle
+    application, _, pins = locked_client
+    sdk, store, host = tmp_path / 'sdk', tmp_path / 'store', tmp_path / 'host'
+    sdk.mkdir()
+    monkeypatch.setattr(packages, 'sdk_identity', lambda _: {
+        'seal_sha256': manifest['sdk_seal'], 'target': manifest['target']})
+    publication = registry.publish(source, signature, host)
+    lock = tmp_path / 'lock.json'
+    with ThreadingHTTPServer(('127.0.0.1', 0), partial(SimpleHTTPRequestHandler, directory=host)) as server:
+        url = f'http://127.0.0.1:{server.server_port}/index.json'
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            value = registry.make_lock(application, url, publication['index_sha256'], [], resolve=True)
+            assert value == registry.make_lock(application, url, publication['index_sha256'], pins)
+            value['providers']['fixture.Top'] = 'a' * 64
+            lock.write_text(json.dumps(value))
+            with pytest.raises(ValueError, match='does not contain'):
+                registry.restore(sdk, lock, store)
+            assert not store.exists()
+            value['providers']['fixture.Top'] = signature
+            lock.write_text(json.dumps(value))
+            restored = registry.restore(sdk, lock, store)
+            assert [row['cache_hit'] for row in restored['packages']] == [False]
+        finally:
+            server.shutdown()
+            worker.join()
+    relocated = tmp_path / 'moved store'
+    store.rename(relocated)
+    monkeypatch.setattr(registry, 'urlopen', lambda *a, **kw: pytest.fail('network access'))
+    monkeypatch.setattr(packages, 'environment', lambda _: {})
+    monkeypatch.setattr(packages, 'runtime_link_flags', lambda _: [])
+
+    def run(argv, **kwargs):
+        if '--emit-object' in argv:
+            Path(argv[argv.index('--emit-object') + 1]).write_bytes(b'object')
+            Path(argv[argv.index('-MF') + 1]).write_text(f'dependencies: {application}\n')
+        elif '-fuse-ld=lld' in argv:
+            assert len([arg for arg in argv if arg.endswith('/module.o')]) == 2
+            Path(argv[argv.index('-o') + 1]).write_bytes(b'app')
+
+    monkeypatch.setattr(packages.subprocess, 'run', run)
+    output = tmp_path / 'build'
+    result = registry.build(sdk, lock, relocated, application, output, offline=True)
+    assert result['executed'] and (output / 'execution.log').exists()
+    assert result['registry']['lock_sha256'] == packages.digest(lock)
+    assert result['registry']['packages'][0]['cache_hit']
+    assert result['module_package_content_sha256'] == dict(pins)
+    assert json.loads((output / 'consumer-report.json').read_text()) == result
+    linked = registry.build(sdk, lock, relocated, application, output, offline=True, execute=False)
+    assert not linked['executed'] and not (output / 'execution.log').exists()
+    assert linked['executable_sha256'] == result['executable_sha256']
+    with pytest.raises(ValueError, match='disjoint'):
+        registry.build(sdk, lock, relocated, application, relocated / 'output', offline=True)
+    value['contract']['ownership'] = 'mrc'
+    lock.write_text(json.dumps(value))
+    with pytest.raises(ValueError, match='mode lock'):
+        registry.restore(sdk, lock, relocated, offline=True)
+    damaged = relocated / signature / 'modules/fixture.Top/module.o'
+    damaged.chmod(0o644)
+    damaged.write_bytes(b'changed')
+    with pytest.raises(ValueError, match='artifact|digest|hash'):
+        registry.restore(sdk, lock, relocated, offline=True)
+
+
+def test_lock_resolution_requires_explicit_choice_for_overlapping_providers(bundle, locked_client, tmp_path, monkeypatch):
+    source, _, signature = bundle
+    application, _, pins = locked_client
+    publication = registry.publish(source, signature, tmp_path / 'registry')
+    index = json.loads(Path(publication['snapshot']).read_bytes())
+    alternate = 'e' * 64
+    index['packages'][alternate] = {**index['packages'][signature], 'modules': {'fixture.Leaf': 'leaf-v1'}}
+    monkeypatch.setattr(registry, 'pinned_index', lambda *args: (b'', index))
+    args = (application, 'https://example.org/index.json', 'c' * 64)
+    with pytest.raises(ValueError, match='ambiguous provider for fixture.Leaf'):
+        registry.make_lock(*args, [], resolve=True)
+    with pytest.raises(ValueError, match='no matching registry provider for fixture.Top'):
+        registry.make_lock(*args, [('fixture.Leaf', signature), ('fixture.Top', alternate)], resolve=True)
+    chosen = registry.make_lock(*args, [('fixture.Leaf', alternate)], resolve=True)
+    assert chosen['providers'] == {**dict(pins), 'fixture.Leaf': alternate}
+
+
+@pytest.fixture
+def mixed_workspace(bundle, tmp_path):
+    root, _, signature = bundle
+    mode = {'language': 'objective-c++', 'standard': 'c++20', 'ownership': 'arc'}
+    local = tmp_path / 'local'
+    local.mkdir()
+    (local / 'library.mm').write_text('@import fixture.Top;\n')
+    package = {'schema': graph.PACKAGE, 'name': 'Local', 'package': 'local-v1', 'source': 'library.mm',
+               **mode, 'provider_ownership': 'arc', 'exports': ['*'], 'dependencies': [
+                   {'name': 'fixture.Top', 'package': 'top-v1', 'visibility': 'private'}]}
+    (local / 'package.json').write_text(json.dumps(package))
+    client = tmp_path / 'client'
+    client.mkdir()
+    (client / 'main.mm').write_text('@import Local;\nint main() { return 0; }')
+    data = {'schema': graph.WORKSPACE, 'packages': ['local/package.json'],
+            'binary_packages': [{'directory': root.name, 'content_sha256': signature}],
+            'application': {'root': 'client', 'source': 'main.mm', **mode, 'dependencies': [
+                {'name': 'Local', 'package': 'local-v1', 'visibility': 'private'}]}}
+    workspace = tmp_path / 'workspace.json'
+    workspace.write_text(json.dumps(data))
+    return workspace
+
+
+def test_mixed_workspace_plan_keeps_binary_identity_and_import_boundaries(mixed_workspace, bundle, tmp_path):
+    root, _, signature = bundle
+    plan = graph.workspace_plan(mixed_workspace)
+    assert plan['selected'] == ['fixture.Leaf', 'fixture.Top', 'Local']
+    assert plan['packages']['Local']['visible_imports'] == ['fixture.Leaf', 'fixture.Top']
+    assert plan['application']['visible_imports'] == ['Local']
+    top = plan['packages']['fixture.Top']
+    assert top['binary_sha256'] == signature and 'source' not in top
+    assert top['interface'] == f'{root.name}/modules/fixture.Top/fixture.Top.objc3i'
+    assert str(tmp_path) not in json.dumps(plan)
+    moved = tmp_path / 'moved'
+    moved.mkdir()
+    for path in (root, tmp_path / 'local', tmp_path / 'client', mixed_workspace):
+        path.rename(moved / path.name)
+    assert graph.workspace_plan(moved / mixed_workspace.name) == plan
+
+
+@pytest.mark.parametrize('change, diagnostic', [
+    ('missing', 'cannot be resolved'), ('hash', 'identity|content'), ('unknown', 'expected fields'),
+    ('duplicate', 'duplicate'), ('collision', 'duplicate source'), ('mode', 'standard lock'),
+    ('ownership', 'ownership lock'), ('damaged', 'artifact hash'), ('outside', 'relative path'),
+    ('malformed', 'must be an array'), ('extra-file', 'unlisted'), ('symlink', 'symlinked'),
+])
+def test_mixed_workspace_preflight(mixed_workspace, bundle, change, diagnostic):
+    root, _, _ = bundle
+    doc = json.loads(mixed_workspace.read_text())
+    entry = doc['binary_packages'][0]
+    if change == 'missing':
+        doc['binary_packages'] = []
+    elif change == 'hash':
+        entry['content_sha256'] = '0' * 64
+    elif change == 'unknown':
+        entry['override'] = True
+    elif change == 'duplicate':
+        doc['binary_packages'].append(entry)
+    elif change in ('mode', 'ownership', 'collision'):
+        path = mixed_workspace.parent / 'local/package.json'
+        local = json.loads(path.read_text())
+        if change == 'mode':
+            local['standard'] = 'c++23'
+        elif change == 'ownership':
+            local.update(ownership='mrc', provider_ownership='mrc')
+        else:
+            local['name'] = 'fixture.Top'
+        path.write_text(json.dumps(local))
+    elif change == 'damaged':
+        (root / 'modules/fixture.Leaf/module.o').write_bytes(b'changed')
+    elif change == 'outside':
+        entry['directory'] = str(root)
+    elif change == 'malformed':
+        doc['binary_packages'] = entry
+    elif change == 'extra-file':
+        (root / 'extra').touch()
+    elif change == 'symlink':
+        (root.parent / 'alias').symlink_to(root)
+        entry['directory'] = 'alias'
+    mixed_workspace.write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match=diagnostic):
+        graph.workspace_plan(mixed_workspace)
+
+
+def test_mixed_workspace_stages_verified_copies_and_repairs_output(mixed_workspace, bundle, tmp_path):
+    root, _, _ = bundle
+    config = graph.load_graph(mixed_workspace)['packages']['fixture.Leaf']
+    output = tmp_path / 'output'
+    name = 'modules/fixture.Leaf/module.o'
+    (output / name).parent.mkdir(parents=True)
+    cold = graph.stage_binary(config, output, {})
+    assert not cold['reused'] and 'argv' not in cold
+    assert graph.stage_binary(config, output, cold)['reused']
+    (output / name).write_bytes(b'changed')
+    assert not graph.stage_binary(config, output, cold)['reused']
+    assert (output / name).read_bytes() == b'native-object'
+    (root / name).write_bytes(b'changed')
+    with pytest.raises(ValueError, match='changed during staging'):
+        graph.stage_binary(config, output, cold)
+    assert (output / name).read_bytes() == b'native-object'
+
+
+@pytest.mark.parametrize('change', ['target', 'seal_sha256', 'optimization', 'output'])
+def test_mixed_workspace_rejects_incompatible_build_before_compilation(
+        mixed_workspace, bundle, tmp_path, monkeypatch, change):
+    root, manifest, _ = bundle
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    identity = {'target': manifest['target'], 'seal_sha256': manifest['sdk_seal']}
+    if change in identity:
+        identity[change] = 'other'
+    (sdk / 'objc3-sdk.json').write_text(json.dumps(identity))
+    monkeypatch.setattr(graph, 'verify_installed_sdk', lambda *a, **kw: None)
+    monkeypatch.setattr(graph, '_build_nodes', lambda *a, **kw: pytest.fail('unexpected compilation'))
+    output = (root if change == 'output' else tmp_path) / 'build'
+    with pytest.raises(ValueError, match='seal and target|optimization differs|separate'):
+        graph.build_graph(sdk, mixed_workspace, output, 'O0' if change == 'optimization' else 'O2')
+    assert not (output / 'build-report.json').exists()
+
+
+@pytest.fixture
+def publishable_graph(bundle, tmp_path, monkeypatch):
+    root, manifest, _ = bundle
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    monkeypatch.setattr(packages, 'sdk_identity', lambda _: {
+        'target': manifest['target'], 'seal_sha256': manifest['sdk_seal']})
+    build = tmp_path / 'build'
+    shutil.copytree(root / 'modules', build / 'modules')
+    inventory = {**manifest, 'schema': 'objc3c.package-installation.v4',
+                 'application_mode': {key: manifest['packages'][0][key] for key in packages.MODE}}
+    inventory['content_sha256'] = packages.content_hash(inventory)
+    packages.write_json(build / 'package-installation.json', inventory)
+    packages.write_json(build / 'build-report.json', {
+        'schema': graph.REPORT, 'status': 'PASS', 'installation': inventory})
+    return sdk, build, tmp_path / 'published'
+
+
+def test_selective_publication_is_reproducible_and_excludes_unselected_modules(publishable_graph, bundle):
+    leaf, top = ('fixture.Leaf', 'leaf-v1'), ('fixture.Top', 'top-v1')
+    subset = packages.publish(*publishable_graph, selections=[leaf])
+    path = Path(subset['package'])
+    assert not (path / 'modules/fixture.Top').exists()
+    assert list(packages.package_rows(packages.verify_package(path, subset['content_sha256']))) == ['fixture.Leaf']
+    assert packages.publish(*publishable_graph, selections=[leaf]) == subset
+    complete = packages.publish(*publishable_graph)
+    assert complete['content_sha256'] == bundle[2] != subset['content_sha256']
+    for roots in ([top], [top, leaf], [leaf, top]):
+        assert packages.publish(*publishable_graph, selections=roots) == complete
+
+
+@pytest.mark.parametrize('roots, diagnostic', [
+    ([('fixture.Top', 'wrong')], 'identity lock'),
+    ([('Missing', 'leaf-v1')], 'identity lock'),
+    ([('fixture.Top', 'top-v1')] * 2, 'duplicate publication'),
+])
+def test_selective_publication_rejects_unresolved_and_duplicate_roots(publishable_graph, roots, diagnostic):
+    with pytest.raises(ValueError, match=diagnostic):
+        packages.publish(*publishable_graph, selections=roots)
+    assert not publishable_graph[2].exists()
+
+
+def test_selective_publication_checks_the_entire_build_before_filtering(publishable_graph):
+    _, build, store = publishable_graph
+    (build / 'modules/fixture.Top/module.o').write_bytes(b'changed')
+    with pytest.raises(ValueError, match='artifact hash'):
+        packages.publish(*publishable_graph, selections=[('fixture.Leaf', 'leaf-v1')])
+    assert not store.exists()
+
+
+@pytest.fixture
+def restored_library(mixed_workspace, bundle):
+    source, _, signature = bundle
+    root = mixed_workspace.parent
+    store = root / 'restored'
+    packages.install(source, signature, store)
+    manifest = root / 'local/package.json'
+    result, _ = package_cli(root, 'default', ['lock', '--library', manifest, '--provider', 'fixture.Top', signature,
+                                              '--index-url', 'https://example.org/index.json',
+                                              '--index-sha256', 'c' * 64])
+    assert result.returncode == 0, result.stderr
+    lock = root / 'library.lock.json'
+    lock.write_text(result.stdout)
+    data = json.loads(mixed_workspace.read_text())
+    data['binary_packages'] = [{'consumer': 'Local', 'store': store.name, 'lock_file': lock.name}]
+    mixed_workspace.write_text(json.dumps(data))
+    return mixed_workspace, lock
+
+
+def test_restored_library_plan_tracks_lock_and_runs_without_network(restored_library, monkeypatch):
+    workspace, lock = restored_library
+    monkeypatch.setattr(registry, 'urlopen', lambda *a, **kw: pytest.fail('network access'))
+    plan = graph.workspace_plan(workspace)
+    assert plan['manifests'][lock.name] == packages.digest(lock)
+    assert plan['selected'] == ['fixture.Leaf', 'fixture.Top', 'Local']
+    assert plan['packages']['fixture.Top']['binary_sha256'] == json.loads(lock.read_text())['providers']['fixture.Top']
+    lock.write_text(lock.read_text() + '\n')
+    assert graph.workspace_plan(workspace)['plan_sha256'] != plan['plan_sha256']
+
+
+@pytest.mark.parametrize('case, message', [
+    ('duplicate', 'duplicate workspace registry consumer'), ('foreign', 'requires a local consumer'),
+    ('installed', 'requires a local consumer'), ('visibility', 'contract differs'),
+    ('spi', 'contract differs'), ('ownership', 'contract differs'), ('schema', 'unsupported registry lock'),
+    ('invalid', 'duplicate package registry'), ('missing', 'requires a regular manifest|No such file'),
+])
+def test_workspace_registry_contract_rejections(restored_library, case, message):
+    workspace, path = restored_library
+    data = json.loads(workspace.read_text())
+    item = data['binary_packages'][0]
+    lock = json.loads(path.read_text())
+    if case == 'duplicate':
+        data['binary_packages'].append(item)
+    elif case == 'foreign':
+        item['consumer'] = 'unknown'
+    elif case == 'installed':
+        item['consumer'] = 'fixture.Top'
+    elif case == 'visibility':
+        lock['contract']['dependencies'][0]['visibility'] = 'public'
+    elif case == 'spi':
+        lock['contract']['dependencies'][0]['spi'] = ['Internal']
+    elif case == 'ownership':
+        lock['contract']['ownership'] = 'mrc'
+    elif case == 'schema':
+        lock['schema'] = 'obsolete'
+    elif case == 'missing':
+        lock['providers']['fixture.Top'] = 'a' * 64
+    workspace.write_text(json.dumps(data))
+    path.write_text(('{"providers":{},' + json.dumps(lock)[1:]) if case == 'invalid' else json.dumps(lock))
+    with pytest.raises((FileNotFoundError, ValueError), match=message):
+        graph.workspace_plan(workspace)
+
+
+def test_standalone_workspace_builder_reads_restored_application_lock(bundle, locked_client, tmp_path):
+    source, _, signature = bundle
+    application, config, pins = locked_client
+    packages.install(source, signature, tmp_path / 'cache')
+    lock = registry.make_lock(application, 'https://example.org/index.json', 'c' * 64, pins)
+    packages.write_json(tmp_path / 'app.lock.json', lock)
+    del config['schema']
+    workspace = tmp_path / 'workspace.json'
+    packages.write_json(workspace, {
+        'schema': graph.WORKSPACE, 'packages': [], 'application': {**config, 'root': 'client'},
+        'binary_packages': [{'consumer': graph.APP, 'store': 'cache', 'lock_file': 'app.lock.json'}]})
+    helpers = tmp_path / 'installed helpers'
+    helpers.mkdir()
+    for module, name in ((graph, 'build.py'), (registry, 'package_registry.py'), (packages, 'binary_packages.py')):
+        shutil.copyfile(module.__file__, helpers / name)
+    shutil.copyfile(Path(graph.__file__).with_name('sdk_example.py'), helpers / 'sdk_example.py')
+    result = subprocess.run([sys.executable, '-B', str(helpers / 'build.py'), '--workspace', str(workspace),
+                             '--plan'], cwd=tmp_path, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    plan = json.loads(result.stdout)
+    assert plan == graph.workspace_plan(workspace)
+    assert plan['selected'] == ['fixture.Leaf', 'fixture.Top']
+    assert plan['application']['visible_imports'] == ['fixture.Leaf', 'fixture.Top']
+
+
+def test_binary_consumer_compiles_only_declared_imports_per_file(bundle, locked_client, tmp_path, monkeypatch):
+    root, manifest, signature = bundle
+    application, config, _ = locked_client
+    config.update(implementation_sources=['helper.mm'], unit_imports={'main.mm': [], 'helper.mm': ['fixture.Leaf']})
+    application.write_text(json.dumps(config))
+    helper = application.parent / 'helper.mm'
+    helper.write_text('@import fixture.Leaf;')
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    monkeypatch.setattr(packages, 'sdk_identity', lambda _: {
+        'seal_sha256': manifest['sdk_seal'], 'target': manifest['target']})
+    monkeypatch.setattr(packages, 'environment', lambda _: {})
+    monkeypatch.setattr(packages, 'runtime_link_flags', lambda _: [])
+    output = tmp_path / 'output'
+
+    def run(argv, **kwargs):
+        if '--emit-object' in argv:
+            if argv[1] == str(helper):
+                assert argv[argv.index('--import-module') + 1] == 'fixture.Leaf'
+                assert 'fixture.Top' not in argv
+            else:
+                assert '--import-module' not in argv and '--module-search-path' not in argv
+            Path(argv[argv.index('--emit-object') + 1]).write_bytes(b'unit')
+            Path(argv[argv.index('-MF') + 1]).write_text(f'dependencies: {argv[1]}\n')
+        else:
+            assert '-fuse-ld=lld' in argv
+            assert str(output / 'application-1.o') in argv
+            assert len([arg for arg in argv if arg.endswith('/module.o')]) == 2
+            Path(argv[-1]).write_bytes(b'linked')
+
+    monkeypatch.setattr(packages.subprocess, 'run', run)
+    report = packages.consume(sdk, root, signature, application, output, execute=False, jobs=2)
+    assert report['consumer_compilations'] == 2 and not report['executed']
+    assert set(report['dependencies']) == {str(helper), str(application.parent / 'main.mm')}
+    assert len(report['commands']) == 3
+
+
+@pytest.mark.parametrize('jobs', [0, -1, True])
+def test_binary_build_rejects_invalid_worker_counts_before_restore(tmp_path, jobs):
+    with pytest.raises(ValueError, match='positive integer'):
+        registry.build(tmp_path, tmp_path / 'absent', tmp_path, tmp_path, tmp_path, jobs=jobs)
