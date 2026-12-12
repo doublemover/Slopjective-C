@@ -37,6 +37,10 @@ int stdlib_records(void) {
   assert(count == 5 && copied[0] == bytes[1] && copied[4] == 0);
   assert(objc3_text_suffix(text, 2, &prefix) == 0);
   assert(objc3_runtime_stdlib_text_v2_scalar_at_checked(prefix, 0, &scalar) == 0 && scalar == 0x1f642);
+  assert(objc3_runtime_stdlib_text_v2_count_matches(text, prefix, &count) == 0 && count == 1);
+  assert(objc3_runtime_stdlib_text_v2_replace_all(text, prefix, text, &joined) == 0);
+  assert(objc3_runtime_stdlib_text_v2_scalar_count_checked(joined, &count) == 0 && count == 4);
+  assert(objc3_runtime_stdlib_text_v2_release_checked(joined) == 0);
   assert(objc3_runtime_stdlib_text_v2_replace_scalars(text, 0, 1, prefix, &joined) == 0);
   assert(objc3_runtime_stdlib_text_v2_scalar_count_checked(joined, &count) == 0 && count == 4);
   assert(objc3_runtime_stdlib_text_v2_release_checked(joined) == 0);

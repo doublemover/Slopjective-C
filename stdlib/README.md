@@ -35,7 +35,7 @@ Concrete and generic collections use opaque runtime identities, explicit
 ownership and status-returning mutation and iteration. Public declarations live
 in `native/objc3c/src/runtime/public`. Module headers live in `stdlib/include/objc3`.
 
-### Unicode text ranges
+## Unicode text ranges
 
 The development `objc3.text` module is version 2.1.0. It indexes immutable UTF-8
 by Unicode scalar. Embedded NUL is data. A grapheme such as a letter followed
@@ -71,7 +71,16 @@ An empty range inserts text and an empty replacement deletes the range.
 a source range. Both operations require an in-bounds range, including for
 empty slices, and reuse validated scalar boundaries.
 
-### Optional and error operations
+Use `objc3_runtime_stdlib_text_v2_count_matches` and
+`objc3_runtime_stdlib_text_v2_replace_all` for exact, nonoverlapping matches.
+Both take a nonempty text handle as the needle. Matching proceeds from left
+to right without normalization or case folding. Replacing `aa` in `aaaaa`
+with `b` produces `bba`. An empty replacement removes every match.
+Replacement text is never searched again. The result is an owned snapshot,
+including when there are no matches. Long needles use a prefix table to
+bound search time to the combined input and needle lengths.
+
+## Optional and error operations
 
 `okOr(value, factory)` and `orThrow(value, factory)` infer the Optional payload,
 evaluate the input once, and evaluate the factory expression only for None.

@@ -146,6 +146,116 @@ void CopyScalarRange(TextV2Value &result, const TextV2Value &source,
         base + source.scalar_offsets[i] - first));
 }
 
+// Complete UTF-8 needles start on a lead byte and end at a scalar boundary.
+// Use a bounded direct search for short needles and a prefix table for long
+// ones so repeated prefixes cannot cause quadratic rescanning.
+class TextPattern {
+ public:
+  TextPattern(const unsigned char *bytes, std::size_t length)
+      : bytes_(bytes), length_(length) {
+    if (length <= 16) return;
+    prefix_.resize(length);
+    for (std::size_t i = 1, matched = 0; i < length; ++i) {
+      matched = Advance(matched, bytes[i]);
+      prefix_[i] = static_cast<uint32_t>(matched);
+    }
+  }
+
+  std::size_t Find(const std::vector<unsigned char> &source, std::size_t start) const {
+    if (length_ > source.size() - start) return source.size();
+    if (prefix_.empty()) {
+      const auto begin = source.data() + start;
+      const auto end = source.data() + source.size();
+      return static_cast<std::size_t>(
+          std::search(begin, end, bytes_, bytes_ + length_) - source.data());
+    }
+    for (std::size_t i = start, matched = 0; i < source.size(); ++i) {
+      matched = Advance(matched, source[i]);
+      if (matched == length_) return i + 1 - length_;
+    }
+    return source.size();
+  }
+
+  template <typename Callback>
+  void Matches(const std::vector<unsigned char> &source, Callback callback) const {
+    std::size_t start = 0;
+    while (start < source.size()) {
+      const auto match = Find(source, start);
+      if (match == source.size()) break;
+      callback(match);
+      start = match + length_;
+    }
+  }
+
+ private:
+  std::size_t Advance(std::size_t matched, unsigned char byte) const {
+    while (matched && bytes_[matched] != byte) matched = prefix_[matched - 1];
+    return matched + (bytes_[matched] == byte);
+  }
+
+  const unsigned char *bytes_;
+  std::size_t length_;
+  std::vector<uint32_t> prefix_;
+};
+
+template <class Operation>
+int WithText(objc3_text_v2_t text, Operation operation) {
+  int status = OBJC3_STDLIB_V2_OK;
+  if (!TextV2Storage().With(text, kTextV2Kind, [&](const TextV2Value &value) {
+        status = operation(value);
+      }))
+    return TextV2RegistryStatus(TextV2Storage().Inspect(text, kTextV2Kind));
+  return status;
+}
+
+int FindText(objc3_text_v2_t text, const char *needle, uint64_t length,
+             uint64_t start, bool scalars, int *found, uint64_t *index) {
+  if (!found || !index || (!needle && length)) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *found = 0;
+  *index = 0;
+  if (length > kTextV2MaxBytes) return OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
+  const auto *bytes = reinterpret_cast<const unsigned char *>(needle);
+  int decoded = 0;
+  if (!TryDecodeUtf8Scalars(bytes, static_cast<int>(length), decoded, nullptr))
+    return OBJC3_STDLIB_V2_INVALID_UTF8;
+  try {
+    return WithText(text, [&](const TextV2Value &value) {
+      const auto &offsets = value.scalar_offsets;
+      if (start > (scalars ? offsets.size() - 1 : value.bytes.size()))
+        return OBJC3_STDLIB_V2_OUT_OF_BOUNDS;
+      if (!length) {
+        *found = 1;
+        *index = start;
+        return OBJC3_STDLIB_V2_OK;
+      }
+      const auto first = scalars ? offsets[start] : start;
+      if (length > value.bytes.size() - first) return OBJC3_STDLIB_V2_OK;
+      const auto match = TextPattern(bytes, length).Find(value.bytes, first);
+      if (match != value.bytes.size()) {
+        *found = 1;
+        *index = scalars ? static_cast<uint64_t>(
+            std::lower_bound(offsets.begin() + start, offsets.end(), match) - offsets.begin()) : match;
+      }
+      return OBJC3_STDLIB_V2_OK;
+    });
+  } catch (const std::bad_alloc &) { return OBJC3_STDLIB_V2_OUT_OF_MEMORY; }
+}
+
+template <typename Operation>
+int WithMatches(objc3_text_v2_t text, objc3_text_v2_t needle, Operation operation) {
+  try {
+    return WithText(text, [&](const TextV2Value &source) {
+      return WithText(needle, [&](const TextV2Value &key) -> int {
+        if (key.bytes.empty()) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+        const TextPattern pattern(key.bytes.data(), key.bytes.size());
+        std::size_t count = 0;
+        pattern.Matches(source.bytes, [&](std::size_t) { ++count; });
+        return operation(source, key, pattern, count);
+      });
+    });
+  } catch (const std::bad_alloc &) { return OBJC3_STDLIB_V2_OUT_OF_MEMORY; }
+}
+
 }  // namespace
 
 extern "C" objc3_text_v2_t objc3_runtime_stdlib_text_v2_create_utf8(
@@ -400,101 +510,56 @@ extern "C" int objc3_runtime_stdlib_text_v2_replace_scalars(
 }
 
 extern "C" int objc3_runtime_stdlib_text_v2_find_bytes(
-    objc3_text_v2_t text, const char *needle, uint64_t needle_byte_count,
-    uint64_t start_byte, int *out_found, uint64_t *out_byte_index) {
-  if (out_found == nullptr || out_byte_index == nullptr ||
-      (needle == nullptr && needle_byte_count != 0))
-    return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
-  *out_found = 0;
-  *out_byte_index = 0;
-  if (needle_byte_count > kTextV2MaxBytes)
-    return OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
-  int needle_scalars = 0;
-  if (!TryDecodeUtf8Scalars(reinterpret_cast<const unsigned char *>(needle),
-                            static_cast<int>(needle_byte_count),
-                            needle_scalars, nullptr))
-    return OBJC3_STDLIB_V2_INVALID_UTF8;
-  bool result_found = false;
-  int status = OBJC3_STDLIB_V2_OK;
-  const bool found_handle = TextV2Storage().With(text, kTextV2Kind,
-      [&](const TextV2Value &value) {
-        if (start_byte > value.bytes.size()) {
-          status = OBJC3_STDLIB_V2_OUT_OF_BOUNDS;
-          return;
-        }
-        const auto first = value.bytes.begin() +
-                           static_cast<std::ptrdiff_t>(start_byte);
-        if (needle_byte_count == 0) {
-          result_found = true;
-          *out_byte_index = start_byte;
-          return;
-        }
-        const auto needle_first = reinterpret_cast<const unsigned char *>(needle);
-        const auto needle_last = needle_first +
-                                 static_cast<std::size_t>(needle_byte_count);
-        const auto match = std::search(first, value.bytes.end(), needle_first,
-                                       needle_last);
-        if (match != value.bytes.end()) {
-          result_found = true;
-          *out_byte_index = static_cast<uint64_t>(
-              std::distance(value.bytes.begin(), match));
-        }
-      });
-  if (!found_handle) return TextV2RegistryStatus(TextV2Storage().Inspect(text, kTextV2Kind));
-  if (status != OBJC3_STDLIB_V2_OK) return status;
-  *out_found = result_found;
-  return OBJC3_STDLIB_V2_OK;
+    objc3_text_v2_t text, const char *needle, uint64_t length,
+    uint64_t start, int *found, uint64_t *index) {
+  return FindText(text, needle, length, start, false, found, index);
 }
 
 extern "C" int objc3_runtime_stdlib_text_v2_find_scalars(
-    objc3_text_v2_t text, const char *needle, uint64_t needle_byte_count,
-    uint64_t start_scalar, int *out_found, uint64_t *out_scalar_index) {
-  if (out_found == nullptr || out_scalar_index == nullptr ||
-      (needle == nullptr && needle_byte_count != 0))
-    return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
-  *out_found = 0;
-  *out_scalar_index = 0;
-  if (needle_byte_count > kTextV2MaxBytes)
-    return OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
+    objc3_text_v2_t text, const char *needle, uint64_t length,
+    uint64_t start, int *found, uint64_t *index) {
+  return FindText(text, needle, length, start, true, found, index);
+}
 
-  int needle_scalar_count = 0;
-  if (!TryDecodeUtf8Scalars(
-          reinterpret_cast<const unsigned char *>(needle),
-          static_cast<int>(needle_byte_count), needle_scalar_count, nullptr))
-    return OBJC3_STDLIB_V2_INVALID_UTF8;
+extern "C" int objc3_runtime_stdlib_text_v2_count_matches(
+    objc3_text_v2_t text, objc3_text_v2_t needle, uint64_t *out_count) {
+  if (!out_count) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *out_count = 0;
+  return WithMatches(text, needle, [&](const auto &, const auto &, const auto &, auto count) {
+    *out_count = count;
+    return OBJC3_STDLIB_V2_OK;
+  });
+}
 
-  int status = OBJC3_STDLIB_V2_OK;
-  const bool found_handle = TextV2Storage().With(text, kTextV2Kind,
-      [&](const TextV2Value &value) {
-        const auto &haystack = value.bytes;
-        const auto &scalar_offsets = value.scalar_offsets;
-        const uint64_t scalar_count = scalar_offsets.size() - 1;
-        if (start_scalar > scalar_count) {
-          status = OBJC3_STDLIB_V2_OUT_OF_BOUNDS;
-          return;
-        }
-        if (needle_byte_count == 0) {
-          *out_found = 1;
-          *out_scalar_index = start_scalar;
-          return;
-        }
-
-        const auto *needle_bytes =
-            reinterpret_cast<const unsigned char *>(needle);
-        // A valid nonempty UTF-8 needle starts with a lead byte and ends
-        // after a complete scalar. A byte match therefore spans whole scalars.
-        const auto begin = haystack.begin() + scalar_offsets[start_scalar];
-        const auto match = std::search(begin, haystack.end(), needle_bytes,
-                                       needle_bytes + needle_byte_count);
-        if (match == haystack.end()) return;
-        const auto byte = static_cast<uint32_t>(match - haystack.begin());
-        const auto scalar = std::lower_bound(scalar_offsets.begin() + start_scalar,
-                                              scalar_offsets.end(), byte);
-        *out_found = 1;
-        *out_scalar_index = static_cast<uint64_t>(scalar - scalar_offsets.begin());
+extern "C" int objc3_runtime_stdlib_text_v2_replace_all(
+    objc3_text_v2_t text, objc3_text_v2_t needle, objc3_text_v2_t replacement,
+    objc3_text_v2_t *out_text) {
+  if (!out_text) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *out_text = nullptr;
+  return WithMatches(text, needle, [&](const TextV2Value &source, const TextV2Value &key,
+                                       const TextPattern &pattern, std::size_t count) {
+    return WithText(replacement, [&](const TextV2Value &insert) -> int {
+      const auto kept = source.bytes.size() - count * key.bytes.size();
+      if (count && insert.bytes.size() > (kTextV2MaxBytes - kept) / count)
+        return OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
+      const auto removed = key.scalar_offsets.size() - 1;
+      const auto added = insert.scalar_offsets.size() - 1;
+      auto result = std::make_unique<TextV2Value>();
+      result->bytes.reserve(kept + count * insert.bytes.size());
+      result->scalar_offsets.reserve(source.scalar_offsets.size() - count * removed + count * added);
+      result->scalar_offsets.push_back(0);
+      std::size_t cursor = 0;
+      if (count) pattern.Matches(source.bytes, [&](std::size_t byte) {
+        auto scalar = cursor;
+        while (source.scalar_offsets[scalar] < byte) ++scalar;
+        CopyScalarRange(*result, source, cursor, scalar);
+        CopyScalarRange(*result, insert, 0, added);
+        cursor = scalar + removed;
       });
-  return found_handle ? status :
-      TextV2RegistryStatus(TextV2Storage().Inspect(text, kTextV2Kind));
+      CopyScalarRange(*result, source, cursor, source.scalar_offsets.size() - 1);
+      return PublishValidatedText(std::move(result), out_text);
+    });
+  });
 }
 
 extern "C" int objc3_runtime_stdlib_text_v2_concat(

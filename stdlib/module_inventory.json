@@ -64,7 +64,7 @@
         "scalar lookup and UTF-8 byte boundary conversion",
         "bulk UTF-8 copy, range replacement and builder range append",
         "concatenation",
-        "search",
+        "byte and scalar search, nonoverlapping match counts and replacement",
         "reusable builders",
         "explicit status and ownership"
       ],

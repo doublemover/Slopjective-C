@@ -10,6 +10,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -323,10 +324,79 @@ void ScalarRanges() {
          == OBJC3_STDLIB_V2_STALE_HANDLE && !out);
   assert(objc3_runtime_stdlib_text_v2_release_checked(source) == 0);
 }
+
+void TextPatterns() {
+  auto make = [](std::string_view bytes) {
+    objc3_text_v2_t result = nullptr;
+    assert(objc3_runtime_stdlib_text_v2_create_utf8_checked(bytes.data(), bytes.size(), &result) == 0);
+    return result;
+  };
+  auto check = [&](std::string_view input, std::string_view pattern, std::string_view replacement,
+                   std::string_view expected, uint64_t matches) {
+    auto source = make(input), needle = make(pattern), insert = make(replacement);
+    objc3_text_v2_t result = nullptr;
+    uint64_t count = UINT64_MAX;
+#ifdef OBJC3_TEXT_CONSTRUCTION_TESTING
+    objc3_test_text_construction_reset();
+#endif
+    assert(objc3_runtime_stdlib_text_v2_count_matches(source, needle, &count) == 0 && count == matches);
+    assert(objc3_runtime_stdlib_text_v2_replace_all(source, needle, insert, &result) == 0);
+#ifdef OBJC3_TEXT_CONSTRUCTION_TESTING
+    assert(objc3_test_text_decode_calls() == 0 && objc3_test_text_copied_bytes() == expected.size());
+#endif
+    for (auto text : {source, needle, insert})
+      assert(objc3_runtime_stdlib_text_v2_release_checked(text) == 0);
+    assert(Bytes(result) == std::vector<uint8_t>(expected.begin(), expected.end()));
+    auto reference = make(expected);
+    uint64_t length = 0, actual = 0;
+    assert(objc3_runtime_stdlib_text_v2_scalar_count_checked(reference, &length) == 0);
+    assert(objc3_runtime_stdlib_text_v2_scalar_count_checked(result, &actual) == 0 && length == actual);
+    for (uint64_t i = 0; i < length; ++i) {
+      uint32_t left = 0, right = 0;
+      assert(objc3_runtime_stdlib_text_v2_scalar_at_checked(reference, i, &left) == 0);
+      assert(objc3_runtime_stdlib_text_v2_scalar_at_checked(result, i, &right) == 0 && left == right);
+    }
+    assert(objc3_runtime_stdlib_text_v2_release_checked(reference) == 0);
+    assert(objc3_runtime_stdlib_text_v2_release_checked(result) == 0);
+  };
+  check("aaaaa", "aa", "b", "bba", 2);
+  check("aaa", "a", "aa", "aaaaaa", 3);
+  check("xyz", "xyzw", "", "xyz", 0);
+  check("", "x", "a", "", 0);
+  check("a🙂雪🙂b", "🙂", "", "a雪b", 2);
+  check(std::string_view("a\0b\0", 4), std::string_view("\0", 1), "é", "aébé", 2);
+  const std::string long_key = std::string(8192, 'a') + 'b';
+  check(long_key + long_key + "x", long_key, "🙂", "🙂🙂x", 2);
+  const std::string prefix(131072, 'a');
+  auto text = make("雪" + prefix + "b");
+  auto needle = make(long_key);
+  auto empty = make("");
+  uint64_t count = UINT64_MAX;
+  int found = 0;
+  assert(objc3_runtime_stdlib_text_v2_find_bytes(text, long_key.data(), long_key.size(),
+      0, &found, &count) == 0 && found && count == prefix.size() + 3 - 8192);
+  assert(objc3_runtime_stdlib_text_v2_find_scalars(text, long_key.data(), long_key.size(),
+      1, &found, &count) == 0 && found && count == prefix.size() + 1 - 8192);
+  assert(objc3_runtime_stdlib_text_v2_count_matches(text, empty, &count) ==
+         OBJC3_STDLIB_V2_INVALID_ARGUMENT && !count);
+  auto one = make("a");
+  objc3_text_v2_t result = text;
+  assert(objc3_runtime_stdlib_text_v2_replace_all(text, one, text, &result) ==
+         OBJC3_STDLIB_V2_CAPACITY_EXCEEDED && !result);
+#ifdef OBJC3_TEXT_CONSTRUCTION_TESTING
+  fail_text_allocation = 0;
+  const int status = objc3_runtime_stdlib_text_v2_replace_all(text, needle, empty, &result);
+  fail_text_allocation = -1;
+  assert(status == OBJC3_STDLIB_V2_OUT_OF_MEMORY && !result);
+#endif
+  for (auto handle : {text, needle, empty, one})
+    assert(objc3_runtime_stdlib_text_v2_release_checked(handle) == 0);
+}
 }  // namespace
 
 int main() {
   ScalarRanges();
+  TextPatterns();
 #ifdef OBJC3_TEXT_CONSTRUCTION_TESTING
   RawInputRejection();
   ConstructionTransactions();

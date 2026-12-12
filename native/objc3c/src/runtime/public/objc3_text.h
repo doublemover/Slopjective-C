@@ -66,6 +66,13 @@ int objc3_runtime_stdlib_text_v2_find_scalars(
 int objc3_runtime_stdlib_text_v2_find_bytes(
     objc3_text_v2_t text, const char *needle, uint64_t needle_byte_count,
     uint64_t start_byte, int *out_found, uint64_t *out_byte_index);
+// Count and replace exact, nonoverlapping matches from left to right. Empty
+// needles are invalid. Replacement bytes are never searched again.
+int objc3_runtime_stdlib_text_v2_count_matches(
+    objc3_text_v2_t text, objc3_text_v2_t needle, uint64_t *out_count);
+int objc3_runtime_stdlib_text_v2_replace_all(
+    objc3_text_v2_t text, objc3_text_v2_t needle, objc3_text_v2_t replacement,
+    objc3_text_v2_t *out_text);
 int objc3_runtime_stdlib_text_v2_concat(
     objc3_text_v2_t left, objc3_text_v2_t right,
     objc3_text_v2_t *out_text);
