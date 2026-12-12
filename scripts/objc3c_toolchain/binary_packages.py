@@ -724,8 +724,9 @@ def main(argv=None):
         command.add_argument('--store', type=Path, required=command is not restore)
         command.add_argument('--offline', action='store_true', help='verify the cached index and package without network access')
     installation.add_argument('--store', type=Path, required=True)
+    for command in (consumer, build, restore):
+        command.add_argument('--jobs', type=int, default=1, help='maximum concurrent workers per phase')
     for command in (consumer, build):
-        command.add_argument('--jobs', type=int, default=1, help='maximum concurrent compilation workers')
         command.add_argument('--build-only', action='store_true', help='link without running the application')
     consumer.add_argument('--application', type=Path, required=True)
     consumer.add_argument('--output-dir', type=Path, required=True)
@@ -764,9 +765,9 @@ def main(argv=None):
                 if (args.lock_file is None) != (args.store is None):
                     parser.error('--store is required for --lock-file and forbidden for --workspace')
                 if args.workspace:
-                    result = package_registry.restore_workspace(sdk, args.workspace, offline=args.offline)
+                    result = package_registry.restore_workspace(sdk, args.workspace, offline=args.offline, jobs=args.jobs)
                 else:
-                    result = package_registry.restore(sdk, args.lock_file, args.store, offline=args.offline)
+                    result = package_registry.restore(sdk, args.lock_file, args.store, offline=args.offline, jobs=args.jobs)
             elif args.command == 'build':
                 result = package_registry.build(sdk, args.lock_file, args.store, args.application,
                                                 args.output_dir, offline=args.offline, execute=not args.build_only, jobs=args.jobs)

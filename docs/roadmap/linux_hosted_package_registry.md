@@ -167,3 +167,23 @@ command validates the assembled graph before reporting success. A failed
 transfer can leave verified packages available for retry. Keep stores separate
 from the SDK, source directories and manifest files. Offline replay requires
 the cached index and installed packages in each declared store.
+
+## Restore providers in parallel
+
+Use `--jobs` on a workspace or a single lock. A locked build uses the same
+worker limit for restore and compilation. The two phases run in order.
+
+```sh
+objc3c-package restore --workspace workspace.json --jobs 4
+objc3c-package restore --workspace workspace.json --jobs 4 --offline
+```
+
+Restore defaults to one worker. With multiple workers, independent packages
+can download and verify concurrently. Each store serializes publication.
+Report entries stay in request order even when transfers finish out of order.
+
+During online restore, consumers in separate stores can share a pinned index
+response and a verified package with the same content digest. Each store
+gets its own copy. Offline restore checks every store independently and
+fails if a required index or package is missing. If a transfer fails, rerun
+the command to reuse any packages already installed and verified.

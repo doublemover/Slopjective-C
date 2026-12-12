@@ -1283,3 +1283,84 @@ def test_publish_each_library_from_one_verified_build(publishable_graph, bundle)
     leaf = result['libraries']['fixture.Leaf']
     assert leaf['modules'] == ['fixture.Leaf']
     assert list(packages.package_rows(packages.verify_package(Path(leaf['package']), leaf['content_sha256']))) == leaf['modules']
+
+
+def test_restore_workspace_reuses_media_across_independent_stores(hosted_workspace):
+    sdk, workspace, calls = hosted_workspace
+    data = json.loads(workspace.read_text())
+    data['binary_packages'][0]['store'] = 'other'
+    workspace.write_text(json.dumps(data))
+    result = registry.restore_workspace(sdk, workspace, jobs=4)
+    paths = [Path(item['package']) for item in result['packages']]
+    assert {path.parent.name for path in paths} == {'store', 'other'}
+    assert len(calls) == 2
+    assert all(item['cache_hit'] for item in registry.restore_workspace(
+        sdk, workspace, jobs=2, offline=True)['packages'])
+    assert len(calls) == 2
+    next((paths[1].parent / '.registry').glob('*.json')).unlink()
+    with pytest.raises(ValueError, match='offline registry replay requires the pinned index'):
+        registry.restore_workspace(sdk, workspace, jobs=2, offline=True)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize('jobs', [0, -1, True, 1.5])
+def test_invalid_restore_jobs_rejected_before_io(tmp_path, jobs):
+    missing = tmp_path / 'missing'
+    with pytest.raises(ValueError, match='positive integer'):
+        registry.restore_workspace(missing, missing, jobs=jobs)
+    with pytest.raises(ValueError, match='positive integer'):
+        registry.restore(missing, missing, missing, jobs=jobs)
+
+
+def test_concurrent_registry_transfers_preserve_order_and_offline_replay(bundle, tmp_path, monkeypatch):
+    from threading import Barrier
+    source, manifest, identity = bundle
+    hosted = tmp_path / 'hosted'
+    registry.publish(source, identity, hosted)
+    # The second archive contains only the shared leaf.
+    manifest['packages'].pop()
+    shutil.rmtree(source / 'modules/fixture.Top')
+    (source / 'package.json').write_text(json.dumps(manifest))
+    leaf = packages.content_hash(manifest)
+    publication = registry.publish(source, leaf, hosted)
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    monkeypatch.setattr(packages, 'sdk_identity',
+                        lambda _: {'seal_sha256': manifest['sdk_seal'], 'target': manifest['target']})
+    barrier = Barrier(2)
+    calls = []
+
+    def download(url, **kwargs):
+        calls.append(url)
+        if url.endswith('.zip') and barrier is not None:
+            barrier.wait(timeout=10)
+        stream = (hosted / url.removeprefix('https://example.org/')).open('rb')
+        stream.geturl = lambda: url
+        return stream
+
+    monkeypatch.setattr(registry, 'urlopen', download)
+    requests = {identity: [('fixture.Top', 'top-v1')], leaf: [('fixture.Leaf', 'leaf-v1')]}
+    args = (sdk, 'https://example.org/index.json', publication['index_sha256'], requests, tmp_path / 'store')
+    for offline in (False, True):
+        rows = registry.fetch_many(*args, offline=offline, jobs=2)
+        assert [row['content_sha256'] for row in rows] == list(requests)
+        assert all(row['cache_hit'] == offline for row in rows)
+        assert len(calls) == 3
+
+
+    # A partially completed transfer retains verified media for retry, but
+    # cannot publish a successful index for this new store.
+    retry = tmp_path / 'retry'
+    archive = Path(publication['archive'])
+    original = archive.read_bytes()
+    archive.write_bytes(original[:-1])
+    with pytest.raises(ValueError, match='archive differs'):
+        registry.fetch_many(*args[:-1], retry, offline=False, jobs=2)
+    assert not (retry / '.registry').exists()
+    assert (retry / identity).is_dir() and not (retry / leaf).exists()
+    archive.write_bytes(original)
+    barrier = None
+    calls.clear()
+    rows = registry.fetch_many(*args[:-1], retry, offline=False, jobs=2)
+    assert [row['cache_hit'] for row in rows] == [True, False]
+    assert len(calls) == 2

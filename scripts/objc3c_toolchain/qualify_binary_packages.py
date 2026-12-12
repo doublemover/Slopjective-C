@@ -294,13 +294,14 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
         library_lock = registry_command(sdk, root, 'lock', '--library', str(provider_manifest), '--index-url', url,
                                         '--index-sha256', publication['index_sha256'], '--resolve')
         packages.write_json(root / 'library.lock.json', library_lock)
-        restored = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(store))
+        restored = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(store),
+                                    '--jobs', '2')
         if len(restored['packages']) != 2 or any(row['cache_hit'] for row in restored['packages']):
             raise ValueError('cold registry restore did not fetch both independent providers')
     shutil.rmtree(host)
     relocated = root / 'moved providers'
     store.rename(relocated)
-    args = ['build', '--application', str(application), '--lock-file', str(lock_file), '--offline',
+    args = ['build', '--application', str(application), '--lock-file', str(lock_file), '--offline', '--jobs', '2',
             '--store', str(relocated), '--output-dir', str(root / 'locked consumer')]
     built = registry_command(sdk, root, *args)
     receipt = built['registry']
