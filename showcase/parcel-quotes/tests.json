@@ -1,0 +1,29 @@
+{
+  "schema": "objc3c.workspace-tests.v1",
+  "cases": {
+    "Quotes": {
+      "product": "Quotes",
+      "args": [],
+      "stdin": "",
+      "exit": 0,
+      "stdout": "Books (1250 g, standard): $8.00, 5 business days\nGlassware (750 g, express): $10.50, 2 business days\nEmpty parcel (0 g, standard): rejected, weight must be positive\nOversized carton (22000 g, express): rejected, weight exceeds 20 kg\n",
+      "stderr": ""
+    },
+    "Audit": {
+      "product": "Audit",
+      "args": [],
+      "stdin": "",
+      "exit": 0,
+      "stdout": "40006 parcel quotes verified\n",
+      "stderr": ""
+    },
+    "Smoke": {
+      "product": "Smoke",
+      "args": [],
+      "stdin": "",
+      "exit": 0,
+      "stdout": "",
+      "stderr": ""
+    }
+  }
+}

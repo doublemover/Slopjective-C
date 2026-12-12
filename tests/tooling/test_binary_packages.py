@@ -1258,3 +1258,28 @@ def test_restore_workspace_rejects_invalid_second_consumer_before_any_archive(ho
         registry.restore_workspace(sdk, workspace)
     assert all(url.endswith('index.json') for url in calls)
     assert not (workspace.parent / 'store').exists()
+
+
+def test_publish_each_library_from_one_verified_build(publishable_graph, bundle):
+    sdk, build, store = publishable_graph
+    with pytest.raises(ValueError, match='built library products'):
+        packages.publish(sdk, build, store, libraries=True)
+    report = json.loads((build / 'build-report.json').read_bytes())
+    inventory = report['installation']
+    report['libraries'] = inventory['libraries'] = {'fixture.Top': 'top-v1', 'fixture.Leaf': 'leaf-v1'}
+    del inventory['content_sha256']
+    inventory['content_sha256'] = packages.content_hash(inventory)
+    packages.write_json(build / 'package-installation.json', inventory)
+    report['library_modules'] = {'fixture.Top': ['fixture.Top'], 'fixture.Leaf': ['fixture.Leaf']}
+    packages.write_json(build / 'build-report.json', report)
+    with pytest.raises(ValueError, match='built library dependencies'):
+        packages.publish(sdk, build, store, libraries=True)
+    assert not store.exists()
+    report['library_modules']['fixture.Top'].insert(0, 'fixture.Leaf')
+    packages.write_json(build / 'build-report.json', report)
+    result = packages.publish(sdk, build, store, libraries=True)
+    assert result == packages.publish(sdk, build, store, libraries=True)
+    assert result['libraries']['fixture.Top']['content_sha256'] == bundle[2]
+    leaf = result['libraries']['fixture.Leaf']
+    assert leaf['modules'] == ['fixture.Leaf']
+    assert list(packages.package_rows(packages.verify_package(Path(leaf['package']), leaf['content_sha256']))) == leaf['modules']

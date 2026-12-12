@@ -331,7 +331,9 @@ def workspace_sources(workspace: Path):
     workspace = workspace.resolve(strict=True)
     data, workspace_hash = _read_manifest(workspace)
     optional = {'binary_packages'} if isinstance(data, dict) and 'binary_packages' in data else set()
-    product = next((key for key in ('libraries', 'applications') if isinstance(data, dict) and key in data),
+    if isinstance(data, dict) and 'applications' in data and 'libraries' in data:
+        optional.add('libraries')
+    product = next((key for key in ('applications', 'libraries') if isinstance(data, dict) and key in data),
                    'application')
     fields(data, {'schema', 'packages', product} | optional, 'workspace')
     if data['schema'] != WORKSPACE or not isinstance(data['packages'], list):
@@ -403,7 +405,7 @@ def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
         manifests[manifest_path] = digest(manifest_path)
     source_roots.extend(installed)
     libraries = {}
-    if product == 'libraries':
+    if 'libraries' in data:
         if not isinstance(data['libraries'], list) or not data['libraries']:
             raise ValueError('libraries requires a nonempty array of module and package locks')
         for item in data['libraries']:
@@ -413,6 +415,8 @@ def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
                 raise ValueError(f'library identity lock cannot be resolved: {name!r}')
             if name in libraries:
                 raise ValueError('duplicate library root: ' + name)
+            if APP + '.' + name in applications:
+                raise ValueError('ambiguous library and application product: ' + name)
             libraries[name] = item['package']
     available = set(libraries) | {key.removeprefix(APP + '.') for key in applications}
     if len(set(products)) != len(products) or set(products) - available:
@@ -467,15 +471,17 @@ def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
     declared_nodes = set(packages) | set(applications)
     for owner, config in {**packages, **applications}.items():
         declared_nodes.update(unit_name(owner, config, source) for source in config.get('units', []))
-    if libraries:
+    libraries = {name: libraries[name] for name in sorted(libraries) if not products or name in products}
+    library_orders = {}
+    for name in libraries:
         ordered.clear()
         visited.clear()
-        libraries = {name: libraries[name] for name in sorted(libraries) if not products or name in products}
-        for name in libraries:
-            visit(name)
+        visit(name)
+        library_orders[name] = list(ordered)
         union.update(dict.fromkeys(ordered))
     return {'workspace': workspace, 'libraries': libraries, 'packages': packages,
             'application': selected.get(APP), 'applications': selected, 'link_orders': orders,
+            'library_orders': library_orders,
             'source_roots': source_roots, 'declared_nodes': declared_nodes,
             'order': list(union), 'manifests': manifests, 'installed': installed}
 
@@ -723,6 +729,7 @@ def _workspace_plan(graph: dict) -> dict:
         plan['applications'] = applications
     if graph['libraries']:
         plan['libraries'] = graph['libraries']
+        plan['library_modules'] = graph['library_orders']
     return {**plan, 'plan_sha256': hashlib.sha256(
         json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest()}
 
@@ -1094,6 +1101,8 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
                       'artifacts': {str(path.relative_to(output)): digest(path) for path in
                                     (directories[name] / 'module.o', paths[name], paths[name].with_suffix('.objc3i.json'))}}
                      for name in graph['order']]}
+    if graph['libraries']:
+        inventory['libraries'] = graph['libraries']
     inventory['content_sha256'] = hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
     write_json(inventory_path, inventory)
     report = {'schema': REPORT, 'status': 'PASS', 'sdk_seal': seal, 'target': target,
@@ -1112,6 +1121,7 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
         report['applications'] = {key.removeprefix(APP + '.'): value for key, value in products.items()}
     if graph['libraries']:
         report['libraries'] = graph['libraries']
+        report['library_modules'] = graph['library_orders']
     write_json(database_path, compilation_database(nodes, output))
     report['compilation_database'] = {'path': str(database_path), 'sha256': digest(database_path)}
     write_json(report_path, report)

@@ -433,14 +433,17 @@ def inspect(source: Path, expected: str, selections: list[tuple[str, str]]) -> d
             'roots': selected, 'modules': [rows[name] for name in order]}
 
 
-def publish(sdk: Path, build: Path, store: Path, *, selections: list[tuple[str, str]] | None = None) -> dict:
+def publish(sdk: Path, build: Path, store: Path, *, selections: list[tuple[str, str]] | None = None,
+            libraries: bool = False) -> dict:
     sdk, build, store = sdk.resolve(strict=True), build.resolve(strict=True), store.resolve()
     disjoint(store, sdk, build)
     identity = sdk_identity(sdk)
     with lock(build, '.build.lock'):
         report = json.loads((build / 'build-report.json').read_text())
         inventory = json.loads((build / 'package-installation.json').read_text())
-        fields(inventory, {'schema', 'sdk_seal', 'target', 'optimization', 'application_mode', 'packages', 'content_sha256'}, 'installation inventory')
+        optional = {'libraries'} if isinstance(inventory, dict) and 'libraries' in inventory else set()
+        fields(inventory, {'schema', 'sdk_seal', 'target', 'optimization', 'application_mode',
+                           'packages', 'content_sha256'} | optional, 'installation inventory')
         unhashed = {key: value for key, value in inventory.items() if key != 'content_sha256'}
         if (inventory['schema'] != 'objc3c.package-installation.v4' or content_hash(unhashed) != inventory['content_sha256'] or
                 not isinstance(report, dict) or report.get('schema') != 'objc3c.source-graph-build.v4' or report.get('status') != 'PASS' or
@@ -451,6 +454,24 @@ def publish(sdk: Path, build: Path, store: Path, *, selections: list[tuple[str, 
         rows = package_rows(manifest)
         if manifest['sdk_seal'] != identity['seal_sha256'] or manifest['target'] != identity['target']:
             raise ValueError('binary publication requires the exact producing SDK')
+        if libraries:
+            if selections:
+                raise ValueError('choose either library products or explicit module locks')
+            declared = inventory.get('libraries')
+            if not isinstance(declared, dict) or not declared or declared != report.get('libraries'):
+                raise ValueError('publication requires built library products')
+            names = selected_roots(rows, list(declared.items()), 'library publication')
+            orders = {name: closure(rows, [name]) for name in names}
+            if report.get('library_modules') != orders:
+                raise ValueError('built library dependencies differ from the installation inventory')
+            verify_files(build, manifest, exact=False)
+            results = {}
+            for name, modules in orders.items():
+                subset = {**manifest, 'packages': [rows[module] for module in modules]}
+                destination = copy_package(build, subset, store, before_publish=lambda: sdk_identity(sdk))
+                results[name] = {'content_sha256': content_hash(subset), 'package': str(destination),
+                                 'identity': declared[name], 'modules': modules}
+            return {'status': 'PASS', 'libraries': results}
         roots = selected_roots(rows, selections or [], 'publication')
         verify_files(build, manifest, exact=False)
         if roots:
@@ -661,7 +682,9 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='command', required=True)
     publication = commands.add_parser('publish')
     publication.add_argument('--build-dir', type=Path, required=True)
-    publication.add_argument('--module', nargs=2, metavar=('NAME', 'PACKAGE'), action='append', default=[],
+    scope = publication.add_mutually_exclusive_group()
+    scope.add_argument('--libraries', action='store_true', help='publish each built library product independently')
+    scope.add_argument('--module', nargs=2, metavar=('NAME', 'PACKAGE'), action='append', default=[],
                              help='publish this module and its dependency closure, repeat for more roots')
     publication.add_argument('--store', type=Path, required=True)
     export = commands.add_parser('export', help='write a deterministic ZIP from a verified package directory')
@@ -736,7 +759,7 @@ def main(argv=None):
                            else Path(__file__).resolve().parents[3])
                 sdk = Path(os.environ.get('OBJC3C_SDK_ROOT') or default)
             if args.command == 'publish':
-                result = publish(sdk, args.build_dir, args.store, selections=args.module)
+                result = publish(sdk, args.build_dir, args.store, selections=args.module, libraries=args.libraries)
             elif args.command == 'restore':
                 if (args.lock_file is None) != (args.store is None):
                     parser.error('--store is required for --lock-file and forbidden for --workspace')

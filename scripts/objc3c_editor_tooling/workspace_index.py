@@ -221,9 +221,9 @@ def showcase_workspace_entries() -> tuple[list[dict[str, Any]], list[dict[str, A
         mode_keys = ("language", "standard", "ownership")
         if graph["libraries"]:
             entry.update(source_authority=manifest_path, libraries=graph["libraries"])
-        elif application is None:
+        if application is None and graph["applications"]:
             entry.update(source_authority=manifest_path, applications=sorted(graph["applications"]))
-        else:
+        elif application is not None:
             application_source = application["input"].relative_to(ROOT).as_posix()
             entry.update(
                 source_path=application_source,
@@ -233,7 +233,8 @@ def showcase_workspace_entries() -> tuple[list[dict[str, Any]], list[dict[str, A
                 **{key: application[key] for key in mode_keys},
             )
         providers = {name: f"workspace:{example_id}:{name}" for name in sorted(graph["packages"])}
-        selected = set(graph["order"])
+        app_modules = {module for order in graph["link_orders"].values() for module in order}
+        library_modules = {module for order in graph["library_orders"].values() for module in order}
         consumers = [(package_id, application)] if application is not None else []
         if application is None:
             for key, config in graph["applications"].items():
@@ -271,8 +272,8 @@ def showcase_workspace_entries() -> tuple[list[dict[str, Any]], list[dict[str, A
                 "locked_identity": provider["package"],
                 "manifest_path": provider_manifest,
                 "workspace_manifest": manifest_path,
-                "selected_by_application": bool(graph["applications"]) and name in selected,
-                **({"selected_by_library": name in selected} if graph["libraries"] else {}),
+                "selected_by_application": name in app_modules,
+                **({"selected_by_library": name in library_modules} if graph["libraries"] else {}),
                 "source_authority": provider_manifest,
                 "definition": package_location(location, name),
                 **implementation_files(provider),

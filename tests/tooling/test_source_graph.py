@@ -851,3 +851,29 @@ def test_explain_distinguishes_recipe_inputs_and_artifacts(tmp_path):
     assert rebuild_reasons(saved, old) == [f'outputs: {obj}', f'dependencies: {header}']
     obj.write_bytes(b'obj')
     assert rebuild_reasons(saved, old) == [f'dependencies: {header}']
+
+
+def test_named_apps_and_library_products_share_exact_closures(applications):
+    edit(applications, lambda data: data.update(libraries=[{'name': 'fixture.Top', 'package': 'top-v1'}]))
+    plan = workspace_plan(applications)
+    assert plan['library_modules']['fixture.Top'] == ['fixture.Leaf', 'fixture.Left', 'fixture.Right', 'fixture.Top']
+    assert plan['selected'] == plan['library_modules']['fixture.Top']
+    assert plan['applications']['Right']['link_order'] == ['fixture.Leaf', 'fixture.Right']
+    library = workspace_plan(applications, products=('fixture.Top',))
+    assert 'applications' not in library
+    assert library['libraries'] == plan['libraries']
+    app = workspace_plan(applications, products=('Right',))
+    assert 'libraries' not in app and app['selected'] == ['fixture.Leaf', 'fixture.Right']
+    both = workspace_plan(applications, products=('Right', 'fixture.Top'))
+    assert both['selected'] == ['fixture.Leaf', 'fixture.Right', 'fixture.Left', 'fixture.Top']
+    assert both['library_modules'] == plan['library_modules']
+    assert list(both['applications']) == ['Right']
+
+
+def test_library_product_cannot_shadow_application(applications):
+    def collide(data):
+        data['applications']['fixture.Top'] = data['applications'].pop('Left')
+        data['libraries'] = [{'name': 'fixture.Top', 'package': 'top-v1'}]
+    edit(applications, collide)
+    with pytest.raises(ValueError, match='ambiguous library and application'):
+        workspace_plan(applications, products=('Right',))

@@ -388,3 +388,26 @@ source and object path for each selected translation unit, including reused
 files. Installed binary modules and inactive products have no entries.
 Tools reading the database need to understand the SDK compiler's module
 arguments. The build report records the database path and SHA-256 digest.
+
+## Build apps and distribute libraries together
+
+The [Parcel Quotes workspace](../../showcase/parcel-quotes/workspace.json)
+declares three named applications and the library they share. A workspace
+can combine `applications` with `libraries` when every product name is
+unique. Use the named form for applications in a mixed workspace.
+
+```sh
+cd showcase/parcel-quotes
+objc3c-build --workspace workspace.json --plan
+objc3c-build --workspace workspace.json --output-dir build --jobs 4 \
+  --product Parcel.Quotes --product Audit
+objc3c-package publish --build-dir build --store published --libraries
+```
+
+The plan lists each library's complete dependency order in `library_modules`.
+Each application links only its own modules. Shared providers compile once.
+With `--libraries`, publication verifies the entire build and emits a separate
+immutable package for each selected library, including its private dependencies.
+The JSON result maps each product to its identity, digest, modules and directory.
+Application-only dependencies stay out of these packages. Use `--module` for
+an explicit group of modules in a single package.
