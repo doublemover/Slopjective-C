@@ -97,6 +97,8 @@
         "generic value-operation collections",
         "ordered generic map merge and set algebra with immutable payload sharing",
         "independent generic map and set snapshots with atomic bulk insertion and removal",
+        "typed integer Block helpers for filtering, mapping, reduction and predicate queries",
+        "snapshot visitors and checked transformations across generic element types",
         "stable sorting, index permutations, gather and binary equal-range search",
         "independent range snapshots, concatenation and overlapping array splices",
         "persistent generic array snapshots and chunk-sharing range edits"

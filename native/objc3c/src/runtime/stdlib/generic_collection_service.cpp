@@ -777,6 +777,87 @@ Status Gather(const Buffer &source, const Index *indices, std::size_t count,
   return OBJC3_GENERIC_COLLECTION_OK;
 }
 
+Status CallbackStatus(objc3_service_status status) {
+  if (status == OBJC3_SERVICE_OK) return OBJC3_GENERIC_COLLECTION_OK;
+  return status == OBJC3_SERVICE_OUT_OF_MEMORY ? OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY
+                                              : OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+}
+
+template <typename Operation>
+Status ReadTyped(objc3_generic_array_t array, const objc3_value_ops *ops,
+                 Operation operation) {
+  if (!IsAligned(ops, alignof(objc3_value_ops)) ||
+      ValidateOps(ops, false) != OBJC3_GENERIC_COLLECTION_OK)
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  return ReadArray(array, [&](const auto &source) -> Status {
+    if (!storage::SameOperations(source->ops, *ops))
+      return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+    return operation(source);
+  });
+}
+
+enum class Selection { Filter, First, Count, Any, All };
+
+struct SelectionResult {
+  uint64_t number = 0;
+  int truth = 0;
+  objc3_generic_array_t array = nullptr;
+};
+
+Status Select(objc3_generic_array_t array, const objc3_value_ops *ops,
+              objc3_generic_predicate_fn predicate, void *context,
+              Selection mode, SelectionResult &result) {
+  if (!predicate) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  return ReadTyped(array, ops, [&](const auto &source) -> Status {
+    if (mode == Selection::Filter && !source->ops.copy_init)
+      return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
+    std::vector<std::uint32_t> selected;
+    for (std::size_t i = 0; i < source->count; ++i) {
+      int match = -1;
+      auto status = CallbackStatus(predicate(source->At(i), i, context, &match));
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+      if (match != 0 && match != 1) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+      if (mode == Selection::All && !match) return OBJC3_GENERIC_COLLECTION_OK;
+      if (!match) continue;
+      switch (mode) {
+        case Selection::First:
+          result.number = i;
+          return OBJC3_GENERIC_COLLECTION_OK;
+        case Selection::Any:
+          result.truth = 1;
+          return OBJC3_GENERIC_COLLECTION_OK;
+        case Selection::Count:
+          ++result.number;
+          break;
+        case Selection::Filter:
+          selected.push_back(static_cast<std::uint32_t>(i));
+          break;
+        case Selection::All: break;
+      }
+    }
+    if (mode == Selection::First) return OBJC3_GENERIC_COLLECTION_NOT_FOUND;
+    if (mode == Selection::All) result.truth = 1;
+    if (mode != Selection::Filter) return OBJC3_GENERIC_COLLECTION_OK;
+    if (selected.size() == source->count) return StoreSnapshot(source, &result.array);
+    std::shared_ptr<Buffer> candidate;
+    auto status = Gather(*source, selected.data(), selected.size(), candidate);
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+    return StoreSnapshot(std::move(candidate), &result.array);
+  });
+}
+
+template <class T>
+Status Query(objc3_generic_array_t array, const objc3_value_ops *ops,
+             objc3_generic_predicate_fn predicate, void *context,
+             Selection mode, T *out, T SelectionResult::*field, T initial = {}) {
+  if (!IsAligned(out, alignof(T))) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *out = initial;
+  SelectionResult result;
+  const auto status = Select(array, ops, predicate, context, mode, result);
+  if (status == OBJC3_GENERIC_COLLECTION_OK) *out = result.*field;
+  return status;
+}
+
 Status SortedBuffer(const std::shared_ptr<Buffer> &source, Ordering ordering,
                     std::shared_ptr<Buffer> &candidate) {
   if (!source->ops.copy_init) return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
@@ -866,6 +947,73 @@ Status storage::CopyToArray(const objc3_value_ops &ops,
     buffer->MarkInitialized(i);
   }
   return StoreSnapshot(std::move(buffer), out);
+}
+
+extern "C" Status objc3_generic_array_for_each(objc3_generic_array_t array,
+    const objc3_value_ops *ops, objc3_generic_visit_fn visit, void *context) {
+  if (!visit) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  return ReadTyped(array, ops, [&](const auto &source) -> Status {
+    for (std::size_t i = 0; i < source->count; ++i) {
+      auto status = CallbackStatus(visit(source->At(i), i, context));
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+    }
+    return OBJC3_GENERIC_COLLECTION_OK;
+  });
+}
+
+extern "C" Status objc3_generic_array_filter(objc3_generic_array_t array,
+    const objc3_value_ops *ops, objc3_generic_predicate_fn predicate,
+    void *context, objc3_generic_array_t *out) {
+  return Query(array, ops, predicate, context, Selection::Filter, out, &SelectionResult::array);
+}
+
+extern "C" Status objc3_generic_array_first_index(objc3_generic_array_t array,
+    const objc3_value_ops *ops, objc3_generic_predicate_fn predicate,
+    void *context, uint64_t *out) {
+  return Query(array, ops, predicate, context, Selection::First, out, &SelectionResult::number, UINT64_MAX);
+}
+
+extern "C" Status objc3_generic_array_count_if(objc3_generic_array_t array,
+    const objc3_value_ops *ops, objc3_generic_predicate_fn predicate,
+    void *context, uint64_t *out) {
+  return Query(array, ops, predicate, context, Selection::Count, out, &SelectionResult::number);
+}
+
+extern "C" Status objc3_generic_array_any(objc3_generic_array_t array,
+    const objc3_value_ops *ops, objc3_generic_predicate_fn predicate,
+    void *context, int *out) {
+  return Query(array, ops, predicate, context, Selection::Any, out, &SelectionResult::truth);
+}
+
+extern "C" Status objc3_generic_array_all(objc3_generic_array_t array,
+    const objc3_value_ops *ops, objc3_generic_predicate_fn predicate,
+    void *context, int *out) {
+  return Query(array, ops, predicate, context, Selection::All, out, &SelectionResult::truth);
+}
+
+extern "C" Status objc3_generic_array_map(objc3_generic_array_t array,
+    const objc3_value_ops *input_ops, const objc3_value_ops *output_ops,
+    objc3_generic_transform_fn transform, void *context, objc3_generic_array_t *out) {
+  if (!IsAligned(out, alignof(objc3_generic_array_t)))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *out = nullptr;
+  if (!transform || !IsAligned(output_ops, alignof(objc3_value_ops)) ||
+      ValidateOps(output_ops, false) != OBJC3_GENERIC_COLLECTION_OK)
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  const auto destination = *output_ops;
+  return ReadTyped(array, input_ops, [&](const auto &source) -> Status {
+    const auto stride = ElementStride(destination);
+    if (!stride || source->count > std::numeric_limits<std::size_t>::max() / stride)
+      return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
+    auto buffer = AllocateBuffer(destination, source->count);
+    if (!buffer) return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY;
+    for (std::size_t i = 0; i < source->count; ++i) {
+      auto status = CallbackStatus(transform(source->At(i), i, context, buffer->At(i)));
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+      buffer->MarkInitialized(i);
+    }
+    return StoreSnapshot(std::move(buffer), out);
+  });
 }
 
 extern "C" Status objc3_generic_array_sort(objc3_generic_array_t array,

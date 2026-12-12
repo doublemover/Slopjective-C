@@ -2,7 +2,9 @@
 
 The native Linux library uses Clang header modules. Compile in Objective-C 3.0
 mode with `-fobjc-version=3 -fobjc-runtime=gnustep-2.2 -fblocks -fmodules`, add the
-SDK's `include` directory, and import the canonical module you need:
+SDK's `include` directory, and import the canonical module you need.
+Use `-std=c17` for Objective-C and `-std=c++20` for Objective-C++. The C++
+module includes the coroutine headers even when importing only collections.
 
 ```objective-c
 @import objc3.text;
@@ -186,6 +188,42 @@ temporary values. If a callback commits a competing edit, that edit survives
 and the outer call reports `OBJC3_GENERIC_COLLECTION_MUTATED_DURING_ITERATION`.
 A successful nonempty edit invalidates the original handle's views and
 iterators. An independent snapshot keeps its own generation.
+
+### Using Blocks with integer arrays
+
+Import `objc3.collections` with Blocks enabled. The `objc3_array_i32_*` and
+`objc3_array_i64_*` Block helpers below operate on generic arrays created
+with the matching built-in integer descriptor. Each call checks the element
+type before invoking the Block. The Block receives a value and its zero-based
+index and can capture local variables.
+
+```objective-c
+@import objc3.collections;
+
+objc3_generic_collection_status scores_at_least(
+    objc3_generic_array_t scores, int32_t minimum, objc3_generic_array_t *out) {
+  return objc3_array_i32_filter(scores, ^int(int32_t score, uint64_t index) {
+    (void)index;
+    return score >= minimum;
+  }, out);
+}
+```
+
+- `filter` keeps matching values in order. `map` transforms each value.
+  Both return a new array that the caller releases.
+- `any`, `all` and `first_index` stop as soon as the answer is known.
+  A missing first match returns `OBJC3_GENERIC_COLLECTION_NOT_FOUND` and
+  writes `UINT64_MAX`. For empty input, `any` is false and `all` is true.
+- `count_if` counts matches. `reduce` passes the accumulator, element and
+  index to a Block in order. An empty array returns the initial accumulator.
+
+For other payloads, use the `objc3_generic_array_*` callbacks. Each operation
+reads one version even if a callback edits the original. A generic map can
+change the element type. Its transform initializes one owned output slot
+on success and leaves the slot uninitialized on failure. The runtime destroys
+all earlier outputs if a later transform fails. Use `objc3_generic_array_for_each`
+for a synchronous visitor with caller-owned state. Side effects of earlier
+visits remain visible if a visitor returns an error.
 
 ### Sorting and searching arrays
 

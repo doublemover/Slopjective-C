@@ -50,6 +50,48 @@ objc3_generic_collection_status objc3_generic_array_count(
  * failures leave it uninitialized. */
 objc3_generic_collection_status objc3_generic_array_get(
     objc3_generic_array_t array, uint64_t index, void *out_element);
+/* These operations pin one array version and visit elements in index order
+ * without holding locks. input_ops must match the stored layout and callbacks.
+ * Borrowed input slots and context must not escape the call. A predicate writes
+ * 0 or 1. A transform initializes one owned destination only on success.
+ * No callback may throw across the C ABI. */
+typedef objc3_service_status (*objc3_generic_predicate_fn)(
+    const void *element, uint64_t index, void *context, int *out_matches);
+typedef objc3_service_status (*objc3_generic_transform_fn)(
+    const void *element, uint64_t index, void *context, void *destination);
+
+/* Visit a pinned version in order. A failed visit stops traversal. Earlier
+ * changes made by the visitor to its own context remain visible. */
+typedef objc3_service_status (*objc3_generic_visit_fn)(
+    const void *element, uint64_t index, void *context);
+objc3_generic_collection_status objc3_generic_array_for_each(
+    objc3_generic_array_t array, const objc3_value_ops *input_ops,
+    objc3_generic_visit_fn visit, void *context);
+
+/* Filter preserves order. Map may change the element type. Release each
+ * successful output independently. Failure publishes no partial array. */
+objc3_generic_collection_status objc3_generic_array_filter(
+    objc3_generic_array_t array, const objc3_value_ops *input_ops,
+    objc3_generic_predicate_fn predicate, void *context, objc3_generic_array_t *out);
+objc3_generic_collection_status objc3_generic_array_map(
+    objc3_generic_array_t array, const objc3_value_ops *input_ops,
+    const objc3_value_ops *output_ops, objc3_generic_transform_fn transform,
+    void *context, objc3_generic_array_t *out);
+/* First index returns NOT_FOUND and UINT64_MAX on a miss. Any and all
+ * short-circuit. An empty array satisfies all and does not satisfy any. */
+objc3_generic_collection_status objc3_generic_array_first_index(
+    objc3_generic_array_t array, const objc3_value_ops *input_ops,
+    objc3_generic_predicate_fn predicate, void *context, uint64_t *out_index);
+objc3_generic_collection_status objc3_generic_array_count_if(
+    objc3_generic_array_t array, const objc3_value_ops *input_ops,
+    objc3_generic_predicate_fn predicate, void *context, uint64_t *out_count);
+objc3_generic_collection_status objc3_generic_array_any(
+    objc3_generic_array_t array, const objc3_value_ops *input_ops,
+    objc3_generic_predicate_fn predicate, void *context, int *out_any);
+objc3_generic_collection_status objc3_generic_array_all(
+    objc3_generic_array_t array, const objc3_value_ops *input_ops,
+    objc3_generic_predicate_fn predicate, void *context, int *out_all);
+
 /* Compare borrowed, initialized elements using a consistent total order.
  * Set out_order negative, zero or positive. Context is borrowed for the call.
  * Callbacks run outside locks and must not throw or mutate the input slots. */

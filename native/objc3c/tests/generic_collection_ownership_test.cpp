@@ -1082,6 +1082,128 @@ void ArrayOrdering() {
   ledger.Balanced();
 }
 
+struct PredicateState {
+  uint64_t calls = 0;
+  uint64_t threshold = 32;
+  uint64_t fail = UINT64_MAX;
+  bool reenter = false;
+};
+
+objc3_service_status SelectPayload(const void *slot, uint64_t index, void *context, int *out) {
+  auto &state = *static_cast<PredicateState *>(context);
+  assert(state.calls++ == index);
+  if (index == state.fail) return OBJC3_SERVICE_OUT_OF_MEMORY;
+  if (state.reenter) AppendReentrantly();
+  const auto &payload = *static_cast<const Payload *>(slot);
+  ledger.Validate(payload);
+  assert(payload.value == static_cast<int64_t>(index));
+  *out = index >= state.threshold;
+  return OBJC3_SERVICE_OK;
+}
+
+objc3_service_status MakePayload(const void *slot, uint64_t index, void *, void *out) {
+  Payload value{*static_cast<const int32_t *>(slot) + static_cast<int64_t>(index)};
+  return Copy<false>(out, &value);
+}
+
+void ArrayQueries() {
+  ledger.Reset();
+  const auto ops = Ops();
+  auto integers = objc3_generic_i32_value_ops();
+  std::array<int32_t, 65> input{};
+  objc3_generic_array_t numbers = nullptr, source = nullptr, selected = nullptr;
+  assert(objc3_generic_array_create(integers, input.data(), input.size(), &numbers) == ok);
+  // Include failures on both sides of each physical chunk boundary.
+  for (int fail : {0, 1, 31, 32, 33, 63, 64}) {
+    ledger.FailAt(Callback::Copy, fail, true);
+    assert(objc3_generic_array_map(numbers, integers, &ops, MakePayload, nullptr, &source) ==
+           OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY && !source);
+    ledger.Balanced();
+  }
+  ledger.FailAt(Callback::None, -1);
+  bool complete = false;
+  for (int i = 0; i < 48 && !complete; ++i) {
+    ledger.allocation_failure_position = i;
+    const auto status = objc3_generic_array_map(numbers, integers, &ops, MakePayload, nullptr, &source);
+    ledger.allocation_failure_position = -1;
+    complete = status == ok;
+    if (!complete) {
+      assert(status == OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY && !source);
+      ledger.Balanced();
+    }
+  }
+  assert(complete);
+  assert(objc3_generic_array_release(numbers) == ok);
+  const auto copies = ledger.copies.load();
+  auto stop_visit = [](const void *slot, uint64_t index, void *context) {
+    auto &visits = *static_cast<uint64_t *>(context);
+    assert(index == visits++ && static_cast<const Payload *>(slot)->value == static_cast<int64_t>(index));
+    return index == 32 ? OBJC3_SERVICE_INVALID_ARGUMENT : OBJC3_SERVICE_OK;
+  };
+  uint64_t visits = 0;
+  assert(objc3_generic_array_for_each(source, &ops, stop_visit, &visits) ==
+         OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT && visits == 33);
+  PredicateState state;
+  uint64_t answer = 0;
+  int truth = 0;
+  assert(objc3_generic_array_first_index(source, &ops, SelectPayload, &state, &answer) == ok &&
+         answer == 32 && state.calls == 33);
+  state = {0, 66};
+  assert(objc3_generic_array_first_index(source, &ops, SelectPayload, &state, &answer) ==
+         OBJC3_GENERIC_COLLECTION_NOT_FOUND && answer == UINT64_MAX && state.calls == 65);
+  state = {0, 0, 34};
+  assert(objc3_generic_array_count_if(source, &ops, SelectPayload, &state, &answer) ==
+         OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY && !answer);
+  state = {};
+  assert(objc3_generic_array_any(source, &ops, SelectPayload, &state, &truth) == ok &&
+         truth && state.calls == 33);
+  state = {};
+  assert(objc3_generic_array_all(source, &ops, SelectPayload, &state, &truth) == ok &&
+         !truth && state.calls == 1);
+  state = {};
+  assert(objc3_generic_array_filter(source, integers, SelectPayload, &state, &selected) ==
+         OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT && !selected && !state.calls);
+  auto malformed = [](const void *, uint64_t, void *, int *out) {
+    *out = 2;
+    return OBJC3_SERVICE_OK;
+  };
+  assert(objc3_generic_array_filter(source, &ops, malformed, nullptr, &selected) ==
+         OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT && !selected);
+  state = {0, 0};
+  assert(objc3_generic_array_filter(source, &ops, SelectPayload, &state, &selected) == ok &&
+         selected != source && state.calls == 65);
+  assert(objc3_generic_array_release(selected) == ok);
+  state = {0, 65};
+  assert(objc3_generic_array_filter(source, &ops, SelectPayload, &state, &selected) == ok);
+  state = {};
+  assert(objc3_generic_array_all(selected, &ops, SelectPayload, &state, &truth) == ok && truth);
+  assert(objc3_generic_array_any(selected, &ops, SelectPayload, &state, &truth) == ok && !truth);
+  assert(!state.calls && ledger.copies == copies);
+  assert(objc3_generic_array_release(selected) == ok);
+  state = {0, 1};
+  ledger.FailAt(Callback::Copy, 35, true);
+  const auto live = ledger.Live();
+  assert(objc3_generic_array_filter(source, &ops, SelectPayload, &state, &selected) ==
+         OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY && !selected && ledger.Live() == live);
+  ledger.FailAt(Callback::None, -1);
+  reentrant_array = source;
+  reentered_array = false;
+  state = {0, 32, UINT64_MAX, true};
+  assert(objc3_generic_array_filter(source, &ops, SelectPayload, &state, &selected) == ok);
+  assert(state.calls == 65 && reentered_array);
+  assert(objc3_generic_array_count(source, &answer) == ok && answer == 66);
+  assert(objc3_generic_array_release(source) == ok);
+  reentrant_array = nullptr;
+  assert(objc3_generic_array_count(selected, &answer) == ok && answer == 33);
+  for (unsigned i = 0; i < 33; ++i) {
+    Payload element{};
+    assert(objc3_generic_array_get(selected, i, &element) == ok && element.value == i + 32);
+    Destroy(&element);
+  }
+  assert(objc3_generic_array_release(selected) == ok);
+  ledger.Balanced();
+}
+
 void ArrayReentry() {
   for (bool range : {false, true}) for (bool destruction : {false, true}) {
     ledger.Reset(); reentered_array = false;
@@ -1238,6 +1360,7 @@ int main() {
   ArrayScaling();
   ReaderRetirement();
   ArrayOrdering();
+  ArrayQueries();
   ArrayReentry();
   BulkReads();
   Reentry();

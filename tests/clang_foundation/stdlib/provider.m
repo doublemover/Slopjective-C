@@ -121,7 +121,52 @@ static void text_array_snapshot(void) {
   assert(objc3_runtime_stdlib_text_v2_byte_count_checked(original[1], &size) == OBJC3_STDLIB_V2_STALE_HANDLE);
 }
 
+static void block_queries(void) {
+  const int32_t input[] = {2, -3, 4, 1, 9};
+  objc3_generic_array_t source = 0, selected = 0, mapped = 0;
+  assert(objc3_generic_array_create(objc3_generic_i32_value_ops(), input, 5, &source) == 0);
+  const int32_t minimum = 3;
+  const int32_t *original = input;
+  __block int calls = 0;
+  objc3_i32_predicate enough = ^int(int32_t value, uint64_t index) {
+    ++calls;
+    assert(original[index] == value);
+    return value >= minimum;
+  };
+  int found = 0;
+  assert(objc3_array_i32_any(source, enough, &found) == 0 && found && calls == 3);
+  assert(objc3_array_i32_all(source, enough, &found) == 0 && !found && calls == 4);
+  uint64_t count = 0;
+  assert(objc3_array_i32_first_index(source, enough, &count) == 0 && count == 2);
+  assert(objc3_array_i32_count_if(source, enough, &count) == 0 && count == 2);
+  assert(objc3_array_i32_filter(source, enough, &selected) == 0);
+  assert(objc3_generic_array_release(source) == 0);
+  assert(objc3_array_i32_map(selected, ^int32_t(int32_t value, uint64_t index) {
+    return value * minimum + (int32_t)index;
+  }, &mapped) == 0);
+  assert(objc3_generic_array_release(selected) == 0);
+  int32_t result = 0;
+  assert(objc3_generic_array_get(mapped, 0, &result) == 0 && result == 12);
+  assert(objc3_generic_array_get(mapped, 1, &result) == 0 && result == 28);
+  assert(objc3_array_i64_any(mapped, ^int(int64_t value, uint64_t index) {
+    ++calls;
+    return value == (int64_t)index;
+  }, &found) == OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT && calls == 17);
+  assert(objc3_array_i32_reduce(mapped, 1, ^int32_t(int32_t total, int32_t value, uint64_t index) {
+    return total * 10 + value + (int32_t)index;
+  }, &result) == 0 && result == 249);
+  assert(objc3_generic_array_release(mapped) == 0);
+  assert(objc3_generic_array_create(objc3_generic_i64_value_ops(), 0, 0, &source) == 0);
+  int64_t empty_sum = 0;
+  assert(objc3_array_i64_reduce(source, INT64_MAX, ^int64_t(int64_t total, int64_t value, uint64_t index) {
+    ++calls;
+    return total + value + (int64_t)index;
+  }, &empty_sum) == 0 && empty_sum == INT64_MAX && calls == 17);
+  assert(objc3_generic_array_release(source) == 0);
+}
+
 int stdlib_records(void) {
+  block_queries();
   text_array_snapshot();
   const char bytes[] = {'A', (char)0xf0, (char)0x9f, (char)0x99, (char)0x82, 0};
   objc3_text_v2_t text = 0, prefix = 0, joined = 0;
