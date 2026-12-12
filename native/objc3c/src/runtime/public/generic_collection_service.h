@@ -50,6 +50,35 @@ objc3_generic_collection_status objc3_generic_array_count(
  * failures leave it uninitialized. */
 objc3_generic_collection_status objc3_generic_array_get(
     objc3_generic_array_t array, uint64_t index, void *out_element);
+/* Compare borrowed, initialized elements using a consistent total order.
+ * Set out_order negative, zero or positive. Context is borrowed for the call.
+ * Callbacks run outside locks and must not throw or mutate the input slots. */
+typedef objc3_service_status (*objc3_generic_compare_fn)(
+    const void *left, const void *right, void *context, int *out_order);
+
+/* Stable sorting compares one pinned version. In-place sort preserves views
+ * when already ordered and checks for competing edits before publication.
+ * Sorted and gather return independent arrays requiring release. */
+objc3_generic_collection_status objc3_generic_array_sort(
+    objc3_generic_array_t array, objc3_generic_compare_fn compare, void *context);
+objc3_generic_collection_status objc3_generic_array_sorted(
+    objc3_generic_array_t array, objc3_generic_compare_fn compare, void *context,
+    objc3_generic_array_t *out_array);
+/* Query length with NULL indices and zero capacity. On success, indices[i]
+ * names the original position of sorted element i. Short buffers and failed
+ * comparisons leave indices untouched. Gather accepts repeats and subsets. */
+objc3_generic_collection_status objc3_generic_array_sorted_indices(
+    objc3_generic_array_t array, objc3_generic_compare_fn compare, void *context,
+    uint64_t *indices, uint64_t capacity, uint64_t *out_count);
+objc3_generic_collection_status objc3_generic_array_gather(
+    objc3_generic_array_t array, const uint64_t *indices, uint64_t count,
+    objc3_generic_array_t *out_array);
+/* Binary search requires an array already sorted by compare. On a miss,
+ * start is the insertion position and count is zero. */
+objc3_generic_collection_status objc3_generic_array_equal_range(
+    objc3_generic_array_t array, const void *key, objc3_generic_compare_fn compare,
+    void *context, uint64_t *out_start, uint64_t *out_count);
+
 /* Arrays keep immutable 32-element chunks behind a persistent index. Append
  * and set copy at most 32 payloads and one three-node metadata path; readers
  * retain their original snapshot until completion. Range edits share unchanged

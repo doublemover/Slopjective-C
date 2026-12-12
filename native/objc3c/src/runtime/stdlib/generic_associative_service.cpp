@@ -128,6 +128,13 @@ struct IntegerOps {
     *out = static_cast<uint64_t>(*static_cast<const T *>(input));
     return OBJC3_SERVICE_OK;
   }
+  static objc3_service_status Compare(const void *a, const void *b, int *out) {
+    if (!a || !b || !out) return OBJC3_SERVICE_INVALID_ARGUMENT;
+    const auto left = *static_cast<const T *>(a);
+    const auto right = *static_cast<const T *>(b);
+    *out = (left > right) - (left < right);
+    return OBJC3_SERVICE_OK;
+  }
   static objc3_service_status Equal(const void *a, const void *b, int *out) {
     if (!a || !b || !out) return OBJC3_SERVICE_INVALID_ARGUMENT;
     *out = *static_cast<const T *>(a) == *static_cast<const T *>(b);
@@ -954,6 +961,15 @@ extern "C" std::size_t objc3_test_associative_live_count() {
   return AssociativeStorage().LiveCount();
 }
 #endif
+
+extern "C" objc3_service_status objc3_generic_i32_compare(
+    const void *a, const void *b, void *, int *out) {
+  return IntegerOps<int32_t>::Compare(a, b, out);
+}
+extern "C" objc3_service_status objc3_generic_i64_compare(
+    const void *a, const void *b, void *, int *out) {
+  return IntegerOps<int64_t>::Compare(a, b, out);
+}
 
 extern "C" const objc3_value_ops *objc3_generic_i32_value_ops() {
   return &IntegerOps<int32_t>::ops;

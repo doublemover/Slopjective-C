@@ -495,6 +495,14 @@ constexpr objc3_generic_set_descriptor kTextSet = {sizeof(objc3_generic_set_desc
     OBJC3_GENERIC_ASSOCIATIVE_DESCRIPTOR_VERSION, kTextOps, HashTextOwner, EqualTextOwners};
 }  // namespace
 
+extern "C" objc3_service_status objc3_generic_text_compare(
+    const void *a, const void *b, void *, int *out) {
+  if (!a || !b || !out) return OBJC3_SERVICE_INVALID_ARGUMENT;
+  const int status = objc3_runtime_stdlib_text_v2_compare(
+      *static_cast<const Text *>(a), *static_cast<const Text *>(b), out);
+  return status == OBJC3_STDLIB_V2_OK ? OBJC3_SERVICE_OK : OBJC3_SERVICE_INVALID_ARGUMENT;
+}
+
 extern "C" const objc3_value_ops *objc3_generic_text_value_ops() { return &kTextOps; }
 extern "C" const objc3_generic_map_descriptor *objc3_generic_text_map_descriptor() {
   return &kTextMap;

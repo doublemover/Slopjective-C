@@ -58,6 +58,15 @@ const objc3_value_ops *objc3_generic_i64_value_ops(void);
 const objc3_generic_map_descriptor *objc3_generic_i64_map_descriptor(void);
 const objc3_generic_set_descriptor *objc3_generic_i64_set_descriptor(void);
 
+/* Ascending order callbacks for arrays using the corresponding built-in
+ * value operations. Context is ignored. Text compares Unicode scalar order. */
+objc3_service_status objc3_generic_i32_compare(
+    const void *left, const void *right, void *context, int *out_order);
+objc3_service_status objc3_generic_i64_compare(
+    const void *left, const void *right, void *context, int *out_order);
+objc3_service_status objc3_generic_text_compare(
+    const void *left, const void *right, void *context, int *out_order);
+
 /* Each read uses one immutable version. Keys, values and set elements
  * follow iteration order. Lookup preserves input order and duplicates.
  * Missing keys return NOT_FOUND without publishing an array. Release each

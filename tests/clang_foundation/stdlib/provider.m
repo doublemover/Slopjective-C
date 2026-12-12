@@ -56,7 +56,29 @@ static void text_array_snapshot(void) {
     int64_t value = 0;
     assert(objc3_generic_array_get(results, i, &value) == 0 && value == totals[i == 1 ? 0 : 1]);
   }
+  uint64_t order_indices[3] = {0, 0, 0};
+  uint64_t first_index = 0, matches = 0;
+  assert(objc3_generic_array_sorted_indices(results, objc3_generic_i64_compare, 0,
+      order_indices, 3, &matches) == 0 && matches == 3);
+  assert(order_indices[0] == 1 && order_indices[1] == 0 && order_indices[2] == 2);
+  assert(objc3_generic_array_sort(results, objc3_generic_i64_compare, 0) == 0);
+  assert(objc3_generic_array_equal_range(results, &totals[1], objc3_generic_i64_compare,
+      0, &first_index, &matches) == 0 && first_index == 1 && matches == 2);
   assert(objc3_generic_array_release(results) == 0);
+  objc3_generic_array_t labels = 0, reordered = 0, sorted = 0;
+  assert(objc3_generic_array_create(ops, query, 3, &labels) == 0);
+  assert(objc3_generic_array_gather(labels, order_indices, 3, &reordered) == 0);
+  assert(objc3_generic_array_sorted(labels, objc3_generic_text_compare, 0, &sorted) == 0);
+  assert(objc3_generic_array_release(labels) == 0);
+  for (int i = 0; i < 3; ++i) {
+    objc3_text_v2_t a = 0, b = 0;
+    assert(objc3_generic_array_get(reordered, i, &a) == 0);
+    assert(objc3_generic_array_get(sorted, i, &b) == 0 && a == b);
+    ops->destroy(&a);
+    ops->destroy(&b);
+  }
+  assert(objc3_generic_array_release(sorted) == 0);
+  assert(objc3_generic_array_release(reordered) == 0);
   objc3_generic_map_t left = 0, right = 0, merged = 0;
   uint64_t changed = 0;
   assert(objc3_generic_map_create(objc3_generic_text_map_descriptor(), words, words, 1, &left) == 0);

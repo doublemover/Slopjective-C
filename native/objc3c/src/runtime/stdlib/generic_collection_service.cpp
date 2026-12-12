@@ -14,6 +14,7 @@
 #include <mutex>
 #include <new>
 #include <utility>
+#include <vector>
 
 namespace storage = objc3c::runtime::stdlib_runtime;
 namespace {
@@ -683,6 +684,108 @@ Status StoreSnapshot(std::shared_ptr<Buffer> buffer, objc3_generic_array_t *out)
   return OBJC3_GENERIC_COLLECTION_OK;
 }
 
+template <class Operation>
+Status ReadArray(objc3_generic_array_t handle, Operation operation) try {
+  std::shared_ptr<Buffer> source;
+  std::uint64_t generation = 0;
+  Status status = OBJC3_GENERIC_COLLECTION_STALE_HANDLE;
+  if (!ArrayStorage().With(handle, kArrayKind, [&](Array &array) {
+        status = Snapshot(array, source, generation);
+      })) return InspectArray(handle);
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  return operation(source);
+} catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
+  catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+
+struct Ordering {
+  objc3_generic_compare_fn compare;
+  void *context;
+
+  Status Compare(const void *a, const void *b, int &order) const {
+    order = 0;
+    const auto status = compare(a, b, context, &order);
+    if (status == OBJC3_SERVICE_OK) return OBJC3_GENERIC_COLLECTION_OK;
+    return status == OBJC3_SERVICE_OUT_OF_MEMORY ? OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY
+                                                : OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  }
+};
+
+// A bounded merge avoids moving live objects through comparison callbacks.
+// Empty order denotes identity. Already sorted input needs no scratch space.
+Status StableOrder(const Buffer &source, Ordering ordering,
+                   std::vector<std::uint32_t> &order) {
+  const auto n = source.count;
+  for (std::size_t i = 1; i < n; ++i) {
+    int cmp;
+    auto status = ordering.Compare(source.At(i - 1), source.At(i), cmp);
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+    if (cmp > 0) {
+      order.resize(n);
+      break;
+    }
+  }
+  if (order.empty()) return OBJC3_GENERIC_COLLECTION_OK;
+  for (std::size_t i = 0; i < n; ++i) order[i] = static_cast<std::uint32_t>(i);
+  std::vector<std::uint32_t> scratch(n);
+  for (std::size_t width = 1; width < n; width *= 2) {
+    for (std::size_t first = 0; first < n; first += 2 * width) {
+      const auto middle = std::min(first + width, n);
+      const auto end = std::min(first + 2 * width, n);
+      auto left = first, right = middle;
+      for (auto out = first; out < end; ++out) {
+        int cmp = 0;
+        if (left < middle && right < end) {
+          auto status = ordering.Compare(source.At(order[left]), source.At(order[right]), cmp);
+          if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+        }
+        const bool take_left = left < middle && (right == end || cmp <= 0);
+        scratch[out] = take_left ? order[left++] : order[right++];
+      }
+    }
+    order.swap(scratch);
+  }
+  return OBJC3_GENERIC_COLLECTION_OK;
+}
+
+template <class Index>
+Status Gather(const Buffer &source, const Index *indices, std::size_t count,
+              std::shared_ptr<Buffer> &candidate) {
+  if (!source.ops.copy_init) return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
+  for (std::size_t i = 0; i < count; ++i)
+    if (indices[i] >= source.count) return OBJC3_GENERIC_COLLECTION_OUT_OF_BOUNDS;
+  candidate = std::make_shared<Buffer>(source);
+  candidate->root.reset();
+  candidate->count = count;
+  for (std::size_t begin = 0; begin < count; begin += kChunkElements) {
+    const auto length = std::min(kChunkElements, count - begin);
+    const auto first = indices[begin];
+    const auto &original = source.ChunkAt(first);
+    bool share = first % kChunkElements == 0 && original->initialized == length;
+    for (std::size_t j = 1; share && j < length; ++j)
+      share = indices[begin + j] == first + j;
+    auto chunk = share ? original : AllocateChunk(source.ops, length);
+    if (!chunk) return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY;
+    if (!share) {
+      for (std::size_t j = 0; j < length; ++j) {
+        auto status = CopyElement(source.ops, chunk->At(j), source.At(indices[begin + j]));
+        if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+        ++chunk->initialized;
+      }
+    }
+    PutUnpublishedChunk(candidate->root, kTreeLevel, begin / kChunkElements, std::move(chunk));
+  }
+  return OBJC3_GENERIC_COLLECTION_OK;
+}
+
+Status SortedBuffer(const std::shared_ptr<Buffer> &source, Ordering ordering,
+                    std::shared_ptr<Buffer> &candidate) {
+  if (!source->ops.copy_init) return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
+  std::vector<std::uint32_t> order;
+  auto status = StableOrder(*source, ordering, order);
+  if (status != OBJC3_GENERIC_COLLECTION_OK || order.empty()) return status;
+  return Gather(*source, order.data(), order.size(), candidate);
+}
+
 Status ArraySnapshot(objc3_generic_array_t handle, objc3_generic_array_t *out,
                      bool whole, std::uint64_t start, std::uint64_t count) try {
   if (!IsAligned(out, alignof(objc3_generic_array_t)))
@@ -763,6 +866,94 @@ Status storage::CopyToArray(const objc3_value_ops &ops,
     buffer->MarkInitialized(i);
   }
   return StoreSnapshot(std::move(buffer), out);
+}
+
+extern "C" Status objc3_generic_array_sort(objc3_generic_array_t array,
+    objc3_generic_compare_fn compare, void *context) {
+  if (!compare) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  return Mutate(array, [&](const auto &source, auto &candidate) {
+    return SortedBuffer(source, {compare, context}, candidate);
+  });
+}
+
+extern "C" Status objc3_generic_array_sorted(objc3_generic_array_t array,
+    objc3_generic_compare_fn compare, void *context, objc3_generic_array_t *out) {
+  if (!IsAligned(out, alignof(objc3_generic_array_t)))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *out = nullptr;
+  if (!compare) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  return ReadArray(array, [&](const auto &source) {
+    std::shared_ptr<Buffer> candidate;
+    auto status = SortedBuffer(source, {compare, context}, candidate);
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+    return StoreSnapshot(candidate ? candidate : source, out);
+  });
+}
+
+extern "C" Status objc3_generic_array_sorted_indices(objc3_generic_array_t array,
+    objc3_generic_compare_fn compare, void *context, uint64_t *indices,
+    uint64_t capacity, uint64_t *out_count) {
+  if (!IsAligned(out_count, alignof(uint64_t))) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *out_count = 0;
+  if (!compare || (!indices && capacity) || (indices && !IsAligned(indices, alignof(uint64_t))))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  return ReadArray(array, [&](const auto &source) -> Status {
+    if (!indices || capacity < source->count) {
+      *out_count = source->count;
+      return indices ? OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED : OBJC3_GENERIC_COLLECTION_OK;
+    }
+    std::vector<std::uint32_t> order;
+    auto status = StableOrder(*source, {compare, context}, order);
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+    for (std::size_t i = 0; i < source->count; ++i) indices[i] = order.empty() ? i : order[i];
+    *out_count = source->count;
+    return OBJC3_GENERIC_COLLECTION_OK;
+  });
+}
+
+extern "C" Status objc3_generic_array_gather(objc3_generic_array_t array,
+    const uint64_t *indices, uint64_t count, objc3_generic_array_t *out) {
+  if (!IsAligned(out, alignof(objc3_generic_array_t)))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *out = nullptr;
+  if (count > kMaxElements) return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
+  if (count && !IsAligned(indices, alignof(uint64_t))) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  return ReadArray(array, [&](const auto &source) {
+    std::shared_ptr<Buffer> candidate;
+    auto status = Gather(*source, indices, count, candidate);
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+    return StoreSnapshot(std::move(candidate), out);
+  });
+}
+
+extern "C" Status objc3_generic_array_equal_range(objc3_generic_array_t array,
+    const void *key, objc3_generic_compare_fn compare, void *context,
+    uint64_t *out_start, uint64_t *out_count) {
+  if (!IsAligned(out_start, alignof(uint64_t)) || !IsAligned(out_count, alignof(uint64_t)) ||
+      out_start == out_count) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *out_start = *out_count = 0;
+  if (!compare) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  return ReadArray(array, [&](const auto &source) -> Status {
+    if (!IsAligned(key, source->ops.payload_alignment))
+      return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+    const Ordering ordering{compare, context};
+    std::size_t first = 0, low = 0;
+    for (bool upper : {false, true}) {
+      auto high = source->count;
+      while (low < high) {
+        const auto mid = low + (high - low) / 2;
+        int cmp;
+        auto status = ordering.Compare(source->At(mid), key, cmp);
+        if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+        if (cmp < 0 || (upper && !cmp)) low = mid + 1;
+        else high = mid;
+      }
+      if (!upper) first = low;
+    }
+    *out_start = first;
+    *out_count = low - first;
+    return OBJC3_GENERIC_COLLECTION_OK;
+  });
 }
 
 extern "C" Status objc3_generic_array_snapshot(objc3_generic_array_t handle,

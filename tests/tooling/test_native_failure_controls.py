@@ -247,12 +247,12 @@ def test_collection_ownership_ledger_rejects_cleanup_mutants(tmp_path, owner, mu
 
 
 @pytest.mark.parametrize('mutant', [
-    'whole-array-copy', 'lost-range-sharing', 'partial-associative-clone',
+    'whole-array-copy', 'lost-range-sharing', 'unstable-merge', 'partial-associative-clone',
     'associative-prepublication', 'null-replacement-sentinel', 'lost-key-index',
 ])
 def test_collection_oracle_rejects_construction_mutants(tmp_path, mutant):
     runtime = ROOT / 'native/objc3c/src/runtime'
-    source = runtime / 'stdlib' / ('generic_collection_service.cpp' if mutant in ('whole-array-copy', 'lost-range-sharing')
+    source = runtime / 'stdlib' / ('generic_collection_service.cpp' if mutant in ('whole-array-copy', 'lost-range-sharing', 'unstable-merge')
                                  else 'generic_associative_service.cpp')
     original = source.read_text()
     if mutant == 'whole-array-copy':
@@ -276,6 +276,11 @@ def test_collection_oracle_rejects_construction_mutants(tmp_path, mutant):
         assert before in original
         changed = original.replace(before, 'if (false)', 1)
         expected = 'ledger.copies.load() == copies'
+    elif mutant == 'unstable-merge':
+        before = 'right == end || cmp <= 0'
+        assert before in original
+        changed = original.replace(before, 'right == end || cmp < 0', 1)
+        expected = 'indices == expected'
     elif mutant == 'lost-key-index':
         before = 'std::make_shared<Snapshot>(indexed)'
         assert before in original

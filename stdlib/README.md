@@ -187,6 +187,33 @@ and the outer call reports `OBJC3_GENERIC_COLLECTION_MUTATED_DURING_ITERATION`.
 A successful nonempty edit invalidates the original handle's views and
 iterators. An independent snapshot keeps its own generation.
 
+### Sorting and searching arrays
+
+Use `objc3_generic_array_sort` to reorder a copyable array in place or
+`objc3_generic_array_sorted` to return a separately owned array. Equal
+elements keep their original order. An already ordered input preserves
+its views and needs no scratch storage. Sorting compares indices first,
+then reuses complete aligned chunks and copies remaining elements once.
+A failed comparison or copy leaves the original order intact.
+
+For ascending order, use `objc3_generic_i32_compare`,
+`objc3_generic_i64_compare` or `objc3_generic_text_compare` with the
+matching element type. A custom comparator receives two borrowed elements,
+a context pointer and an output pointer. Write a negative, zero or positive
+integer for less than, equal or greater than and return `OBJC3_SERVICE_OK`.
+Use one consistent ordering throughout each operation.
+
+To reorder labels alongside scores, call `objc3_generic_array_sorted_indices`
+on the scores, then pass those indices to `objc3_generic_array_gather` on
+each array. Index zero in the output names the original position of the
+first sorted score. Gather also supports subsets and repeated positions.
+Keep the arrays stable between calls or use private snapshots.
+
+On an array already sorted with the same comparator,
+`objc3_generic_array_equal_range` uses two binary searches to return the
+first matching position and the number of matches. A missing key returns
+its insertion position and zero matches.
+
 ## Unicode text ranges
 
 The development `objc3.text` module is version 2.1.0. It indexes immutable UTF-8

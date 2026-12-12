@@ -971,6 +971,117 @@ void AppendReentrantly() {
   Payload next{777};
   assert(objc3_generic_array_append(reentrant_array, &next) == ok);
 }
+struct SortContext {
+  int calls = 0;
+  int fail_at = -1;
+  bool reenter = false;
+};
+objc3_service_status CompareGroup(const void *a, const void *b, void *context, int *order) {
+  auto &state = *static_cast<SortContext *>(context);
+  if (state.calls++ == state.fail_at) return OBJC3_SERVICE_OUT_OF_MEMORY;
+  if (state.reenter) AppendReentrantly();
+  const auto left = static_cast<const Payload *>(a)->value / 10;
+  const auto right = static_cast<const Payload *>(b)->value / 10;
+  *order = (left > right) - (left < right);
+  return OBJC3_SERVICE_OK;
+}
+
+void ArrayOrdering() {
+  ledger.Reset();
+  const auto ops = Ops();
+  const Payload input[] = {{23}, {12}, {21}, {34}, {10}, {24}, {11}};
+  objc3_generic_array_t source = nullptr, sorted = nullptr;
+  assert(objc3_generic_array_create(&ops, input, 7, &source) == ok);
+  SortContext state;
+  std::array<uint64_t, 7> indices{};
+  indices.fill(77);
+  uint64_t count = 0, start = 0;
+  assert(objc3_generic_array_sorted_indices(source, CompareGroup, &state, nullptr, 0, &count) == ok &&
+         count == 7 && !state.calls);
+  assert(objc3_generic_array_sorted_indices(source, CompareGroup, &state, indices.data(), 6, &count) ==
+         OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED && count == 7 && !state.calls);
+  state.fail_at = 4;
+  assert(objc3_generic_array_sorted_indices(source, CompareGroup, &state, indices.data(), 7, &count) ==
+         OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY && !count);
+  for (auto index : indices) assert(index == 77);
+  state = {};
+  assert(objc3_generic_array_sorted_indices(source, CompareGroup, &state, indices.data(), 7, &count) == ok);
+  const std::array<uint64_t, 7> expected = {1, 4, 6, 0, 2, 5, 3};
+  assert(indices == expected && ledger.copies == 7);
+  const auto live = ledger.Live();
+  objc3_generic_view_t view = nullptr;
+  assert(objc3_generic_array_slice(source, 0, 7, &view) == ok);
+  for (int i = 0; i < 7; ++i) {
+    ledger.FailAt(Callback::Copy, i, true);
+    assert(objc3_generic_array_sort(source, CompareGroup, &state) == OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY);
+    assert(ledger.Live() == live && objc3_generic_view_count(view, &count) == ok && count == 7);
+  }
+  ledger.FailAt(Callback::None, -1);
+  bool completed = false;
+  for (int i = 0; i < 32 && !completed; ++i) {
+    ledger.allocation_failure_position = i;
+    auto status = objc3_generic_array_sorted(source, CompareGroup, &state, &sorted);
+    ledger.allocation_failure_position = -1;
+    completed = status == ok;
+    if (!completed) assert(status == OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY && !sorted && ledger.Live() == live);
+  }
+  assert(completed);
+  for (unsigned i = 0; i < 7; ++i) {
+    Payload output{};
+    assert(objc3_generic_array_get(sorted, i, &output) == ok && output.value == input[expected[i]].value);
+    Destroy(&output);
+  }
+  const Payload search{29};
+  assert(objc3_generic_array_equal_range(sorted, &search, CompareGroup, &state, &start, &count) == ok &&
+         start == 3 && count == 3);
+  state = {0, 3, false};
+  assert(objc3_generic_array_equal_range(sorted, &search, CompareGroup, &state, &start, &count) ==
+         OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY && !start && !count);
+  state = {};
+  const Payload missing{40};
+  assert(objc3_generic_array_equal_range(sorted, &missing, CompareGroup, &state, &start, &count) == ok &&
+         start == 7 && count == 0);
+  assert(objc3_generic_array_sort(source, CompareGroup, &state) == ok);
+  assert(objc3_generic_view_count(view, &count) == OBJC3_GENERIC_COLLECTION_MUTATED_DURING_ITERATION);
+  assert(objc3_generic_view_release(view) == ok);
+  assert(objc3_generic_array_slice(source, 0, 7, &view) == ok);
+  auto copies = ledger.copies.load();
+  assert(objc3_generic_array_sort(source, CompareGroup, &state) == ok && ledger.copies == copies);
+  assert(objc3_generic_view_count(view, &count) == ok && count == 7);
+  assert(objc3_generic_view_release(view) == ok);
+  assert(objc3_generic_array_release(sorted) == ok);
+  const uint64_t bad[] = {1, UINT64_MAX};
+  assert(objc3_generic_array_gather(source, bad, 2, &sorted) == OBJC3_GENERIC_COLLECTION_OUT_OF_BOUNDS &&
+         !sorted && ledger.copies == copies);
+  const uint64_t repeat[] = {2, 2, 0};
+  assert(objc3_generic_array_gather(source, repeat, 3, &sorted) == ok);
+  assert(objc3_generic_array_release(source) == ok);
+  Payload output{};
+  assert(objc3_generic_array_get(sorted, 1, &output) == ok && output.value == 11);
+  Destroy(&output);
+  assert(objc3_generic_array_release(sorted) == ok);
+  ledger.Balanced();
+
+  // Swapping whole aligned chunks can reuse both payload blocks.
+  ledger.Reset();
+  Payload blocks[64]{};
+  for (int i = 0; i < 64; ++i) blocks[i].value = 10 * ((i + 32) % 64);
+  assert(objc3_generic_array_create(&ops, blocks, 64, &source) == ok);
+  assert(objc3_generic_array_sorted(source, CompareGroup, &state, &sorted) == ok && ledger.copies == 64);
+  assert(objc3_generic_array_release(sorted) == ok);
+  reentered_array = false;
+  reentrant_array = source;
+  state.reenter = true;
+  assert(objc3_generic_array_sort(source, CompareGroup, &state) ==
+         OBJC3_GENERIC_COLLECTION_MUTATED_DURING_ITERATION);
+  assert(reentered_array && objc3_generic_array_count(source, &count) == ok && count == 65);
+  assert(objc3_generic_array_get(source, 64, &output) == ok && output.value == 777);
+  Destroy(&output);
+  assert(objc3_generic_array_release(source) == ok);
+  reentrant_array = nullptr;
+  ledger.Balanced();
+}
+
 void ArrayReentry() {
   for (bool range : {false, true}) for (bool destruction : {false, true}) {
     ledger.Reset(); reentered_array = false;
@@ -1126,6 +1237,7 @@ int main() {
   ArrayComposition();
   ArrayScaling();
   ReaderRetirement();
+  ArrayOrdering();
   ArrayReentry();
   BulkReads();
   Reentry();
