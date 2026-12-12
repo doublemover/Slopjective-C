@@ -18,7 +18,48 @@ int stdlib_throwing(Optional(int) value, id<Error> (^factory)(void))
   return tryValue(orThrow(value, factory));
 }
 
+static objc3_service_status copy_text(void *out, const void *input) {
+  objc3_text_v2_t text = *(const objc3_text_v2_t *)input;
+  return objc3_runtime_stdlib_text_v2_retain_checked(text, (objc3_text_v2_t *)out) == 0
+      ? OBJC3_SERVICE_OK : OBJC3_SERVICE_INVALID_ARGUMENT;
+}
+
+static objc3_service_status move_text(void *out, void *input) {
+  *(objc3_text_v2_t *)out = *(objc3_text_v2_t *)input;
+  *(objc3_text_v2_t *)input = 0;
+  return OBJC3_SERVICE_OK;
+}
+
+static void destroy_text(void *value) {
+  assert(objc3_runtime_stdlib_text_v2_release_checked(*(objc3_text_v2_t *)value) == 0);
+}
+
+static void text_array_snapshot(void) {
+  const objc3_value_ops ops = {sizeof(objc3_value_ops), OBJC3_VALUE_OPS_VERSION,
+      sizeof(objc3_text_v2_t), __alignof__(objc3_text_v2_t), copy_text, move_text, destroy_text};
+  objc3_text_v2_t words[2] = {0, 0};
+  assert(objc3_text_from_utf8_record("left", 4, 4, &words[0]) == 0);
+  assert(objc3_text_from_utf8_record("right", 5, 5, &words[1]) == 0);
+  objc3_generic_array_t array = 0, snapshot = 0;
+  assert(objc3_generic_array_create(&ops, 0, 0, &array) == 0);
+  assert(objc3_generic_array_append_many(array, words, 2) == 0);
+  assert(objc3_generic_array_snapshot(array, &snapshot) == 0);
+  assert(objc3_generic_array_replace_range(array, 0, 2, &words[1], 1) == 0);
+  destroy_text(&words[0]);
+  destroy_text(&words[1]);
+  assert(objc3_generic_array_release(array) == 0);
+  objc3_text_v2_t retained = 0;
+  assert(objc3_generic_array_get(snapshot, 0, &retained) == 0);
+  assert(objc3_generic_array_release(snapshot) == 0);
+  uint64_t size = 0;
+  assert(objc3_runtime_stdlib_text_v2_byte_count_checked(retained, &size) == 0 && size == 4);
+  destroy_text(&retained);
+  assert(objc3_runtime_stdlib_text_v2_byte_count_checked(words[0], &size) == OBJC3_STDLIB_V2_STALE_HANDLE);
+  assert(objc3_runtime_stdlib_text_v2_byte_count_checked(words[1], &size) == OBJC3_STDLIB_V2_STALE_HANDLE);
+}
+
 int stdlib_records(void) {
+  text_array_snapshot();
   const char bytes[] = {'A', (char)0xf0, (char)0x9f, (char)0x99, (char)0x82, 0};
   objc3_text_v2_t text = 0, prefix = 0, joined = 0;
   assert(objc3_text_from_utf8_record(bytes, sizeof(bytes), 4, &text) == OBJC3_STDLIB_V2_INVALID_ARGUMENT && !text);

@@ -51,9 +51,21 @@ objc3_generic_collection_status objc3_generic_array_get(
     objc3_generic_array_t array, uint64_t index, void *out_element);
 /* Arrays keep immutable 32-element chunks behind a persistent index. Append
  * and set copy at most 32 payloads and one three-node metadata path; readers
- * retain their original snapshot until completion. Ordered remove still shifts
- * and copies the remaining elements. Publication checks the captured generation;
- * callbacks and retired-payload destruction run outside runtime locks. */
+ * retain their original snapshot until completion. Range edits share unchanged
+ * aligned chunks and copy inserted or shifted payloads and edge chunks.
+ * Publication checks the captured generation. Callbacks and retired-payload
+ * destruction run outside runtime locks. */
+/* Snapshot creates an independently mutable handle sharing immutable storage.
+ * Release it with objc3_generic_array_release. Requires a copyable descriptor.
+ * Range edits borrow elements using the same stride as create. Empty edits
+ * preserve the generation. Failed copies never publish a partial change. */
+objc3_generic_collection_status objc3_generic_array_snapshot(
+    objc3_generic_array_t array, objc3_generic_array_t *out_snapshot);
+objc3_generic_collection_status objc3_generic_array_replace_range(
+    objc3_generic_array_t array, uint64_t start, uint64_t removed,
+    const void *elements, uint64_t count);
+objc3_generic_collection_status objc3_generic_array_append_many(
+    objc3_generic_array_t array, const void *elements, uint64_t count);
 objc3_generic_collection_status objc3_generic_array_set(
     objc3_generic_array_t array, uint64_t index, const void *element);
 objc3_generic_collection_status objc3_generic_array_append(

@@ -390,7 +390,7 @@ void AllocationSweeps() {
 
 void ArrayMutationSweeps() {
   auto ops = Ops();
-  for (const bool fail_allocation : {false, true}) for (unsigned operation = 0; operation != 3; ++operation) {
+  for (const bool fail_allocation : {false, true}) for (unsigned operation = 0; operation != 5; ++operation) {
     bool completed = false; unsigned failures = 0;
     for (unsigned position = 0; position != 64 && !completed; ++position) {
       ledger.Reset();
@@ -405,7 +405,9 @@ void ArrayMutationSweeps() {
       else ledger.FailAt(Callback::Copy, position);
       const auto status = operation == 0 ? objc3_generic_array_set(array, 0, &replacement)
           : operation == 1 ? objc3_generic_array_append(array, &replacement)
-                           : objc3_generic_array_remove(array, 31);
+          : operation == 2 ? objc3_generic_array_remove(array, 31)
+          : operation == 3 ? objc3_generic_array_replace_range(array, 30, 2, initial.data(), 4)
+                           : objc3_generic_array_append_many(array, initial.data(), 4);
       ledger.allocation_failure_position = -1;
       ledger.FailAt(Callback::None, -1);
       if (status == ok) completed = true;
@@ -433,6 +435,57 @@ void ArrayMutationSweeps() {
     }
     assert(completed && failures > 0);
   }
+}
+
+void ArrayRangeSharing() {
+  ledger.Reset();
+  auto ops = Ops();
+  std::array<Payload, 129> values{};
+  for (std::size_t i = 0; i < values.size(); ++i) values[i].value = i;
+  objc3_generic_array_t array = nullptr, snapshot = nullptr;
+  assert(objc3_generic_array_create(&ops, values.data(), values.size(), &array) == ok);
+  const auto copies = ledger.copies.load();
+  assert(objc3_generic_array_snapshot(array, &snapshot) == ok && snapshot != array);
+  objc3_generic_view_t view = nullptr;
+  assert(objc3_generic_array_slice(array, 30, 5, &view) == ok);
+  assert(objc3_generic_array_replace_range(array, 129, 0, nullptr, 0) == ok);
+  assert(objc3_generic_array_replace_range(array, 130, 0, nullptr, 0) ==
+         OBJC3_GENERIC_COLLECTION_OUT_OF_BOUNDS);
+  assert(objc3_generic_array_replace_range(array, 1, UINT64_MAX, nullptr, 0) ==
+         OBJC3_GENERIC_COLLECTION_OUT_OF_BOUNDS);
+  assert(objc3_generic_array_append_many(array, values.data(), UINT64_MAX) ==
+         OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED);
+  std::uint64_t size = 0;
+  assert(objc3_generic_view_count(view, &size) == ok && size == 5);
+  assert(objc3_generic_array_replace_range(array, 32, 64, nullptr, 0) == ok);
+  assert(ledger.copies.load() == copies);
+  assert(objc3_generic_view_count(view, &size) == OBJC3_GENERIC_COLLECTION_MUTATED_DURING_ITERATION);
+  assert(objc3_generic_view_release(view) == ok);
+  assert(objc3_generic_array_replace_range(array, 32, 0, values.data() + 32, 32) == ok);
+  assert(ledger.copies.load() == copies + 32);
+  assert(objc3_generic_array_append_many(array, values.data(), 3) == ok);
+  assert(ledger.copies.load() == copies + 36);
+  assert(objc3_generic_array_count(array, &size) == ok && size == 100);
+  for (std::size_t i = 0; i < size; ++i) {
+    Payload output{};
+    assert(objc3_generic_array_get(array, i, &output) == ok);
+    const auto expected = i < 64 ? i : i < 97 ? i + 32 : i - 97;
+    assert(output.value == static_cast<std::int64_t>(expected));
+    Destroy(&output);
+  }
+  assert(objc3_generic_array_release(array) == ok);
+  assert(objc3_generic_array_count(snapshot, &size) == ok && size == values.size());
+  for (std::size_t i = 0; i < size; ++i) {
+    Payload output{};
+    assert(objc3_generic_array_get(snapshot, i, &output) == ok);
+    assert(output.value == static_cast<std::int64_t>(i));
+    Destroy(&output);
+  }
+  assert(objc3_generic_array_replace_range(snapshot, 0, size, nullptr, 0) == ok);
+  assert(objc3_generic_array_count(snapshot, &size) == ok && size == 0);
+  assert(objc3_generic_array_release(snapshot) == ok);
+  ledger.Balanced();
+  CheckSources(values);
 }
 
 void ArrayScaling() {
@@ -586,14 +639,16 @@ void AppendReentrantly() {
   assert(objc3_generic_array_append(reentrant_array, &next) == ok);
 }
 void ArrayReentry() {
-  for (bool destruction : {false, true}) {
+  for (bool range : {false, true}) for (bool destruction : {false, true}) {
     ledger.Reset(); reentered_array = false;
     auto ops = Ops(); std::array<Payload, 33> source{};
     assert(objc3_generic_array_create(&ops, source.data(), source.size(), &reentrant_array) == ok);
     if (destruction) ledger.on_destroy = AppendReentrantly;
     else ledger.on_callback = AppendReentrantly;
     Payload replacement{123};
-    const auto status = objc3_generic_array_set(reentrant_array, 0, &replacement);
+    const auto status = range
+        ? objc3_generic_array_replace_range(reentrant_array, 0, 1, &replacement, 1)
+        : objc3_generic_array_set(reentrant_array, 0, &replacement);
     ledger.on_callback = ledger.on_destroy = nullptr;
     assert(reentered_array);
     assert(status == (destruction ? ok : OBJC3_GENERIC_COLLECTION_MUTATED_DURING_ITERATION));
@@ -639,6 +694,7 @@ int main() {
   ZeroSizedAndBounds();
   AllocationSweeps();
   ArrayMutationSweeps();
+  ArrayRangeSharing();
   ArrayScaling();
   ReaderRetirement();
   ArrayReentry();

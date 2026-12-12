@@ -156,6 +156,8 @@ int main() {
          OBJC3_GENERIC_COLLECTION_OK);
   assert(objc3_generic_array_append(zero_array, nullptr) ==
          OBJC3_GENERIC_COLLECTION_OK);
+  assert(objc3_generic_array_append_many(zero_array, nullptr, 32) == OBJC3_GENERIC_COLLECTION_OK);
+  assert(objc3_generic_array_replace_range(zero_array, 0, 32, nullptr, 0) == OBJC3_GENERIC_COLLECTION_OK);
   objc3_generic_iterator_t zero_iterator = nullptr;
   assert(objc3_generic_array_iterator(zero_array, &zero_iterator) ==
          OBJC3_GENERIC_COLLECTION_OK);
@@ -191,6 +193,11 @@ int main() {
   assert(objc3_generic_array_get(move_only, 0, move_out) ==
          OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION);
   assert(objc3_generic_array_append(move_only, &move_source[0]) ==
+         OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION);
+  objc3_generic_array_t refused = move_only;
+  assert(objc3_generic_array_snapshot(move_only, &refused) ==
+         OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION && !refused);
+  assert(objc3_generic_array_replace_range(move_only, 0, 1, nullptr, 0) ==
          OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION);
   assert(objc3_generic_array_release(move_only) == OBJC3_GENERIC_COLLECTION_OK);
   Item initial[] = {{"first", false}, {"second", false}};

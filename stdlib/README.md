@@ -35,6 +35,60 @@ Concrete and generic collections use opaque runtime identities, explicit
 ownership and status-returning mutation and iteration. Public declarations live
 in `native/objc3c/src/runtime/public`. Module headers live in `stdlib/include/objc3`.
 
+## Collection batches and snapshots
+
+The development version of `objc3.collections` is 2.1.0. Integer arrays,
+maps and sets support ordered bulk reads. Pass a null buffer and zero
+capacity to the corresponding `_copy` operation to query the current count.
+The collection can grow before the next call. If the buffer is too small,
+the operation reports the required size and leaves the buffer untouched.
+
+The following example replaces one element with two and returns the final
+element count from the same locked edit.
+
+```objective-c
+@import objc3.collections;
+
+int split_item(objc3_array_i32_v2_t array, uint64_t index, uint64_t *size) {
+  const int32_t items[] = {10, 20};
+  return objc3_runtime_stdlib_array_i32_v2_replace_range(
+      array, index, 1, items, 2, size);
+}
+```
+
+Pass zero for the removal count to insert, or a null source and zero
+input count to erase. Use `objc3_runtime_stdlib_array_i32_v2_append_many`
+to append at the current end even when other threads are writing.
+
+Map and set `_insert_many` and `_remove_many` operations commit a batch
+together. Map entries use `objc3_map_entry_i32_i32_v2_t`. A repeated key
+keeps its first position and takes its last value. Removals ignore missing
+keys and preserve the order of survivors. Integer collections accept up to
+1,048,576 elements per batch and per collection. Failed mutations and
+batches with unchanged final contents preserve existing iterators.
+
+The four set operations return new handles. Union and symmetric difference
+append right-only elements after the surviving left elements. Intersection
+and difference keep left-hand order. Release each result with
+`objc3_runtime_stdlib_set_i32_v2_release`.
+
+### Generic array ownership
+
+`objc3_generic_array_snapshot` creates an independently mutable array with
+the same contents. It shares immutable storage without copying payloads.
+Use `objc3_generic_array_retain` when both callers should observe the same
+mutations. Both operations create a release obligation.
+
+`objc3_generic_array_replace_range` and `objc3_generic_array_append_many`
+borrow input storage with the descriptor stride used by array creation.
+Whole unchanged 32-element chunks can be shared. A shift by a nonmultiple
+of 32 can require copying the entire suffix. Snapshot and nonempty range
+edits require a copyable descriptor. A failed copy destroys initialized
+temporary values. If a callback commits a competing edit, that edit survives
+and the outer call reports `OBJC3_GENERIC_COLLECTION_MUTATED_DURING_ITERATION`.
+A successful nonempty edit invalidates the original handle's views and
+iterators. An independent snapshot keeps its own generation.
+
 ## Unicode text ranges
 
 The development `objc3.text` module is version 2.1.0. It indexes immutable UTF-8

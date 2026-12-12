@@ -89,7 +89,8 @@
         "defaulted lookup with observable failures",
         "prefix counts",
         "mutation-aware iteration",
-        "generic value-operation collections"
+        "generic value-operation collections",
+        "persistent generic array snapshots and chunk-sharing range edits"
       ],
       "remaining": []
     },

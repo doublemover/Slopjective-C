@@ -247,25 +247,35 @@ def test_collection_ownership_ledger_rejects_cleanup_mutants(tmp_path, owner, mu
 
 
 @pytest.mark.parametrize('mutant', [
-    'whole-array-copy', 'partial-associative-clone',
+    'whole-array-copy', 'lost-range-sharing', 'partial-associative-clone',
     'associative-prepublication', 'null-replacement-sentinel',
 ])
 def test_collection_oracle_rejects_construction_mutants(tmp_path, mutant):
     runtime = ROOT / 'native/objc3c/src/runtime'
-    source = runtime / 'stdlib' / ('generic_collection_service.cpp' if mutant == 'whole-array-copy'
+    source = runtime / 'stdlib' / ('generic_collection_service.cpp' if mutant in ('whole-array-copy', 'lost-range-sharing')
                                  else 'generic_associative_service.cpp')
     original = source.read_text()
     if mutant == 'whole-array-copy':
-        before = '  if (remove) {\n    // Ordered erase'
+        before = '  const auto changed_index = append ? source->count : replacement_index;'
         assert before in original
-        changed = original.replace(before, '  if (true) {\n    // Ordered erase', 1)
-        before = 'const auto *from = source->At(target >= replacement_index ? target + 1 : target);'
-        assert before in changed
-        changed = changed.replace(before,
-            'const auto *from = remove ? source->At(target >= replacement_index ? target + 1 : target) '
-            ': ((append && target == source->count) || (!append && target == replacement_index)) '
-            '? replacement : source->At(target);', 1)
+        changed = original.replace(before, '''
+  if (append) {
+    candidate = AllocateBuffer(ops, new_count);
+    if (!candidate) return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY;
+    for (std::size_t i = 0; i < new_count; ++i) {
+      auto status = CopyElement(ops, candidate->At(i), i == source->count ? replacement : source->At(i));
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+      candidate->MarkInitialized(i);
+    }
+    return OBJC3_GENERIC_COLLECTION_OK;
+  }
+''' + before, 1)
         expected = 'append_copies <= 32 * count'
+    elif mutant == 'lost-range-sharing':
+        before = 'if (chunk->initialized == end - begin)'
+        assert before in original
+        changed = original.replace(before, 'if (false)', 1)
+        expected = 'ledger.copies.load() == copies'
     elif mutant == 'partial-associative-clone':
         before = '  snapshot->entries.reserve(count);\n  for (std::size_t i = 0; i < count; ++i) {'
         assert before in original

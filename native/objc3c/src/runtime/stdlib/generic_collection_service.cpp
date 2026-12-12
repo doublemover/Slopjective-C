@@ -343,26 +343,63 @@ Status Commit(Array &array, std::uint64_t expected,
   return OBJC3_GENERIC_COLLECTION_OK;
 }
 
+Status CloneRange(const std::shared_ptr<Buffer> &source, std::uint64_t start,
+                  std::uint64_t removed, const void *elements, std::uint64_t count,
+                  std::shared_ptr<Buffer> &candidate) {
+  if (start > source->count || removed > source->count - start)
+    return OBJC3_GENERIC_COLLECTION_OUT_OF_BOUNDS;
+  const auto retained = source->count - removed;
+  if (count > kMaxElements - retained) return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
+  if (!removed && !count) return OBJC3_GENERIC_COLLECTION_OK;
+  const auto &ops = source->ops;
+  if (!ops.copy_init) return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
+  if (count && ((!elements && ops.payload_size) ||
+                (elements && !IsAligned(elements, ops.payload_alignment))))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  const auto size = retained + count;
+  if (size > std::numeric_limits<std::size_t>::max() / source->stride)
+    return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
+  const auto *bytes = static_cast<const std::byte *>(elements);
+  candidate = std::make_shared<Buffer>(*source);
+  candidate->root.reset();
+  candidate->count = size;
+  for (std::size_t begin = 0; begin < size; begin += kChunkElements) {
+    const auto end = std::min<std::size_t>(begin + kChunkElements, size);
+    // Reuse complete source chunks only. Retaining a truncated chunk would
+    // keep removed owners alive and expose the wrong initialized count.
+    if (end <= start || begin >= start + count) {
+      const auto old = end <= start ? begin : begin - count + removed;
+      if (old % kChunkElements == 0) {
+        const auto &chunk = source->ChunkAt(old);
+        if (chunk->initialized == end - begin) {
+          PutUnpublishedChunk(candidate->root, kTreeLevel, begin / kChunkElements, chunk);
+          continue;
+        }
+      }
+    }
+    auto chunk = AllocateChunk(ops, end - begin);
+    if (!chunk) return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY;
+    for (auto i = begin; i < end; ++i) {
+      const void *from = nullptr;
+      if (i < start) from = source->At(i);
+      else if (i >= start + count) from = source->At(i - count + removed);
+      else if (bytes) from = bytes + (i - start) * source->stride;
+      const auto status = CopyElement(ops, chunk->At(i - begin), from);
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+      ++chunk->initialized;
+    }
+    PutUnpublishedChunk(candidate->root, kTreeLevel, begin / kChunkElements, std::move(chunk));
+  }
+  return OBJC3_GENERIC_COLLECTION_OK;
+}
+
 Status CloneWithReplacement(const std::shared_ptr<Buffer> &source,
                             std::size_t replacement_index,
                             const void *replacement, bool append,
-                            bool remove, std::shared_ptr<Buffer> &candidate) {
+                            std::shared_ptr<Buffer> &candidate) {
   const auto &ops = source->ops;
   if (!ops.copy_init) return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
-  const std::size_t new_count = remove ? source->count - 1
-      : source->count + (append ? 1 : 0);
-  if (remove) {
-    // Ordered erase shifts the suffix and remains O(N) payload work.
-    candidate = AllocateBuffer(ops, new_count);
-    if (!candidate) return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY;
-    for (std::size_t target = 0; target < new_count; ++target) {
-      const auto *from = source->At(target >= replacement_index ? target + 1 : target);
-      const Status status = CopyElement(ops, candidate->At(target), from);
-      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
-      candidate->MarkInitialized(target);
-    }
-    return OBJC3_GENERIC_COLLECTION_OK;
-  }
+  const std::size_t new_count = source->count + (append ? 1 : 0);
   const auto changed_index = append ? source->count : replacement_index;
   const auto start = (changed_index / kChunkElements) * kChunkElements;
   const auto chunk_count = std::min(kChunkElements, new_count - start);
@@ -581,7 +618,7 @@ Status Mutate(objc3_generic_array_t handle, Mutation mutation) {
       if (result != OBJC3_GENERIC_COLLECTION_OK) return;
       std::shared_ptr<Buffer> candidate;
       result = mutation(snapshot, candidate);
-      if (result == OBJC3_GENERIC_COLLECTION_OK)
+      if (result == OBJC3_GENERIC_COLLECTION_OK && candidate)
         result = Commit(array, generation, std::move(candidate));
     });
     return found ? result : InspectArray(handle);
@@ -602,7 +639,7 @@ extern "C" Status objc3_generic_array_set(objc3_generic_array_t array,
       return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
     if (index >= source->count) return OBJC3_GENERIC_COLLECTION_OUT_OF_BOUNDS;
     return CloneWithReplacement(source, static_cast<std::size_t>(index),
-                                element, false, false, candidate);
+                                element, false, candidate);
   });
 } catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
   catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
@@ -615,21 +652,52 @@ extern "C" Status objc3_generic_array_append(objc3_generic_array_t array,
              source->ops.payload_alignment))))
       return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
     if (source->count >= kMaxElements) return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
-    return CloneWithReplacement(source, source->count, element, true, false,
+    return CloneWithReplacement(source, source->count, element, true,
                                 candidate);
   });
 } catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
   catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
-extern "C" Status objc3_generic_array_remove(objc3_generic_array_t array,
-    std::uint64_t index) try {
-  return Mutate(array, [&](const std::shared_ptr<Buffer> &source,
-                           std::shared_ptr<Buffer> &candidate) {
-    if (index >= source->count) return OBJC3_GENERIC_COLLECTION_OUT_OF_BOUNDS;
-    return CloneWithReplacement(source, static_cast<std::size_t>(index),
-                                nullptr, false, true, candidate);
-  });
+extern "C" Status objc3_generic_array_snapshot(objc3_generic_array_t handle,
+    objc3_generic_array_t *out) try {
+  if (!IsAligned(out, alignof(objc3_generic_array_t)))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *out = nullptr;
+  std::shared_ptr<Buffer> buffer;
+  std::uint64_t generation = 0;
+  Status status = OBJC3_GENERIC_COLLECTION_STALE_HANDLE;
+  if (!ArrayStorage().With(handle, kArrayKind, [&](Array &array) {
+        status = Snapshot(array, buffer, generation);
+      })) return InspectArray(handle);
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  if (!buffer->ops.copy_init) return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
+  auto snapshot = std::make_unique<Array>();
+  snapshot->buffer = std::move(buffer);
+  void *stored = ArrayStorage().Store(std::move(snapshot), kArrayKind);
+  if (!stored) return ArrayStorage().AtCapacity()
+      ? OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED : OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY;
+  *out = static_cast<objc3_generic_array_t>(stored);
+  return OBJC3_GENERIC_COLLECTION_OK;
 } catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
   catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+
+extern "C" Status objc3_generic_array_replace_range(objc3_generic_array_t array,
+    std::uint64_t start, std::uint64_t removed, const void *elements, std::uint64_t count) {
+  return Mutate(array, [&](const auto &source, auto &candidate) {
+    return CloneRange(source, start, removed, elements, count, candidate);
+  });
+}
+
+extern "C" Status objc3_generic_array_append_many(objc3_generic_array_t array,
+    const void *elements, std::uint64_t count) {
+  return Mutate(array, [&](const auto &source, auto &candidate) {
+    return CloneRange(source, source->count, 0, elements, count, candidate);
+  });
+}
+
+extern "C" Status objc3_generic_array_remove(objc3_generic_array_t array,
+    std::uint64_t index) {
+  return objc3_generic_array_replace_range(array, index, 1, nullptr, 0);
+}
 
 extern "C" Status objc3_generic_array_slice(objc3_generic_array_t array,
     std::uint64_t start, std::uint64_t count, objc3_generic_view_t *out) try {
