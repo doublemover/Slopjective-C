@@ -538,20 +538,31 @@ def suite_document(path: Path):
     data, signature = _read_manifest(path)
     optional = {'fixtures'} if isinstance(data, dict) and 'fixtures' in data else set()
     fields(data, {'schema', 'cases'} | optional, 'test suite')
-    files = {}
-    if optional:
-        fixtures = data['fixtures']
+    root = path.resolve(strict=True).parent
+    users = {}
+
+    def register(record, case):
+        if not isinstance(record, dict) or 'fixtures' not in record:
+            return
+        fixtures = record['fixtures']
         if not isinstance(fixtures, list) or not fixtures:
             raise ValueError('test fixtures require a nonempty list of relative file names')
-        root = path.resolve(strict=True).parent
         for name in fixtures:
             fixture = within(root, name, 'test fixture')
-            if fixture in files or fixture == path.resolve() or fixture.relative_to(root).as_posix() != name:
+            consumers = users.setdefault(fixture, set())
+            if (case in consumers or None in consumers or fixture == path.resolve()
+                    or fixture.relative_to(root).as_posix() != name):
                 raise ValueError('duplicate or noncanonical test fixture: ' + name)
-            files[fixture] = digest(fixture)
-        inventory = {key.relative_to(root).as_posix(): value for key, value in files.items()}
+            consumers.add(case)
+
+    register(data, None)
+    if isinstance(data['cases'], dict):
+        for name, case in data['cases'].items():
+            register(case, name)
+    if users:
+        inventory = {key.relative_to(root).as_posix(): digest(key) for key in users}
         signature = hashlib.sha256(json.dumps([signature, inventory], sort_keys=True).encode()).hexdigest()
-    return data, signature, files
+    return data, signature, users
 
 
 def read_suite(path: Path, selection: tuple[str, ...], shard=()) -> tuple[dict, str]:
@@ -565,9 +576,9 @@ def _validated_suite(path, selection):
     if data['schema'] != 'objc3c.workspace-tests.v1' or not isinstance(cases, dict) or not cases:
         raise ValueError('expected a nonempty objc3c.workspace-tests.v1 suite')
     for name, case in cases.items():
-        optional = {'weight'} if isinstance(case, dict) and 'weight' in case else set()
+        optional = {'weight', 'fixtures'} & case.keys() if isinstance(case, dict) else set()
         fields(case, {'product', 'args', 'stdin', 'stdout', 'stderr', 'exit'} | optional, 'test ' + name)
-        if optional and (type(case['weight']) is not int or case['weight'] < 1):
+        if 'weight' in optional and (type(case['weight']) is not int or case['weight'] < 1):
             raise ValueError('expected a positive integer test weight: ' + name)
         if (not NAME.fullmatch(name) or not isinstance(case['product'], str) or
                 (case['product'] != APP and not NAME.fullmatch(case['product']))):
@@ -660,32 +671,69 @@ def failed_cases(suite, directories):
 
 def plan_tests(workspace, suite, selection=(), paths=(), modules=()):
     cases, signature, fixtures = _validated_suite(suite, selection)
-    return _plan_tests(load_graph(workspace), suite, cases, signature, fixtures, selection, paths, modules)
+    graph = load_graph(workspace)
+    plan = _plan_tests(graph, suite, cases, signature, fixtures, selection, paths, modules)
+    plan['inputs_sha256'] = suite_inputs(graph)
+    return plan
 
 
-def _plan_tests(graph, suite, cases, signature, fixtures, selection, paths, modules):
+def _plan_tests(graph, suite, cases, signature, fixtures, selection, paths, modules, revision=None):
+    selector = {'cases': sorted(selection), 'paths': sorted(set(paths)), 'modules': sorted(set(modules)),
+                'revision': revision}
     products = {key.removeprefix(APP + '.') for key in graph['applications']}
     unknown = {case['product'] for case in cases.values()} - products
     if unknown:
         raise ValueError('unknown test applications: ' + ', '.join(sorted(unknown)))
     impact = None
-    if paths or modules:
+    if paths or modules or revision:
         if selection:
             raise ValueError('cannot narrow affected tests with --case')
         # A shared fixture inside one application can affect all products.
-        shared = {suite.resolve(), *fixtures}
-        impact = _dependency_impact(graph, paths, modules, shared)
+        shared = {suite.resolve()} | {path for path, users in fixtures.items() if None in users}
+        scoped = {path: users for path, users in fixtures.items() if None not in users}
+        impact = _dependency_impact(graph, paths, modules, shared, scoped)
+        if revision:
+            impact['revision'] = revision
         products = set(impact['applications'])
-        selection = [name for name, case in cases.items() if case['product'] in products]
+        selected = {name for name, case in cases.items() if case['product'] in products}
+        for users in impact['fixture_cases'].values():
+            selected.update(users)
+        selection = sorted(selected)
     elif selection:
         products = {cases[name]['product'] for name in selection}
     else:
         selection = list(cases)
     names = sorted(selection)
     covered = {cases[name]['product'] for name in names}
-    return {'schema': 'objc3c.workspace-test-plan.v1', 'suite_sha256': signature,
+    return {'schema': 'objc3c.workspace-test-plan.v1', 'suite_sha256': signature, 'selector': selector,
             'cases': names, 'products': sorted(covered), 'uncovered': sorted(products - covered),
             'weight': sum(cases[name].get('weight', 1) for name in names), 'impact': impact}
+
+
+def replay_test_plan(path, graph, suite, cases, signature, fixtures):
+    """Reconstruct selection from the producer's inputs without needing Git on a worker."""
+    saved, _ = _read_manifest(path)
+    selector = saved.get('selector') if isinstance(saved, dict) else None
+    fields(selector, {'cases', 'paths', 'modules', 'revision'}, 'test plan selector')
+    for key in ('cases', 'paths', 'modules'):
+        values = selector[key]
+        if (not isinstance(values, list) or any(not isinstance(value, str) for value in values)
+                or values != sorted(set(values))):
+            raise ValueError('invalid test plan selector: ' + key)
+    if set(selector['cases']) - cases.keys():
+        raise ValueError('stale test plan case selection')
+    revision = selector['revision']
+    if revision is not None:
+        fields(revision, {'head', 'target', 'merge_base'}, 'test plan revision')
+        if any(not isinstance(oid, str) or not re.fullmatch('[0-9a-f]{40}(?:[0-9a-f]{24})?', oid)
+               for oid in revision.values()):
+            raise ValueError('invalid test plan revision')
+    plan = _plan_tests(graph, suite, cases, signature, fixtures, selector['cases'],
+                       selector['paths'], selector['modules'], revision)
+    plan['inputs_sha256'] = suite_inputs(graph)
+    if json.dumps(plan, sort_keys=True) != json.dumps(saved, sort_keys=True):
+        raise ValueError('stale or inconsistent test plan, regenerate with --test-plan')
+    return plan
 
 
 def suite_matrix(workspace, suite, count, selection=()):
@@ -708,11 +756,12 @@ def _matrix(cases, count):
     return {'include': rows}
 
 
-def check_reports(workspace, suite, directories, optimization, selection=()):
+def check_reports(workspace, suite, directories, optimization, selection=(), *, expected_plan=None):
     """Recheck portable reports against local manifests, source files and exact stream bytes."""
     cases, signature = read_suite(suite, selection)
     graph = load_graph(workspace)
     inputs = suite_inputs(graph)
+    check_plan_inputs(expected_plan, signature, inputs)
     applications = {key.removeprefix(APP + '.') for key in graph['applications']}
     seen, seals = set(), set()
     timings = {}
@@ -814,9 +863,14 @@ def run_cases(sdk, graph, output, report, cases, signature, jobs, inputs, optimi
     return {'count': len(rows), 'report': str(path), 'junit': str(output / 'tests.xml')}
 
 
+def check_plan_inputs(plan, signature, inputs):
+    if plan and (plan['suite_sha256'] != signature or plan.get('inputs_sha256', inputs) != inputs):
+        raise ValueError('workspace or suite changed after test selection')
+
+
 def build_graph(sdk: Path, workspace: Path, output: Path, optimization='O2', *, jobs: int = 1,
                 products: tuple[str, ...] = (), execute: bool = True,
-                test_suite: Path | None = None, cases: tuple[str, ...] = (), test_shard=()) -> dict:
+                test_suite: Path | None = None, cases: tuple[str, ...] = (), test_shard=(), expected_plan=None) -> dict:
     if type(jobs) is not int or jobs < 1:
         raise ValueError('jobs must be a positive integer')
     sdk = sdk.resolve(strict=True)
@@ -852,6 +906,7 @@ def build_graph(sdk: Path, workspace: Path, output: Path, optimization='O2', *, 
         for name in ('tests.json', 'tests.xml'):
             (output / name).unlink(missing_ok=True)
         inputs = suite_inputs(graph)
+        check_plan_inputs(expected_plan, signature, inputs)
         report = _build(sdk, graph, output, optimization, jobs, False)
         if suite_document(test_suite)[1] != signature:
             raise ValueError('test suite changed during compilation')
@@ -882,7 +937,7 @@ def dependency_impact(workspace: Path, paths=(), modules=()) -> dict:
     return _dependency_impact(load_graph(workspace), paths, modules)
 
 
-def _dependency_impact(graph, paths, modules, shared=()):
+def _dependency_impact(graph, paths, modules, shared=(), scoped=None):
     root = graph['workspace'].parent
     configs = {**graph['packages'], **graph['applications']}
     unknown = set(modules) - graph['packages'].keys()
@@ -891,6 +946,7 @@ def _dependency_impact(graph, paths, modules, shared=()):
     direct = set(modules)
     global_inputs = []
     owners = {}
+    fixture_cases = {}
     for value in paths:
         if not value or Path(value).is_absolute() or '..' in Path(value).parts:
             raise ValueError('impact paths must be workspace relative')
@@ -899,7 +955,13 @@ def _dependency_impact(graph, paths, modules, shared=()):
             raise ValueError('impact path escapes workspace: ' + value)
         locations = sorted(name for name, config in configs.items() if path.is_relative_to(config['root']))
         owners[value] = locations
-        if not locations or path in shared or path == graph['workspace'] or any(path.is_relative_to(d) for d in graph['installed']):
+        installed = any(path.is_relative_to(d) for d in graph['installed'])
+        if scoped and path in scoped:
+            fixture_cases[value] = sorted(scoped[path])
+            # A runtime input under a source root can also be a compiler input.
+            if not locations and path not in graph['manifests'] and not installed:
+                continue
+        if not locations or path in shared or path == graph['workspace'] or installed:
             # Unknown files can be shared headers, build configuration or registry metadata.
             global_inputs.append(value)
         direct.update(locations)
@@ -920,6 +982,7 @@ def _dependency_impact(graph, paths, modules, shared=()):
     apps = sorted(key.removeprefix(APP + '.') for key in graph['applications'] if key in impacted)
     libraries = sorted(graph['libraries'].keys() & impacted)
     return {'schema': 'objc3c.workspace-impact.v1', 'status': 'PASS', 'owners': owners,
+            **({'fixture_cases': fixture_cases} if scoped is not None else {}),
             'global_inputs': sorted(set(global_inputs)), 'direct': sorted(direct),
             'affected_modules': sorted(graph['packages'].keys() & impacted),
             'applications': apps, 'libraries': libraries, 'products': sorted(apps + libraries),
@@ -1492,6 +1555,30 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
     return report
 
 
+def committed_changes(workspace, base):
+    """Pin both endpoints and preserve both sides of moves within the workspace."""
+    root = workspace.resolve(strict=True).parent
+
+    def git(*args):
+        result = subprocess.run(['git', '-C', str(root), *args], capture_output=True)
+        if result.returncode:
+            detail = result.stderr.decode(errors='replace').strip()
+            raise ValueError('cannot determine committed workspace changes, check Git history: ' + detail)
+        return result.stdout
+
+    def commit(ref):
+        return git('rev-parse', '--verify', '--end-of-options', ref + '^{commit}').decode().strip()
+
+    target, head = commit(base), commit('HEAD')
+    bases = git('merge-base', '--all', target, head).decode().splitlines()
+    if len(bases) != 1:
+        raise ValueError('expected a unique Git merge base for --changed-since')
+    raw = git('diff', '--relative', '--no-renames', '--no-ext-diff', '--ignore-submodules=none',
+              '--name-only', '-z', bases[0], head, '--', '.')
+    paths = sorted(os.fsdecode(path) for path in raw.split(b'\0') if path)
+    return paths, {'target': target, 'merge_base': bases[0], 'head': head}
+
+
 def add_build_arguments(parser):
     parser.add_argument('--sdk-root', type=Path)
     parser.add_argument('--workspace', type=Path, required=True)
@@ -1502,10 +1589,14 @@ def add_build_arguments(parser):
     action.add_argument('--preview-fixes', type=Path, metavar='BUILD_DIR',
                         help='show source-checked compiler edits without modifying files')
     action.add_argument('--test-plan', action='store_true', help='list tests and uncovered applications offline')
+    parser.add_argument('--from-plan', type=Path, metavar='FILE',
+                        help='verify and reuse a saved --test-plan without Git history')
     parser.add_argument('--failed-from', action='append', type=Path, default=[], metavar='DIR',
                         help='rerun failed tests from a worker report directory, repeatable')
     parser.add_argument('--changed', action='append', default=[], metavar='PATH',
                         help='select tests affected by a workspace-relative file, repeatable')
+    parser.add_argument('--changed-since', metavar='REF',
+                        help='select tests for committed workspace changes from the Git merge base to HEAD')
     parser.add_argument('--changed-module', action='append', default=[], metavar='NAME',
                         help='select tests affected by a provider, repeatable')
     action.add_argument('--test-matrix', type=int, metavar='COUNT', help='print a GitHub Actions test matrix')
@@ -1524,7 +1615,10 @@ def add_build_arguments(parser):
 
 
 def run_workspace(args):
-    affected = args.changed or args.changed_module
+    affected = args.changed or args.changed_module or args.changed_since is not None
+    plan = None
+    if args.from_plan and (affected or args.failed_from or args.case or args.preview_fixes or args.test_plan):
+        raise ValueError('--from-plan replaces test selectors and requires a matrix, worker or report check')
     if args.preview_fixes:
         if (affected or args.failed_from or args.test_suite or args.case or args.test_shard or
                 args.explain or args.build_only or args.product):
@@ -1539,14 +1633,24 @@ def run_workspace(args):
         if not args.test_suite or args.case or affected:
             raise ValueError('--failed-from requires a suite and cannot be combined with another selector')
         args.case = failed_cases(args.test_suite, args.failed_from)
-    if args.test_plan or affected or args.failed_from:
+    if args.test_plan or affected or args.failed_from or args.from_plan:
         if (not args.test_suite or args.product or args.build_only or args.plan or args.impact
                 or args.why_module or (args.test_plan and (args.test_shard or args.explain))):
             raise ValueError('test planning and change selection require --test-suite and select their own products')
         cases, signature, fixtures = _validated_suite(args.test_suite, args.case)
-        plan = _plan_tests(load_graph(args.workspace), args.test_suite, cases, signature, fixtures,
-                           args.case, args.changed, args.changed_module)
+        graph = load_graph(args.workspace)
+        if args.from_plan:
+            plan = replay_test_plan(args.from_plan, graph, args.test_suite, cases, signature, fixtures)
+        else:
+            paths, revision = [], None
+            if args.changed_since is not None:
+                if not args.changed_since or not args.test_suite.resolve().is_relative_to(args.workspace.resolve().parent):
+                    raise ValueError('--changed-since requires a Git revision and a suite within the workspace')
+                paths, revision = committed_changes(args.workspace, args.changed_since)
+            plan = _plan_tests(graph, args.test_suite, cases, signature, fixtures,
+                               args.case, sorted(set(paths + args.changed)), args.changed_module, revision)
         if args.test_plan:
+            plan['inputs_sha256'] = suite_inputs(graph)
             return plan
         if plan['uncovered']:
             raise ValueError('affected applications without test cases: ' + ', '.join(plan['uncovered']))
@@ -1566,7 +1670,8 @@ def run_workspace(args):
         if not args.test_suite or args.test_shard or args.product or args.build_only or args.explain:
             raise ValueError('matrix planning and report checks require --test-suite and select their own products')
         if args.check_reports:
-            return check_reports(args.workspace, args.test_suite, args.check_reports, args.optimization, args.case)
+            return check_reports(args.workspace, args.test_suite, args.check_reports, args.optimization, args.case,
+                                 expected_plan=plan)
         return suite_matrix(args.workspace, args.test_suite, args.test_matrix, args.case)
     if (args.case or args.test_shard) and not args.test_suite:
         raise ValueError('--case and --test-shard require --test-suite')
@@ -1585,7 +1690,8 @@ def run_workspace(args):
         sdk = Path(os.environ.get('OBJC3C_SDK_ROOT', default))
     report = build_graph(sdk, args.workspace, args.output_dir, args.optimization, jobs=args.jobs,
                          products=tuple(args.product), execute=not args.build_only,
-                         test_suite=args.test_suite, cases=tuple(args.case), test_shard=args.test_shard)
+                         test_suite=args.test_suite, cases=tuple(args.case), test_shard=args.test_shard,
+                         expected_plan=plan)
     return {'status': report['status'], 'report': str(args.output_dir / 'build-report.json'),
             **({'applications': report['applications']} if 'applications' in report else {}),
             **({'actions': build_actions(report['nodes']), 'timing': report['timing']} if args.explain else {}),

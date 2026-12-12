@@ -1175,3 +1175,140 @@ def test_scheduler_prioritizes_longest_blocked_chain_without_changing_product_or
     assert compile_timing(configs, nodes)['critical_path'] == ['Leaf', 'Left', 'Top', 'App']
     nodes['Idle']['elapsed_seconds'] = 1
     assert compile_timing(configs, nodes)['critical_path'] == ['Idle']
+
+
+def test_case_fixture_selection_and_identity(applications):
+    root = applications.parent
+    for name in ('input.txt', 'other.txt', 'clientLeft/config.txt'):
+        (root / name).write_text('one')
+    suite = write_suite(root, A={'fixtures': ['input.txt']}, B={'product': 'Right', 'fixtures': [
+        'input.txt', 'clientLeft/config.txt']}, C={'fixtures': ['other.txt']}, D={'product': 'Right'})
+
+    def run(*args):
+        return run_suite_cli(applications, suite, *args)
+
+    plan = run('--test-plan', '--changed', 'input.txt')
+    assert plan['impact']['fixture_cases'] == {'input.txt': ['A', 'B']}
+    assert plan['cases'] == ['A', 'B'] and plan['products'] == ['Left', 'Right']
+    assert run('--test-plan', '--changed', 'clientLeft/config.txt')['cases'] == ['A', 'B', 'C']
+    assert run('--test-plan', '--changed', 'other.txt', '--changed-module', 'fixture.Right')['cases'] == ['B', 'C', 'D']
+    assert run('--test-matrix', '5', '--changed', 'other.txt')['include'] == [
+        {'index': 1, 'count': 1, 'products': ['Left'], 'cases': ['C']}]
+    (root / 'other.txt').write_text('two')
+    assert run('--test-plan')['suite_sha256'] != plan['suite_sha256']
+    edit(suite, lambda data: data.update(fixtures=['input.txt']))
+    with pytest.raises(ValueError, match='duplicate'):
+        run('--test-plan')
+
+
+@pytest.mark.parametrize('invalid', [[], None, 'input.txt', ['suite.json'], ['input.txt', 'input.txt'], ['./input.txt']])
+def test_case_fixture_validation_even_when_unselected(applications, invalid):
+    root = applications.parent
+    (root / 'input.txt').write_text('one')
+    suite = write_suite(root, A={}, B={'fixtures': invalid})
+    with pytest.raises(ValueError, match='fixture'):
+        run_suite_cli(applications, suite, '--test-plan', '--case', 'A')
+
+
+def test_git_change_selection_from_diverged_history(applications, tmp_path):
+    root = applications.parent
+    suite = write_suite(root, A={}, B={'product': 'Right'})
+    old = root / 'clientLeft' / 'old name\nwith newline.txt'
+    new = root / 'clientRight' / 'new name.txt'
+    old.write_text('moved')
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', tmp_path, '-c', 'user.name=Test',
+            '-c', 'user.email=test@example.org', '-c', 'commit.gpgsign=false', *args], text=True).strip()
+
+    def run(*args):
+        return run_suite_cli(applications, suite, '--changed-since', 'target', *args)
+
+    git('init', '-q', '-b', 'target')
+    git('add', '.')
+    git('commit', '-qm', 'base')
+    base = git('rev-parse', 'HEAD')
+    git('branch', 'feature')
+    (root / 'shared.txt').write_text('target only')
+    git('add', '.')
+    git('commit', '-qm', 'unrelated target change')
+    git('checkout', '-q', 'feature')
+    (tmp_path / 'outside.txt').write_text('outside')
+    git('add', '.')
+    git('commit', '-qm', 'outside workspace')
+    assert run('--test-plan')['cases'] == []
+    with pytest.raises(ValueError, match='no affected'):
+        run('--test-matrix', '2')
+    old.rename(new)
+    assert run('--test-plan')['cases'] == []
+    assert run('--test-plan', '--changed', 'clientRight/new name.txt')['cases'] == ['B']
+    git('add', '.')
+    git('commit', '-qm', 'move')
+    plan = run('--test-plan')
+    assert plan['cases'] == ['A', 'B']
+    assert plan['impact']['revision'] == {'head': git('rev-parse', 'HEAD'), 'merge_base': base,
+                                          'target': git('rev-parse', 'target')}
+    assert set(plan['impact']['owners']) == {str(path.relative_to(root)) for path in (old, new)}
+    new.unlink()
+    git('commit', '-qam', 'remove')
+    assert run('--test-matrix', '4')['include'] == [
+        {'index': 1, 'count': 1, 'products': ['Left'], 'cases': ['A']}]
+    with pytest.raises(ValueError, match='Git history'):
+        run_suite_cli(applications, suite, '--test-plan', '--changed-since', 'missing-ref')
+
+
+def test_plan_replay_after_relocation_rechecks_all_inputs(applications, tmp_path):
+    root = applications.parent
+    suite = write_suite(root, A={}, B={'product': 'Right', 'fixtures': ['data.txt']})
+    (root / 'data.txt').write_text('one')
+    plan = run_suite_cli(applications, suite, '--test-plan', '--changed', 'data.txt')
+    saved = tmp_path / 'plan.json'
+    saved.write_text(json.dumps(plan))
+    moved = tmp_path / 'moved'
+    shutil.copytree(root, moved)
+
+    def replay(*args):
+        return run_suite_cli(moved / applications.name, moved / suite.name, '--from-plan', str(saved),
+                             '--test-matrix', '8', *args)
+
+    assert replay()['include'] == [{'index': 1, 'count': 1, 'products': ['Right'], 'cases': ['B']}]
+    with pytest.raises(ValueError, match='replaces'):
+        replay('--case', 'B')
+    for changes in [{'cases': ['A']}, {'weight': True}, {'selector': {**plan['selector'], 'paths': 'data.txt'}}]:
+        saved.write_text(json.dumps({**plan, **changes}))
+        with pytest.raises(ValueError, match='test plan'):
+            replay()
+    saved.write_text(json.dumps(plan))
+    for source in (moved / 'clientLeft/main.m', moved / 'data.txt', moved / suite.name):
+        original = source.read_bytes()
+        source.write_bytes(original + b' ')
+        with pytest.raises(ValueError, match='stale'):
+            replay()
+        source.write_bytes(original)
+
+
+def test_git_plan_worker_needs_no_history(applications, tmp_path, monkeypatch):
+    from scripts.objc3c_toolchain import source_graph
+    suite = write_suite(applications.parent, A={}, B={'product': 'Right'})
+    revision = {key: 'a' * 40 for key in ('target', 'merge_base', 'head')}
+    monkeypatch.setattr(source_graph, 'committed_changes', lambda *_: (['clientLeft/main.m'], revision))
+    plan = run_suite_cli(applications, suite, '--test-plan', '--changed-since', 'target')
+    saved = tmp_path / 'plan.json'
+    saved.write_text(json.dumps(plan))
+    monkeypatch.setattr(source_graph, 'committed_changes', lambda *_: pytest.fail('unexpected Git call'))
+    assert run_suite_cli(applications, suite, '--from-plan', str(saved), '--test-matrix', '2')['include'] == [
+        {'index': 1, 'count': 1, 'products': ['Left'], 'cases': ['A']}]
+
+
+def test_saved_plan_cannot_outlive_selection_during_build_or_report_check(applications, tmp_path):
+    from scripts.objc3c_toolchain.source_graph import check_reports, plan_tests
+    suite = write_suite(applications.parent, A={}, B={'product': 'Right'})
+    plan = plan_tests(applications, suite, paths=['clientLeft/main.m'])
+    assert plan == run_suite_cli(applications, suite, '--test-plan', '--changed', 'clientLeft/main.m')
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    (applications.parent / 'clientRight/main.m').write_text('int main() { return 0; }')
+    with pytest.raises(ValueError, match='changed after test selection'):
+        build_graph(sdk, applications, tmp_path / 'out', test_suite=suite, cases=plan['cases'], expected_plan=plan)
+    with pytest.raises(ValueError, match='changed after test selection'):
+        check_reports(applications, suite, [], 'O2', plan['cases'], expected_plan=plan)

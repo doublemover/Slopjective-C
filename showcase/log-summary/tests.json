@@ -1,9 +1,9 @@
 {
   "schema": "objc3c.workspace-tests.v1",
-  "fixtures": ["sample.log", "invalid.log"],
   "cases": {
     "sample": {
       "product": "@application",
+      "fixtures": ["sample.log"],
       "args": ["sample.log"],
       "stdin": "",
       "exit": 0,
@@ -12,6 +12,7 @@
     },
     "invalid": {
       "product": "@application",
+      "fixtures": ["invalid.log"],
       "args": ["invalid.log"],
       "stdin": "",
       "exit": 1,

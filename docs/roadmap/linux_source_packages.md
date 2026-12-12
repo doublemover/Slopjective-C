@@ -499,11 +499,18 @@ suite and workspace inputs. Use the same `--case` selection on all workers.
 Pass the same `--optimization` to execution and verification. The default
 is `O2`. The checker reads logs relative to each downloaded directory.
 
-List data files read at runtime in the suite's optional `fixtures` array,
-as in [log-summary](../../showcase/log-summary/tests.json). Paths are relative
-to the suite file. Fixture bytes contribute to the suite digest. The runner
-checks them before and after execution. Undeclared external inputs are outside
-this check.
+Declare runtime data files in the optional `fixtures` array on the suite
+for shared inputs or on each case that reads a specific input. Paths are
+relative to the suite file. A file can appear in several cases. Do not also
+declare it on the suite. Fixture bytes contribute to the suite digest even
+when only one case runs. The runner checks them before and after execution.
+Undeclared external inputs are outside this check.
+
+For example, in [log-summary](../../showcase/log-summary/tests.json),
+`--changed invalid.log` selects only the case that checks malformed input.
+If a fixture lives under a source root, changes also select the applications
+that depend on that root. The plan records fixture consumers in
+`impact.fixture_cases`.
 
 ## Trace affected products and dependency paths
 
@@ -558,9 +565,47 @@ The plan lists selected cases, covered products, total weight, dependency
 paths and any affected applications without tests in `uncovered`. An empty
 selection or an uncovered affected application stops execution. Check the
 plan before scheduling workers for a library-only edit. Changes to the suite
-or a declared fixture select all applications, even when the file lives
+or a suite-level fixture select all applications, even when the file lives
 inside one application's directory. Use a full run for changes outside the
 declared graph. Explicit `--case` filters cannot narrow a change selection.
+
+### Plan once from Git and run on independent workers
+
+On a checkout with enough Git history to find a unique merge base, generate
+a plan from committed changes under the workspace directory. For example,
+run this from the workspace containing `workspace.json` and `tests.json`.
+
+```sh
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --changed-since origin/main --test-plan > plan.json
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --from-plan plan.json --test-matrix 8
+```
+
+The comparison uses the merge base through `HEAD` and includes both paths
+of a rename. The plan records the resolved commits under `impact.revision`.
+Uncommitted changes are outside this comparison. Add local paths explicitly
+with `--changed`. For changes outside the workspace, run the full suite.
+An empty diff selects no cases. Check `cases` and `uncovered` before starting
+a matrix. A missing revision or merge base fails planning.
+
+Send the same plan from the trusted planning job to every worker and the
+report checker. Workers need the same workspace contents and suite, and can
+use a different checkout path without Git history. For each matrix row use
+its `index` and `count` to set `INDEX` and `COUNT`.
+
+```sh
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --from-plan plan.json --test-shard "$INDEX" "$COUNT" --output-dir "worker-$INDEX"
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --from-plan plan.json --check-reports worker-*
+```
+
+Each invocation reconstructs the selection from the saved paths, modules
+and cases. It checks the result, suite digest and workspace input digest.
+It cannot independently verify the producer's Git comparison. Regenerate
+the plan after editing sources or fixtures. Keep plan and worker artifacts
+outside source roots so they do not change the inputs.
 
 ### Balance long tests
 
