@@ -426,8 +426,7 @@ Status CreateEmpty(const Descriptor &descriptor, std::uint32_t kind,
   return StoreRecord(MakeUnpublishedRecord(descriptor, kind, is_set), kind, out);
 }
 
-// No public identity exists until the complete construction succeeds. Unlike
-// live mutations, this private snapshot has no readers and needs no cloning.
+// Construction and batch insertion both operate on a private candidate.
 Status BuildUnpublished(AssociativeRecord &record, const void *keys,
                         const void *values, std::size_t count,
                         std::size_t key_stride, std::size_t value_stride) {
@@ -453,6 +452,8 @@ Status BuildUnpublished(AssociativeRecord &record, const void *keys,
       snapshot->entries[position].value = std::move(replacement);
       continue;
     }
+    if (snapshot->entries.size() >= kMaxEntries)
+      return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
     Entry entry;
     status = CopyPayload(entry.key, key, KeyOps(record));
     if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
@@ -465,6 +466,120 @@ Status BuildUnpublished(AssociativeRecord &record, const void *keys,
   }
   return OBJC3_GENERIC_COLLECTION_OK;
 }
+
+void CopyDescriptor(AssociativeRecord &target, const AssociativeRecord &source) {
+  target.kind = source.kind;
+  target.is_set = source.is_set;
+  target.map_descriptor = source.map_descriptor;
+  target.set_descriptor = source.set_descriptor;
+}
+
+template <typename Handle>
+Status ForkRecord(Handle source, std::uint32_t kind, Handle *out) try {
+  if (!IsAligned(out, alignof(Handle)))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *out = nullptr;
+  Status status = OBJC3_GENERIC_COLLECTION_STALE_HANDLE;
+  std::unique_ptr<AssociativeRecord> fork;
+  if (!AssociativeStorage().With(source, kind, [&](AssociativeRecord &record) {
+        if (!KeyOps(record).copy_init ||
+            (!record.is_set && !ValueOps(record).copy_init)) {
+          status = OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
+          return;
+        }
+        fork = std::make_unique<AssociativeRecord>();
+        CopyDescriptor(*fork, record);
+        std::uint64_t generation = 0;
+        status = SnapshotRecord(record, fork->snapshot, generation);
+      })) return Inspect(kind, source);
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  void *handle = nullptr;
+  status = StoreRecord(std::move(fork), kind, &handle);
+  if (status == OBJC3_GENERIC_COLLECTION_OK) *out = static_cast<Handle>(handle);
+  return status;
+} catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
+  catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+
+bool ValidSpan(const objc3_value_ops &ops, const void *data, std::size_t count) {
+  const auto stride = Stride(ops);
+  return stride && count <= std::numeric_limits<std::size_t>::max() / stride &&
+         (data ? IsAligned(data, ops.payload_alignment) : !ops.payload_size);
+}
+
+Status EditBatch(AssociativeRecord &record, const void *keys, const void *values,
+                 std::size_t count, bool remove, std::uint64_t *changed) {
+  if (!count) return OBJC3_GENERIC_COLLECTION_OK;
+  if (!ValidSpan(KeyOps(record), keys, count) ||
+      (!remove && !record.is_set && !ValidSpan(ValueOps(record), values, count)))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  const auto stride = Stride(KeyOps(record));
+  std::shared_ptr<Snapshot> before;
+  std::uint64_t generation = 0;
+  Status status = SnapshotRecord(record, before, generation);
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  const auto size = before->entries.size();
+  std::vector<bool> excluded;
+  std::size_t removed = 0;
+  if (remove) {
+    excluded.resize(size);
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto *key = keys ? static_cast<const std::byte *>(keys) + i * stride : nullptr;
+      std::uint64_t hash = 0;
+      status = ComputeHash(record, key, hash);
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+      bool found = false;
+      std::size_t index = 0;
+      status = FindEntry(record, before, key, hash, index, found);
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+      if (found && !excluded[index]) {
+        excluded[index] = true;
+        ++removed;
+      }
+    }
+    if (!removed) return OBJC3_GENERIC_COLLECTION_OK;
+  }
+
+  // Copy surviving owners once for the entire batch. A callback can reenter
+  // the source, so Commit checks the generation captured before any callback.
+  AssociativeRecord candidate;
+  CopyDescriptor(candidate, record);
+  candidate.snapshot = std::make_shared<Snapshot>();
+  auto &entries = candidate.snapshot->entries;
+  entries.reserve(remove ? size - removed : std::min<std::size_t>(kMaxEntries, size + count));
+  for (std::size_t i = 0; i < size; ++i) {
+    if (remove && excluded[i]) continue;
+    Entry entry;
+    status = CopyEntry(entry, before->entries[i], record, true);
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+    entries.push_back(std::move(entry));
+  }
+  if (!remove) {
+    status = BuildUnpublished(candidate, keys, values, count, stride,
+                              record.is_set ? 0 : Stride(ValueOps(record)));
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+    if (record.is_set && entries.size() == size) return OBJC3_GENERIC_COLLECTION_OK;
+  }
+  const auto delta = remove ? removed : entries.size() - size;
+  status = Commit(record, generation, std::move(candidate.snapshot));
+  if (status == OBJC3_GENERIC_COLLECTION_OK) *changed = delta;
+  return status;
+}
+
+Status Batch(void *handle, std::uint32_t kind, const void *keys,
+             const void *values, std::uint64_t count, bool remove,
+             std::uint64_t *changed) try {
+  if (!IsAligned(changed, alignof(std::uint64_t)))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *changed = 0;
+  if (count > kMaxEntries) return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
+  Status status = OBJC3_GENERIC_COLLECTION_STALE_HANDLE;
+  if (!AssociativeStorage().With(handle, kind, [&](AssociativeRecord &record) {
+        status = EditBatch(record, keys, values, static_cast<std::size_t>(count),
+                           remove, changed);
+      })) return Inspect(kind, handle);
+  return status;
+} catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
+  catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
 
 Status StoreIterator(void *owner, std::uint32_t owner_kind,
                      std::uint64_t generation,
@@ -660,6 +775,23 @@ extern "C" Status objc3_generic_map_create(
 } catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
   catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
 
+extern "C" Status objc3_generic_map_snapshot(
+    objc3_generic_map_t source, objc3_generic_map_t *out) {
+  return ForkRecord(source, kMapKind, out);
+}
+
+extern "C" Status objc3_generic_map_insert_many(
+    objc3_generic_map_t handle, const void *keys, const void *values,
+    std::uint64_t count, std::uint64_t *out_inserted) {
+  return Batch(handle, kMapKind, keys, values, count, false, out_inserted);
+}
+
+extern "C" Status objc3_generic_map_remove_many(
+    objc3_generic_map_t handle, const void *keys,
+    std::uint64_t count, std::uint64_t *out_removed) {
+  return Batch(handle, kMapKind, keys, nullptr, count, true, out_removed);
+}
+
 extern "C" Status objc3_generic_map_retain(objc3_generic_map_t map,
     objc3_generic_map_t *out) try {
   return RetainRecord(kMapKind, map, out);
@@ -778,6 +910,23 @@ extern "C" Status objc3_generic_set_create(const objc3_generic_set_descriptor *d
   return OBJC3_GENERIC_COLLECTION_OK;
 } catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
   catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+extern "C" Status objc3_generic_set_snapshot(
+    objc3_generic_set_t source, objc3_generic_set_t *out) {
+  return ForkRecord(source, kSetKind, out);
+}
+
+extern "C" Status objc3_generic_set_insert_many(
+    objc3_generic_set_t handle, const void *keys,
+    std::uint64_t count, std::uint64_t *out_inserted) {
+  return Batch(handle, kSetKind, keys, nullptr, count, false, out_inserted);
+}
+
+extern "C" Status objc3_generic_set_remove_many(
+    objc3_generic_set_t handle, const void *keys,
+    std::uint64_t count, std::uint64_t *out_removed) {
+  return Batch(handle, kSetKind, keys, nullptr, count, true, out_removed);
+}
+
 extern "C" Status objc3_generic_set_retain(objc3_generic_set_t set,
     objc3_generic_set_t *out) try {
   return RetainRecord(kSetKind, set, out);

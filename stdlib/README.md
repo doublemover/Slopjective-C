@@ -72,6 +72,22 @@ append right-only elements after the surviving left elements. Intersection
 and difference keep left-hand order. Release each result with
 `objc3_runtime_stdlib_set_i32_v2_release`.
 
+### Generic maps and sets
+
+Use `objc3_generic_map_snapshot` or `objc3_generic_set_snapshot` for an
+independently editable copy. Both share storage in constant time and require
+copyable descriptors. Release each handle separately. A retained handle
+continues to observe edits to the original.
+
+The generic `_insert_many` and `_remove_many` functions borrow contiguous
+spans with the same strides as creation. They report the number of distinct
+keys added or removed. Map replacements count as edits even when the key
+count stays constant. Empty batches, missing removals and duplicate-only set
+insertions preserve iterators. Each batch copies surviving entries once,
+then publishes the result in one step. Hash, equality and copy failures
+discard the candidate. A competing commit during preparation prevents
+publication and returns `OBJC3_GENERIC_COLLECTION_MUTATED_DURING_ITERATION`.
+
 ### Generic array ownership
 
 `objc3_generic_array_snapshot` creates an independently mutable array with

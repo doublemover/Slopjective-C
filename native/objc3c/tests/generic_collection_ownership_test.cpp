@@ -208,6 +208,88 @@ void BulkCopiesAndOrder() {
   assert(!map); ledger.Balanced();
 }
 
+void AssociativeBatches() {
+  const std::array<Payload, 5> keys = {{{1}, {2}, {2}, {3}, {3}}};
+  const std::array<Payload, 5> values = {{{10}, {20}, {21}, {30}, {31}}};
+  const auto descriptor = Map();
+  for (auto callback : {Callback::Copy, Callback::Hash, Callback::Equal}) {
+    for (bool remove : {false, true}) {
+      bool completed = false;
+      for (int position = 0; position < 24 && !completed; ++position) {
+        ledger.Reset();
+        ledger.collisions = true;
+        objc3_generic_map_t map = nullptr, fork = nullptr;
+        assert(objc3_generic_map_create(&descriptor, keys.data(), values.data(), 2, &map) == ok);
+        assert(objc3_generic_map_snapshot(map, &fork) == ok && fork != map);
+        assert(ledger.copies == 4);
+        const auto published = ledger.Live();
+        objc3_generic_associative_iterator_t iterator = nullptr;
+        assert(objc3_generic_map_iterator(map, &iterator) == ok);
+        std::uint64_t delta = 99, count = 0;
+        ledger.FailAt(callback, position, true);
+        auto status = remove
+            ? objc3_generic_map_remove_many(map, keys.data() + 1, 4, &delta)
+            : objc3_generic_map_insert_many(map, keys.data() + 2, values.data() + 2, 3, &delta);
+        ledger.FailAt(Callback::None, -1);
+        Payload key{}, value{};
+        int has = 0;
+        assert(objc3_generic_map_count(map, &count) == ok);
+        if (status == ok) {
+          completed = true;
+          assert(position > 0 && delta == 1 && count == (remove ? 1u : 3u));
+          assert(ledger.copies == (remove ? 6u : 12u));
+          assert(objc3_generic_associative_iterator_next(iterator, &has, &key, &value) ==
+                 OBJC3_GENERIC_COLLECTION_MUTATED_DURING_ITERATION);
+          if (!remove) {
+            assert(objc3_generic_map_lookup(map, &keys[3], &has, &value) == ok && has);
+            assert(value.value == 31);
+            Destroy(&value);
+          }
+        } else {
+          assert(status == OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY);
+          assert(delta == 0 && count == 2 && ledger.Live() == published);
+          assert(objc3_generic_associative_iterator_next(iterator, &has, &key, &value) == ok && has);
+          assert(key.value == 1 && value.value == 10);
+          Destroy(&key);
+          Destroy(&value);
+        }
+        assert(objc3_generic_associative_iterator_release(iterator) == ok);
+        assert(objc3_generic_map_release(map) == ok);
+        assert(objc3_generic_map_lookup(fork, &keys[1], &has, &value) == ok && has);
+        assert(value.value == 20);
+        Destroy(&value);
+        assert(objc3_generic_map_release(fork) == ok);
+        ledger.Balanced();
+      }
+      assert(completed);
+    }
+  }
+
+  ledger.Reset();
+  const auto set_descriptor = Set();
+  objc3_generic_set_t set = nullptr, fork = nullptr;
+  assert(objc3_generic_set_create(&set_descriptor, keys.data(), 2, &set) == ok);
+  assert(objc3_generic_set_snapshot(set, &fork) == ok && ledger.copies == 2);
+  std::uint64_t delta = 0, count = 0;
+  assert(objc3_generic_set_insert_many(set, keys.data(), 5, &delta) == ok && delta == 1);
+  objc3_generic_associative_iterator_t iterator = nullptr;
+  assert(objc3_generic_set_iterator(set, &iterator) == ok);
+  assert(objc3_generic_set_insert_many(set, keys.data(), 5, &delta) == ok && !delta);
+  assert(objc3_generic_set_remove_many(set, nullptr, 0, &delta) == ok && !delta);
+  assert(objc3_generic_set_remove_many(set, nullptr, 1, &delta) == OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT);
+  Payload key{};
+  int has = 0;
+  assert(objc3_generic_associative_iterator_next(iterator, &has, &key, nullptr) == ok && has);
+  Destroy(&key);
+  assert(objc3_generic_associative_iterator_release(iterator) == ok);
+  assert(objc3_generic_set_remove_many(set, keys.data() + 1, 4, &delta) == ok && delta == 2);
+  assert(objc3_generic_set_count(set, &count) == ok && count == 1);
+  assert(objc3_generic_set_count(fork, &count) == ok && count == 2);
+  assert(objc3_generic_set_release(fork) == ok);
+  assert(objc3_generic_set_release(set) == ok);
+  ledger.Balanced();
+}
+
 void AssociativeReplacementRollback() {
   const std::array<Payload, 3> keys = {{{1}, {2}, {3}}};
   const std::array<Payload, 3> values = {{{10}, {20}, {30}}};
@@ -682,6 +764,38 @@ void Reentry() {
   assert(objc3_generic_map_create(&descriptor, &key, &value, 1, &map) == ok);
   assert(entered); ledger.on_callback = nullptr;
   assert(objc3_generic_map_release(map) == ok);
+  // The same callback now edits the batch target after its snapshot is taken.
+  // Start empty so only the inner key can survive the generation conflict.
+  assert(objc3_generic_map_release(unrelated) == ok);
+  assert(objc3_generic_map_create_empty(&descriptor, &unrelated) == ok);
+  ledger.on_callback = ReenterUnrelated;
+  entered = false;
+  std::uint64_t delta = 99, count = 0;
+  assert(objc3_generic_map_insert_many(unrelated, &key, &value, 1, &delta) ==
+         OBJC3_GENERIC_COLLECTION_MUTATED_DURING_ITERATION);
+  ledger.on_callback = nullptr;
+  assert(entered && !delta);
+  assert(objc3_generic_map_count(unrelated, &count) == ok && count == 1);
+  Payload inner{99}, result{};
+  int found = 0;
+  assert(objc3_generic_map_lookup(unrelated, &inner, &found, &result) == ok && found);
+  assert(result.value == 100);
+  Destroy(&result);
+  const auto live = ledger.Live();
+  bool completed = false;
+  for (int i = 0; i < 32 && !completed; ++i) {
+    ledger.allocation_failure_position = i;
+    auto status = objc3_generic_map_insert_many(unrelated, &key, &value, 1, &delta);
+    ledger.allocation_failure_position = -1;
+    if (status == ok) {
+      assert(delta == 1 && i > 0);
+      completed = true;
+    } else {
+      assert(status == OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY && !delta);
+      assert(ledger.Live() == live);
+    }
+  }
+  assert(completed);
   assert(objc3_generic_map_release(unrelated) == ok);
   unrelated = nullptr; ledger.Balanced();
 }
@@ -690,6 +804,7 @@ void Reentry() {
 int main() {
   Rollback();
   BulkCopiesAndOrder();
+  AssociativeBatches();
   AssociativeReplacementRollback();
   ZeroSizedAndBounds();
   AllocationSweeps();

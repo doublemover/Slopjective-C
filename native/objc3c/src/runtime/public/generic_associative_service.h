@@ -52,6 +52,18 @@ objc3_generic_collection_status objc3_generic_map_create_empty(
 objc3_generic_collection_status objc3_generic_map_create(
     const objc3_generic_map_descriptor *descriptor, const void *keys,
     const void *values, uint64_t count, objc3_generic_map_t *out_map);
+/* Snapshots share immutable payloads until edited and own an independent
+ * generation. Descriptors must be copyable. Batch spans use create strides.
+ * A successful batch publishes once. Counts report distinct new or removed
+ * keys, excluding replacements. Errors leave counts zero. */
+objc3_generic_collection_status objc3_generic_map_snapshot(
+    objc3_generic_map_t source, objc3_generic_map_t *out);
+objc3_generic_collection_status objc3_generic_map_insert_many(
+    objc3_generic_map_t handle, const void *keys, const void *values,
+    uint64_t count, uint64_t *out_inserted);
+objc3_generic_collection_status objc3_generic_map_remove_many(
+    objc3_generic_map_t handle, const void *keys,
+    uint64_t count, uint64_t *out_removed);
 objc3_generic_collection_status objc3_generic_map_retain(
     objc3_generic_map_t map, objc3_generic_map_t *out_map);
 objc3_generic_collection_status objc3_generic_map_release(
@@ -79,6 +91,18 @@ objc3_generic_collection_status objc3_generic_set_create_empty(
 objc3_generic_collection_status objc3_generic_set_create(
     const objc3_generic_set_descriptor *descriptor, const void *values,
     uint64_t count, objc3_generic_set_t *out_set);
+/* Snapshots share immutable payloads until edited and own an independent
+ * generation. Descriptors must be copyable. Batch spans use create strides.
+ * A successful batch publishes once. Counts report distinct new or removed
+ * keys, excluding replacements. Errors leave counts zero. */
+objc3_generic_collection_status objc3_generic_set_snapshot(
+    objc3_generic_set_t source, objc3_generic_set_t *out);
+objc3_generic_collection_status objc3_generic_set_insert_many(
+    objc3_generic_set_t handle, const void *keys,
+    uint64_t count, uint64_t *out_inserted);
+objc3_generic_collection_status objc3_generic_set_remove_many(
+    objc3_generic_set_t handle, const void *keys,
+    uint64_t count, uint64_t *out_removed);
 objc3_generic_collection_status objc3_generic_set_retain(
     objc3_generic_set_t set, objc3_generic_set_t *out_set);
 objc3_generic_collection_status objc3_generic_set_release(
