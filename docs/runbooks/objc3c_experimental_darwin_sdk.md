@@ -85,7 +85,9 @@ platform acceptance gate. [Package owner](../../scripts/objc3c_toolchain/darwin_
 Use CMake 4.0 or later and Ninja with the installed toolchain file. It selects
 the SDK's compiler for C and Objective-C. The compiler selects the admitted
 Apple architecture, deployment target, sysroot, and private runtime. Leave
-those settings to the installed driver. Use a fresh CMake build directory after
+those settings to the installed driver. CMake may automatically pass `-arch arm64`
+and the selected SDK path via `-isysroot`. The driver accepts each once and
+rejects conflicting values. Use a fresh CMake build directory after
 moving the SDK or switching a managed SDK to a new version.
 
 ```sh
