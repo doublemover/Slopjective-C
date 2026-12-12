@@ -74,7 +74,8 @@ together and supply the index digest from a trusted release record. The fetch
 command verifies the index, archive bytes, exact native module locks and
 producing SDK before installation. Add `--offline` to replay the same index
 and package locks from the verified local store without a network request.
-[Hosted package registry](linux_hosted_package_registry.md)
+For an application with several direct imports, [lock and build the application](linux_hosted_package_registry.md#lock-and-build-an-application)
+from one registry snapshot and reuse the entire store offline.
 
 ```sh
 objc3c-package registry-publish --package ./published/CONTENT_SHA256 \

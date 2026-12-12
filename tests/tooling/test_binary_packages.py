@@ -745,3 +745,145 @@ def test_namespace_ancestors_do_not_expand_leaf_export_policy(bundle, tmp_path):
         row['artifacts'][str(path.relative_to(source))] = packages.digest(path)
     (source / 'package.json').write_text(json.dumps(manifest))
     assert packages.install(source, packages.content_hash(manifest), tmp_path / 'store')['status'] == 'PASS'
+
+
+@pytest.fixture
+def locked_client(bundle, tmp_path):
+    _, _, signature = bundle
+    client = tmp_path / 'client'
+    client.mkdir()
+    (client / 'main.mm').write_text('int main() { return 0; }')
+    application = client / 'application.json'
+    config = {'schema': packages.CONSUMER, 'language': 'objective-c++', 'standard': 'c++20',
+              'ownership': 'arc', 'source': 'main.mm', 'dependencies': [
+                  {'name': 'fixture.Top', 'package': 'top-v1', 'visibility': 'private', 'spi': ['Tools', 'Admin']},
+                  {'name': 'fixture.Leaf', 'package': 'leaf-v1', 'visibility': 'public'}]}
+    application.write_text(json.dumps(config))
+    pins = [(edge['name'], signature) for edge in config['dependencies']]
+    return application, config, pins
+
+
+def test_lock_cli_is_canonical_and_requires_no_sdk(locked_client, tmp_path):
+    application, config, pins = locked_client
+    args = ['lock', '--application', application, '--index-url', 'https://example.org/index.json',
+            '--index-sha256', 'd' * 64]
+    first, _ = package_cli(tmp_path, 'default', [*args, '--provider', *pins[0], '--provider', *pins[1]])
+    assert first.returncode == 0, first.stderr
+    config['dependencies'][0]['spi'].reverse()
+    config['dependencies'].reverse()
+    application.write_text(json.dumps(config))
+    second, _ = package_cli(tmp_path, 'default', [*args, '--provider', *pins[1], '--provider', *pins[0]])
+    assert first.stdout == second.stdout
+    assert json.loads(first.stdout)['providers'] == dict(pins)
+    assert str(tmp_path) not in first.stdout
+    for extra in ([], ['--provider', *pins[0]], ['--provider', 'Unexpected', pins[1][1]]):
+        bad, _ = package_cli(tmp_path, 'default', [*args, '--provider', *pins[0], *extra])
+        assert bad.returncode == 1 and not bad.stdout and 'provider' in bad.stderr
+
+
+@pytest.mark.parametrize('change', ['ownership', 'standard', 'identity', 'visibility', 'spi', 'duplicate', 'extra'])
+def test_build_rejects_drift_before_fetch(locked_client, tmp_path, monkeypatch, change):
+    application, config, pins = locked_client
+    lock = registry.make_lock(application, 'https://example.org/index.json', 'a' * 64, pins)
+    edge = config['dependencies'][0]
+    if change == 'ownership':
+        config['ownership'] = 'mrc'
+    elif change == 'standard':
+        config['standard'] = 'c++23'
+    elif change == 'identity':
+        edge['package'] = 'top-v2'
+    elif change == 'visibility':
+        edge['visibility'] = 'public'
+    elif change == 'spi':
+        del edge['spi']
+    elif change == 'extra':
+        lock['extra'] = True
+    application.write_text(json.dumps(config))
+    path = tmp_path / 'lock.json'
+    path.write_text(('{"providers":{},' + json.dumps(lock)[1:]) if change == 'duplicate' else json.dumps(lock))
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    monkeypatch.setattr(registry, 'fetch_many', lambda *a, **kw: pytest.fail('unexpected fetch'))
+    with pytest.raises(ValueError, match='differ from the registry lock|duplicate package registry|expected fields'):
+        registry.build(sdk, path, tmp_path / 'store', application, tmp_path / 'out')
+    assert not (tmp_path / 'out/consumer-report.json').exists()
+    assert not (tmp_path / 'store').exists()
+
+
+def test_registry_lock_online_restore_offline_build_and_recheck(bundle, locked_client, tmp_path, monkeypatch):
+    source, manifest, signature = bundle
+    application, _, pins = locked_client
+    sdk, store, host = tmp_path / 'sdk', tmp_path / 'store', tmp_path / 'host'
+    sdk.mkdir()
+    monkeypatch.setattr(packages, 'sdk_identity', lambda _: {
+        'seal_sha256': manifest['sdk_seal'], 'target': manifest['target']})
+    publication = registry.publish(source, signature, host)
+    lock = tmp_path / 'lock.json'
+    with ThreadingHTTPServer(('127.0.0.1', 0), partial(SimpleHTTPRequestHandler, directory=host)) as server:
+        url = f'http://127.0.0.1:{server.server_port}/index.json'
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            value = registry.make_lock(application, url, publication['index_sha256'], [], resolve=True)
+            assert value == registry.make_lock(application, url, publication['index_sha256'], pins)
+            value['providers']['fixture.Top'] = 'a' * 64
+            lock.write_text(json.dumps(value))
+            with pytest.raises(ValueError, match='does not contain'):
+                registry.restore(sdk, lock, store)
+            assert not store.exists()
+            value['providers']['fixture.Top'] = signature
+            lock.write_text(json.dumps(value))
+            restored = registry.restore(sdk, lock, store)
+            assert [row['cache_hit'] for row in restored['packages']] == [False]
+        finally:
+            server.shutdown()
+            worker.join()
+    relocated = tmp_path / 'moved store'
+    store.rename(relocated)
+    monkeypatch.setattr(registry, 'urlopen', lambda *a, **kw: pytest.fail('network access'))
+    monkeypatch.setattr(packages, 'environment', lambda _: {})
+    monkeypatch.setattr(packages, 'runtime_link_flags', lambda _: [])
+
+    def run(argv, **kwargs):
+        if '--emit-object' in argv:
+            Path(argv[argv.index('--emit-object') + 1]).write_bytes(b'object')
+            Path(argv[argv.index('-MF') + 1]).write_text(f'dependencies: {application}\n')
+        elif '-fuse-ld=lld' in argv:
+            assert len([arg for arg in argv if arg.endswith('/module.o')]) == 2
+            Path(argv[argv.index('-o') + 1]).write_bytes(b'app')
+
+    monkeypatch.setattr(packages.subprocess, 'run', run)
+    output = tmp_path / 'build'
+    result = registry.build(sdk, lock, relocated, application, output, offline=True)
+    assert result['registry']['lock_sha256'] == packages.digest(lock)
+    assert result['registry']['packages'][0]['cache_hit']
+    assert result['module_package_content_sha256'] == dict(pins)
+    assert json.loads((output / 'consumer-report.json').read_text()) == result
+    with pytest.raises(ValueError, match='disjoint'):
+        registry.build(sdk, lock, relocated, application, relocated / 'output', offline=True)
+    value['contract']['ownership'] = 'mrc'
+    lock.write_text(json.dumps(value))
+    with pytest.raises(ValueError, match='mode lock'):
+        registry.restore(sdk, lock, relocated, offline=True)
+    damaged = relocated / signature / 'modules/fixture.Top/module.o'
+    damaged.chmod(0o644)
+    damaged.write_bytes(b'changed')
+    with pytest.raises(ValueError, match='artifact|digest|hash'):
+        registry.restore(sdk, lock, relocated, offline=True)
+
+
+def test_lock_resolution_requires_explicit_choice_for_overlapping_providers(bundle, locked_client, tmp_path, monkeypatch):
+    source, _, signature = bundle
+    application, _, pins = locked_client
+    publication = registry.publish(source, signature, tmp_path / 'registry')
+    index = json.loads(Path(publication['snapshot']).read_bytes())
+    alternate = 'e' * 64
+    index['packages'][alternate] = {**index['packages'][signature], 'modules': {'fixture.Leaf': 'leaf-v1'}}
+    monkeypatch.setattr(registry, 'pinned_index', lambda *args: (b'', index))
+    args = (application, 'https://example.org/index.json', 'c' * 64)
+    with pytest.raises(ValueError, match='ambiguous provider for fixture.Leaf'):
+        registry.make_lock(*args, [], resolve=True)
+    with pytest.raises(ValueError, match='no matching registry provider for fixture.Top'):
+        registry.make_lock(*args, [('fixture.Leaf', signature), ('fixture.Top', alternate)], resolve=True)
+    chosen = registry.make_lock(*args, [('fixture.Leaf', alternate)], resolve=True)
+    assert chosen['providers'] == {**dict(pins), 'fixture.Leaf': alternate}

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import json
@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
 import zipfile
 import zlib
 
@@ -486,8 +487,54 @@ def stage_consumer_modules(staging: Path, order: list[str], rows: dict, owners: 
     return modules
 
 
+def read_consumer(application: Path) -> tuple[dict, Path, list[dict]]:
+    root = application.parent
+    config = json.loads(application.read_bytes(), object_pairs_hook=unique_json_object)
+    fields(config, {'schema', 'source', *MODE, 'dependencies'}, 'binary consumer')
+    if config['schema'] != CONSUMER:
+        raise ValueError('unsupported binary consumer schema')
+    source = within(root, config['source'], 'consumer source')
+    validate_mode(config, source)
+    direct = locks(config['dependencies'], 'consumer')
+    return config, source, direct
+
+
+def consumer_contract(config: dict, direct: list[dict]) -> dict:
+    return {**{key: config[key] for key in MODE}, 'dependencies': direct}
+
+
+def merge_modules(rows: dict, incoming: dict) -> None:
+    for name, row in incoming.items():
+        if rows.setdefault(name, row) != row:
+            raise ValueError('conflicting immutable providers for module: ' + name)
+
+
+def consumer_order(rows: dict, config: dict, direct: list) -> list[str]:
+    for edge in direct:
+        row = rows.get(edge['name'])
+        if (row is None or row['module']['package_identity'] != edge['package'] or
+                any(row[key] != config[key] for key in MODE)):
+            raise ValueError('consumer dependency identity or mode lock differs')
+    return closure(rows, [edge['name'] for edge in direct])
+
+
+class RegistryBuild(NamedTuple):
+    lock_file: Path
+    resolution: dict
+    report_path: Path
+
+
+@contextmanager
+def consumer_output(output: Path):
+    with lock(output, '.consumer.lock'):
+        report_path = output / 'consumer-report.json'
+        report_path.unlink(missing_ok=True)
+        yield report_path
+
+
 def consume(sdk: Path, package: Path, expected: str, application: Path, output: Path,
-            *, additional: tuple[tuple[Path, str], ...] = ()) -> dict:
+            *, additional: tuple[tuple[Path, str], ...] = (),
+            registry_lock: RegistryBuild | None = None) -> dict:
     sdk, application, output = sdk.resolve(strict=True), application.resolve(strict=True), output.resolve()
     verified = [(path.resolve(strict=True), signature, verify_package(path, signature))
                 for path, signature in ((package, expected), *additional)]
@@ -496,36 +543,26 @@ def consume(sdk: Path, package: Path, expected: str, application: Path, output: 
     identity = sdk_identity(sdk)
     target = identity['target']
     optimization = verified[0][2]['optimization']
+    resolution = registry_lock.resolution if registry_lock else None
     rows, owners = {}, {}
     for path, signature, manifest in verified:
         if manifest['sdk_seal'] != identity['seal_sha256'] or manifest['target'] != target:
             raise ValueError('consumer requires the exact producing SDK seal and target')
         if manifest['optimization'] != optimization:
             raise ValueError('consumer packages must share the same optimization')
-        for name, row in package_rows(manifest).items():
-            if name in rows:
-                if rows[name] != row:
-                    raise ValueError('conflicting immutable providers for module: ' + name)
-            else:
-                rows[name] = row
+        incoming = package_rows(manifest)
+        merge_modules(rows, incoming)
+        for name in incoming:
+            if name not in owners or (resolution is not None and resolution['providers'].get(name) == signature):
                 owners[name] = (path, signature)
-    config = json.loads(application.read_text())
-    fields(config, {'schema', 'source', *MODE, 'dependencies'}, 'binary consumer')
-    if config['schema'] != CONSUMER:
-        raise ValueError('unsupported binary consumer schema')
-    source = within(root, config['source'], 'consumer source')
-    validate_mode(config, source)
-    direct = locks(config['dependencies'], 'consumer')
-    for edge in direct:
-        row = rows.get(edge['name'])
-        if (row is None or row['module']['package_identity'] != edge['package'] or
-                any(row[key] != config[key] for key in MODE)):
-            raise ValueError('consumer dependency identity or mode lock differs')
-    order = closure(rows, [edge['name'] for edge in direct])
+    config, source, direct = read_consumer(application)
+    if resolution is not None and resolution['contract'] != consumer_contract(config, direct):
+        raise ValueError('consumer dependencies or mode differ from the registry lock')
+    order = consumer_order(rows, config, direct)
     sources = source_inputs(root)
-    with lock(output, '.consumer.lock'), tempfile.TemporaryDirectory(prefix='.consumer-inputs-', dir=output) as temporary:
-        report_path = output / 'consumer-report.json'
-        report_path.unlink(missing_ok=True)
+    # Registry builds hold the same output lock from the start of restoration.
+    session = nullcontext(registry_lock.report_path) if registry_lock else consumer_output(output)
+    with session as report_path, tempfile.TemporaryDirectory(prefix='.consumer-inputs-', dir=output) as temporary:
         modules = stage_consumer_modules(Path(temporary), order, rows, owners)
         obj, executable, depfile = output / 'application.o', output / 'application.bin', output / 'application.d'
         command = [str(sdk / 'bin/objc3c'), str(source), '--target', target, '--emit-object', str(obj)]
@@ -573,6 +610,10 @@ def consume(sdk: Path, package: Path, expected: str, application: Path, output: 
                   'module_package_content_sha256': {name: owners[name][1] for name in order},
                   'sdk_seal': identity['seal_sha256'], 'modules': order, 'sources': sources, 'dependencies': tracked, 'commands': commands,
                   'provider_compilations': 0, 'executable_sha256': digest(executable)}
+        if registry_lock is not None:
+            if digest(registry_lock.lock_file) != resolution['lock_sha256']:
+                raise ValueError('registry lock changed during compilation')
+            report['registry'] = resolution
         write_json(report_path, report)
         return report
 
@@ -588,6 +629,16 @@ def main(argv=None):
     inspection = commands.add_parser('inspect', help='show a verified package or a selected module closure')
     registry_publish = commands.add_parser('registry-publish', help='prepare a static registry index and archive')
     fetch = commands.add_parser('fetch', help='resolve and install an exact package from a pinned registry')
+    pin = commands.add_parser('lock', help='print a portable registry lock for an application')
+    pin.add_argument('--application', type=Path, required=True)
+    pin.add_argument('--provider', nargs=2, metavar=('MODULE', 'CONTENT_SHA256'), action='append', default=[])
+    pin.add_argument('--resolve', action='store_true', help='select unique providers from the pinned index')
+    restore = commands.add_parser('restore', help='install all providers from one registry lock')
+    build = commands.add_parser('build', help='restore locked providers, compile and run the consumer')
+    build.add_argument('--application', type=Path, required=True)
+    build.add_argument('--output-dir', type=Path, required=True)
+    for command in (restore, build):
+        command.add_argument('--lock-file', type=Path, required=True)
     installation = commands.add_parser('install', help='install a verified package directory or ZIP')
     consumer = commands.add_parser('consume')
     for command in (export, inspection, registry_publish, installation, consumer):
@@ -596,25 +647,30 @@ def main(argv=None):
     export.add_argument('--output', type=Path, required=True)
     inspection.add_argument('--module', nargs=2, metavar=('NAME', 'PACKAGE'), action='append', default=[])
     registry_publish.add_argument('--registry-dir', type=Path, required=True)
-    fetch.add_argument('--index-url', required=True)
-    fetch.add_argument('--index-sha256', required=True)
+    for command in (fetch, pin):
+        command.add_argument('--index-url', required=True)
+        command.add_argument('--index-sha256', required=True)
     fetch.add_argument('--content-sha256', required=True)
     fetch.add_argument('--module', nargs=2, metavar=('NAME', 'PACKAGE'), action='append', required=True)
-    fetch.add_argument('--store', type=Path, required=True)
-    fetch.add_argument('--offline', action='store_true', help='verify the cached index and package without network access')
+    for command in (fetch, restore, build):
+        command.add_argument('--store', type=Path, required=True)
+        command.add_argument('--offline', action='store_true', help='verify the cached index and package without network access')
     installation.add_argument('--store', type=Path, required=True)
     consumer.add_argument('--application', type=Path, required=True)
     consumer.add_argument('--output-dir', type=Path, required=True)
     consumer.add_argument('--add-package', nargs=2, metavar=('DIRECTORY', 'CONTENT_SHA256'),
                           action='append', default=[], help='add another exact immutable package lock')
     args = parser.parse_args(argv)
-    if args.command in ('fetch', 'registry-publish'):
+    if args.command in ('fetch', 'registry-publish', 'lock', 'restore', 'build'):
         if __package__:
             from . import package_registry
         else:
             import package_registry
     try:
-        if args.command == 'install':
+        if args.command == 'lock':
+            result = package_registry.make_lock(args.application, args.index_url, args.index_sha256, args.provider,
+                                                resolve=args.resolve)
+        elif args.command == 'install':
             result = install(args.package, args.content_sha256, args.store)
         elif args.command == 'export':
             result = export_archive(args.package, args.content_sha256, args.output)
@@ -630,6 +686,11 @@ def main(argv=None):
                 sdk = Path(os.environ.get('OBJC3C_SDK_ROOT') or default)
             if args.command == 'publish':
                 result = publish(sdk, args.build_dir, args.store)
+            elif args.command == 'restore':
+                result = package_registry.restore(sdk, args.lock_file, args.store, offline=args.offline)
+            elif args.command == 'build':
+                result = package_registry.build(sdk, args.lock_file, args.store, args.application,
+                                                args.output_dir, offline=args.offline)
             elif args.command == 'fetch':
                 result = package_registry.fetch(sdk, args.index_url, args.index_sha256, args.content_sha256,
                                                 args.module, args.store, offline=args.offline)

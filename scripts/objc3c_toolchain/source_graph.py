@@ -77,11 +77,18 @@ def locks(values, label: str) -> list[dict]:
 
 
 def validate_mode(config: dict, source: Path) -> None:
-    language, standard, ownership = config['language'], config['standard'], config['ownership']
+    language = config['language']
     suffixes = {'objective-c': ('.m', '.objc3'), 'objective-c++': ('.mm',),
                 'c++': ('.cpp', '.cc', '.cxx')}
     if not isinstance(language, str) or language not in suffixes or source.suffix not in suffixes[language]:
         raise ValueError('source language must match its Objective-C, Objective-C++, or C++ suffix')
+    validate_language_mode(config)
+
+
+def validate_language_mode(config: dict) -> None:
+    language, standard, ownership = config['language'], config['standard'], config['ownership']
+    if language not in ('objective-c', 'objective-c++', 'c++'):
+        raise ValueError('invalid consumer language')
     standards = ('c17',) if language == 'objective-c' else ('c++20', 'c++23')
     if standard not in standards:
         raise ValueError(f'unsupported standard for {language}: {standard}')

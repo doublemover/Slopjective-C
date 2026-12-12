@@ -14,9 +14,12 @@ from urllib.request import urlopen
 
 if __package__:
     from . import binary_packages as packages
+    from .source_graph import validate_language_mode
 else:
     import binary_packages as packages
+    from build import validate_language_mode
 
+LOCK_SCHEMA = 'objc3c.registry-lock.v1'
 SCHEMA = 'objc3c.package-registry.v1'
 ENTRY = {'archive_sha256', 'archive_bytes', 'sdk_seal', 'target', 'optimization', 'modules'}
 
@@ -129,8 +132,12 @@ def publish(source: Path, expected: str, directory: Path) -> dict:
 
 
 def http_url(url: str) -> str:
+    if not isinstance(url, str) or any(c.isspace() for c in url):
+        raise ValueError('expected an HTTP(S) index URL')
     parts = urlsplit(url)
-    if parts.scheme not in ('https', 'http') or not parts.hostname or parts.username or parts.password or parts.fragment:
+    if parts.port == 0:
+        raise ValueError('invalid registry port')
+    if parts.scheme not in ('https', 'http') or not parts.hostname or parts.username is not None or parts.password is not None or parts.fragment:
         raise ValueError('package registry requires an HTTP(S) index URL without credentials or a fragment')
     return url
 
@@ -152,9 +159,31 @@ def verify_entry(inspected: dict, entry: dict) -> None:
 
 def fetch(sdk: Path, index_url: str, index_sha256: str, expected: str, modules: list,
           store: Path, *, offline: bool = False) -> dict:
+    return fetch_many(sdk, index_url, index_sha256, {expected: modules}, store, offline=offline)[0]
+
+
+def pinned_index(url: str, signature: str, *, cached: bytes | None = None, offline: bool = False) -> tuple[bytes, dict]:
+    http_url(url)
+    packages.check_hash(signature)
+    data = cached
+    if data is None:
+        if offline:
+            raise ValueError('offline registry replay requires the pinned index in the cache')
+        with registry_response(url, 'index') as response:
+            data = response.read()
+    if hashlib.sha256(data).hexdigest() != signature:
+        label = 'cached registry index' if cached is not None else 'registry index SHA-256'
+        raise ValueError(label + ' differs from the requested lock')
+    return data, load_index(data)
+
+
+def fetch_many(sdk: Path, index_url: str, index_sha256: str, requests: dict, store: Path,
+               *, offline: bool, contract: dict | None = None) -> list[dict]:
+    """Check every requested identity against one snapshot before downloading any media."""
     http_url(index_url)
     packages.check_hash(index_sha256)
-    packages.check_hash(expected)
+    for expected in requests:
+        packages.check_hash(expected)
     sdk, store = sdk.resolve(strict=True), store.resolve()
     packages.disjoint(store, sdk)
     sdk_data = packages.sdk_identity(sdk)
@@ -162,32 +191,44 @@ def fetch(sdk: Path, index_url: str, index_sha256: str, expected: str, modules: 
     if cache.is_symlink():
         raise ValueError('registry index cache directory cannot be a symbolic link')
     cached_index = cache / (index_sha256 + '.json')
-    installed = store / expected
-    data = existing_index(cached_index)
-    index_hit = data is not None
-    if not index_hit:
-        if offline:
-            raise ValueError('offline registry replay requires the pinned index in the cache')
-        with registry_response(index_url, 'index') as response:
-            data = response.read()
-    if hashlib.sha256(data).hexdigest() != index_sha256:
-        label = 'cached registry index' if index_hit else 'registry index SHA-256'
-        raise ValueError(label + ' differs from the requested lock')
-    index = load_index(data)
-    entry = index['packages'].get(expected)
-    if entry is None:
-        raise ValueError('registry does not contain the requested package content lock')
-    if (not modules or len({name for name, _ in modules}) != len(modules) or
-            any(entry['modules'].get(name) != identity for name, identity in modules)):
-        raise ValueError('registry entry does not match the requested module identity locks')
-    if entry['target'] != sdk_data['target'] or entry['sdk_seal'] != sdk_data['seal_sha256']:
-        raise ValueError('registry entry requires the exact producing SDK seal and target')
+    cached = existing_index(cached_index)
+    data, index = pinned_index(index_url, index_sha256, cached=cached, offline=offline)
+    selected = {}
+    for expected, modules in requests.items():
+        entry = index['packages'].get(expected)
+        if entry is None:
+            raise ValueError('registry does not contain the requested package content lock')
+        if (not modules or len({name for name, _ in modules}) != len(modules) or
+                any(entry['modules'].get(name) != identity for name, identity in modules)):
+            raise ValueError('registry entry does not match the requested module identity locks')
+        if entry['target'] != sdk_data['target'] or entry['sdk_seal'] != sdk_data['seal_sha256']:
+            raise ValueError('registry entry requires the exact producing SDK seal and target')
+        selected[expected] = entry
+    if len({entry['optimization'] for entry in selected.values()}) != 1:
+        raise ValueError('consumer packages must share the same optimization')
+    results, rows = [], {}
+    for expected, entry in selected.items():
+        result, inspection = install_entry(index_url, index_sha256, expected, entry, store, offline=offline)
+        results.append(result)
+        if contract is not None:
+            packages.merge_modules(rows, {row['module']['canonical_name']: row for row in inspection['modules']})
+    if contract is not None:
+        packages.consumer_order(rows, contract, contract['dependencies'])
+    if cached is None:
+        cache.mkdir(parents=True, exist_ok=True)
+        write_pinned_index(cached_index, data)
+    return results
 
+
+def install_entry(index_url: str, index_sha256: str, expected: str, entry: dict, store: Path,
+                  *, offline: bool) -> tuple[dict, dict]:
+    installed = store / expected
     cache_hit = installed.exists() or installed.is_symlink()
     if cache_hit:
         if installed.is_symlink() or not installed.is_dir():
             raise ValueError('cached registry package must be a verified directory')
-        verify_entry(packages.inspect(installed, expected, []), entry)
+        inspection = packages.inspect(installed, expected, [])
+        verify_entry(inspection, entry)
     elif offline:
         raise ValueError('offline registry replay requires the locked package in the cache')
     else:
@@ -204,10 +245,88 @@ def fetch(sdk: Path, index_url: str, index_sha256: str, expected: str, modules: 
                     target.write(chunk)
             if received != entry['archive_bytes'] or packages.digest(archive) != entry['archive_sha256']:
                 raise ValueError('registry archive differs from its size or SHA-256 lock')
-            verify_entry(packages.inspect(archive, expected, []), entry)
+            inspection = packages.inspect(archive, expected, [])
+            verify_entry(inspection, entry)
             packages.install(archive, expected, store)
-    if not index_hit:
-        cache.mkdir(parents=True, exist_ok=True)
-        write_pinned_index(cached_index, data)
     return {'status': 'PASS', 'index_sha256': index_sha256, 'content_sha256': expected,
-            'archive_sha256': entry['archive_sha256'], 'package': str(installed), 'cache_hit': cache_hit}
+            'archive_sha256': entry['archive_sha256'], 'package': str(installed), 'cache_hit': cache_hit}, inspection
+
+
+def validate_lock(value: dict) -> dict:
+    packages.fields(value, {'schema', 'index_url', 'index_sha256', 'contract', 'providers'}, 'registry lock')
+    if value['schema'] != LOCK_SCHEMA:
+        raise ValueError('unsupported registry lock schema')
+    http_url(value['index_url'])
+    packages.check_hash(value['index_sha256'])
+    contract = value['contract']
+    packages.fields(contract, {*packages.MODE, 'dependencies'}, 'registry consumer contract')
+    validate_language_mode(contract)
+    direct = packages.locks(contract['dependencies'], 'registry lock')
+    providers = value['providers']
+    if not direct or not isinstance(providers, dict) or set(providers) != {edge['name'] for edge in direct}:
+        raise ValueError('registry lock requires exactly one provider for every direct dependency')
+    contract['dependencies'] = direct
+    for signature in providers.values():
+        packages.check_hash(signature)
+    return value
+
+
+def make_lock(application: Path, url: str, pin: str, providers: list, *, resolve: bool = False) -> dict:
+    config, _, direct = packages.read_consumer(application.resolve(strict=True))
+    selected = dict(providers)
+    if len(selected) != len(providers):
+        raise ValueError('duplicate registry provider')
+    if resolve:
+        # A module can occur in multiple closures. Never pick one by publication order.
+        _, index = pinned_index(url, pin)
+        candidates = {(edge['name'], edge['package']): [] for edge in direct}
+        for signature, entry in index['packages'].items():
+            for key in entry['modules'].items():
+                if key in candidates:
+                    candidates[key].append(signature)
+        for (name, identity), matches in candidates.items():
+            if not matches or (name in selected and selected[name] not in matches):
+                raise ValueError(f'no matching registry provider for {name} ({identity})')
+            if name not in selected:
+                if len(matches) > 1:
+                    raise ValueError(f'ambiguous provider for {name} ({identity}), select --provider {name} '
+                                     'with one of ' + ', '.join(sorted(matches)))
+                selected[name] = matches[0]
+    return validate_lock({'schema': LOCK_SCHEMA, 'index_url': url, 'index_sha256': pin,
+                          'contract': packages.consumer_contract(config, direct), 'providers': selected})
+
+
+def restore(sdk: Path, lock_file: Path, store: Path, *, offline: bool = False,
+            application: Path | None = None) -> dict:
+    packages.disjoint(store.resolve(), lock_file.resolve(strict=True))
+    data = lock_file.read_bytes()
+    value = validate_lock(json.loads(data, object_pairs_hook=unique_fields))
+    contract = value['contract']
+    if application is not None:
+        config, _, direct = packages.read_consumer(application)
+        if packages.consumer_contract(config, direct) != contract:
+            raise ValueError('consumer dependencies or mode differ from the registry lock')
+    requests = {}
+    for edge in contract['dependencies']:
+        signature = value['providers'][edge['name']]
+        requests.setdefault(signature, []).append((edge['name'], edge['package']))
+    results = fetch_many(sdk, value['index_url'], value['index_sha256'], requests, store, offline=offline,
+                         contract=contract)
+    if lock_file.read_bytes() != data:
+        raise ValueError('registry lock changed during restore')
+    return {'status': 'PASS', 'lock_sha256': hashlib.sha256(data).hexdigest(), 'contract': contract,
+            'index_sha256': value['index_sha256'], 'providers': value['providers'], 'packages': results}
+
+
+def build(sdk: Path, lock_file: Path, store: Path, application: Path, output: Path,
+          *, offline: bool = False) -> dict:
+    application = application.resolve(strict=True)
+    store, output = store.resolve(), output.resolve()
+    packages.disjoint(store, application.parent)
+    packages.disjoint(output, store, application.parent, sdk.resolve(strict=True), lock_file.resolve(strict=True))
+    packages.disjoint(store, sdk.resolve(strict=True), lock_file.resolve(strict=True))
+    with packages.consumer_output(output) as report_path:
+        resolution = restore(sdk, lock_file, store, offline=offline, application=application)
+        primary, *additional = [(Path(row['package']), row['content_sha256']) for row in resolution['packages']]
+        return packages.consume(sdk, *primary, application, output, additional=tuple(additional),
+                                registry_lock=packages.RegistryBuild(lock_file, resolution, report_path))

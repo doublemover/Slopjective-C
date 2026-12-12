@@ -37,3 +37,54 @@ through the installed CLI. It stops the HTTP server, removes the hosted files,
 relocates the store, and replays and executes from the cache. The qualification
 receipt records both executions and the rejected missing content lock, wrong
 module lock, and unavailable archive under `hosted_registry`.
+
+## Lock and build an application
+
+Use a [binary consumer manifest](linux_immutable_packages.md) to declare direct
+dependencies. The following commands require the development package CLI after
+Preview 3. Run them from the directory containing the `client` source root.
+Replace the URL and digest with the snapshot and SHA-256 from your publisher.
+
+```sh
+objc3c-package lock --application client/application.json \
+  --index-url https://packages.example.org/index-INDEX_SHA256.json \
+  --index-sha256 INDEX_SHA256 --resolve > dependencies.lock.json
+
+objc3c-package build --application client/application.json \
+  --lock-file dependencies.lock.json --store ./installed --output-dir ./build
+```
+
+Commit the resulting lock alongside the application. It records one snapshot,
+the language, standard, ownership, dependency identities, visibility, SPI grants
+and the exact content digest supplying each direct module. It contains no local
+paths. Source edits and changes in dependency order preserve the lock. Changing
+an import's identity, visibility or grants requires regenerating it.
+
+`--resolve` downloads the pinned index only. It matches the module name and
+package identity exactly. If the same module occurs in multiple closures, choose
+one with `--provider fixture.Top CONTENT_SHA256`. Repeat that option for each
+ambiguous module. To create a lock without any network access, omit `--resolve`
+and specify every direct provider. Neither form requires a compiler or SDK.
+Review the generated lock before replacing an existing one.
+
+For separate download and compilation steps, populate a store on a connected
+host and move the complete store to a host with the same SDK.
+
+```sh
+objc3c-package restore --lock-file dependencies.lock.json --store ./installed
+objc3c-package build --offline --application client/application.json \
+  --lock-file dependencies.lock.json --store ./installed --output-dir ./build
+```
+
+Restore checks all requested identities, the SDK seal, target and optimization
+against one verified index before fetching archives. It fetches each distinct
+package once and checks shared modules for conflicting providers. A failed
+restore can leave individually verified packages in the store for a retry.
+Both commands accept `--offline` and recheck cached files. Keep the store and
+build output separate from each other, the SDK and the application source tree.
+
+Build compiles, links and runs the application. Its `consumer-report.json`
+records the lock digest, package cache hits, selected module owners and executable
+digest. A shared provider contributes one object to the link. The installed
+qualification exercises two independent publishers with a common dependency,
+removes the registry, moves the store and runs the application offline.

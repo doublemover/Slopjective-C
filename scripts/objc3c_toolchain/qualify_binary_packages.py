@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -40,6 +41,21 @@ def registry_command(sdk: Path, work: Path, *arguments: str, rejection: str | No
     return json.loads(result.stdout)
 
 
+@contextmanager
+def serve_snapshot(publication: dict):
+    host = Path(publication['snapshot']).parent
+    handler = partial(RegistryHandler, directory=host)
+    with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/{Path(publication['snapshot']).name}"
+            yield url
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def qualify_hosted_registry(sdk: Path, root: Path, publication: dict, application: Path,
                             selection: list[tuple[str, str]], modules: list[str]) -> dict:
     host = Path(publication['snapshot']).parent
@@ -58,34 +74,26 @@ def qualify_hosted_registry(sdk: Path, root: Path, publication: dict, applicatio
         return {'sdk_seal': report['sdk_seal'], 'executable_sha256': report['executable_sha256'],
                 'provider_compilations': report['provider_compilations']}
 
-    handler = partial(RegistryHandler, directory=host)
-    with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
-        worker = Thread(target=server.serve_forever)
-        worker.start()
+    with serve_snapshot(publication) as url:
+        lock = ['fetch', '--index-url', url, '--index-sha256', publication['index_sha256']]
+        local = ['--store', str(store)]
+        registry_command(sdk, root, *lock, '--content-sha256', '0' * 64, *module_args, *local,
+                         rejection='registry does not contain the requested package content lock')
+        fetch = [*lock, '--content-sha256', identity]
+        registry_command(sdk, root, *fetch, '--module', selection[0][0], 'wrong-package-lock', *local,
+                         rejection='registry entry does not match the requested module identity locks')
+        unavailable = archive.with_suffix('.unavailable')
+        archive.rename(unavailable)
         try:
-            url = f"http://127.0.0.1:{server.server_port}/{Path(publication['snapshot']).name}"
-            lock = ['fetch', '--index-url', url, '--index-sha256', publication['index_sha256']]
-            local = ['--store', str(store)]
-            registry_command(sdk, root, *lock, '--content-sha256', '0' * 64, *module_args, *local,
-                             rejection='registry does not contain the requested package content lock')
-            fetch = [*lock, '--content-sha256', identity]
-            registry_command(sdk, root, *fetch, '--module', selection[0][0], 'wrong-package-lock', *local,
-                             rejection='registry entry does not match the requested module identity locks')
-            unavailable = archive.with_suffix('.unavailable')
-            archive.rename(unavailable)
-            try:
-                registry_command(sdk, root, *fetch, *module_args, *local, rejection='registry archive is unavailable')
-            finally:
-                unavailable.rename(archive)
-            if (store / identity).exists() or (store / '.registry').exists():
-                raise ValueError('rejected registry fetch populated the cache')
-            online = registry_command(sdk, root, *fetch, *module_args, *local)
-            if online['cache_hit'] or online['archive_sha256'] != publication['archive_sha256']:
-                raise ValueError('hosted consumer did not fetch the pinned archive')
-            online_execution = execute('online', online)
+            registry_command(sdk, root, *fetch, *module_args, *local, rejection='registry archive is unavailable')
         finally:
-            server.shutdown()
-            worker.join()
+            unavailable.rename(archive)
+        if (store / identity).exists() or (store / '.registry').exists():
+            raise ValueError('rejected registry fetch populated the cache')
+        online = registry_command(sdk, root, *fetch, *module_args, *local)
+        if online['cache_hit'] or online['archive_sha256'] != publication['archive_sha256']:
+            raise ValueError('hosted consumer did not fetch the pinned archive')
+        online_execution = execute('online', online)
 
     shutil.rmtree(host)
     relocated = root / 'relocated registry store'
@@ -242,6 +250,42 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
         return result
 
 
+def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: list, expected: dict) -> dict:
+    host = root / 'composed registry'
+    store = root / 'restored providers'
+    lock_file = application.with_name('dependencies.lock.json')
+    for path, signature in providers:
+        publication = registry_command(sdk, root, 'registry-publish', '--package', str(path),
+                                       '--content-sha256', signature, '--registry-dir', str(host))
+    with serve_snapshot(publication) as url:
+        lock = registry_command(sdk, root, 'lock', '--application', str(application), '--index-url', url,
+                                '--index-sha256', publication['index_sha256'], '--resolve')
+        packages.write_json(lock_file, lock)
+        restored = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(store))
+        if len(restored['packages']) != 2 or any(row['cache_hit'] for row in restored['packages']):
+            raise ValueError('cold registry restore did not fetch both independent providers')
+    shutil.rmtree(host)
+    relocated = root / 'moved providers'
+    store.rename(relocated)
+    args = ['build', '--application', str(application), '--lock-file', str(lock_file), '--offline',
+            '--store', str(relocated), '--output-dir', str(root / 'locked consumer')]
+    built = registry_command(sdk, root, *args)
+    receipt = built['registry']
+    if (built['provider_compilations'] or built['module_package_content_sha256'] != expected or
+            len([arg for arg in built['commands'][1] if arg.endswith('/module.o')]) != len(expected) or
+            receipt['lock_sha256'] != restored['lock_sha256'] or len(receipt['packages']) != 2 or
+            not all(row['cache_hit'] for row in receipt['packages'])):
+        raise ValueError('offline registry build failed to reuse the locked shared provider')
+    lock['contract']['dependencies'][0]['package'] = 'wrong-identity'
+    packages.write_json(lock_file, lock)
+    registry_command(sdk, root, *args, rejection='consumer dependencies or mode differ from the registry lock')
+    if (root / 'locked consumer/consumer-report.json').exists():
+        raise ValueError('rejected locked build retained a stale success report')
+    return {'status': 'PASS', 'index_sha256': receipt['index_sha256'], 'lock_sha256': receipt['lock_sha256'],
+            'providers': receipt['providers'], 'executable_sha256': built['executable_sha256'],
+            'offline': True, 'stale_identity_rejected': True}
+
+
 def qualify_composition(sdk: Path, output: Path) -> dict:
     """Build independent publishers and link their shared native provider once."""
     with tempfile.TemporaryDirectory(prefix="objc3 composed 'packages ") as temporary:
@@ -292,6 +336,7 @@ def qualify_composition(sdk: Path, output: Path) -> dict:
                 result['module_package_content_sha256'] != expected or len(objects) != len(expected)):
             raise ValueError('composed consumer did not link the expected unique provider objects')
 
+        locked = qualify_locked_build(sdk, root, application, [primary, additional], expected)
         # The presence of the left closure cannot expose its public path when
         # the client imports only the right closure's private dependency.
         config['dependencies'] = direct[1:]
@@ -310,7 +355,7 @@ def qualify_composition(sdk: Path, output: Path) -> dict:
             raise ValueError('unselected package exposed a private transitive module')
         packages.write_json(output / 'composition-consumer.json', result)
         return {'status': 'PASS', 'packages': result['package_content_sha256s'],
-                'module_packages': expected, 'linked_objects': len(objects),
+                'module_packages': expected, 'linked_objects': len(objects), 'locked_build': locked,
                 'relocated': True, 'producer_sources_removed': True, 'private_visibility_rejected': True}
 
 
