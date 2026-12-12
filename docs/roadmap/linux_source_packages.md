@@ -188,7 +188,6 @@ or use `["*"]` for the complete supported surface. See the
 [public module surface contract](linux_public_module_surfaces.md) for private
 type checks and incremental invalidation rules.
 
-
 ## Build libraries without an application
 
 The development builder after Preview 3 accepts a nonempty `libraries` array
@@ -201,8 +200,8 @@ example's `workspace.json`.
   "schema": "objc3c.source-workspace.v4",
   "packages": ["leaf/package.json", "left/package.json", "right/package.json"],
   "libraries": [
-    {"name": "fixture.Left", "package": "left-v1"},
-    {"name": "fixture.Right", "package": "right-v1"}
+    { "name": "fixture.Left", "package": "left-v1" },
+    { "name": "fixture.Right", "package": "right-v1" }
   ]
 }
 ```
@@ -231,9 +230,9 @@ from the publisher for both occurrences of `CONTENT_SHA256` below.
   "schema": "objc3c.source-workspace.v4",
   "packages": ["right/package.json", "top/package.json"],
   "binary_packages": [
-    {"directory": "installed/CONTENT_SHA256", "content_sha256": "CONTENT_SHA256"}
+    { "directory": "installed/CONTENT_SHA256", "content_sha256": "CONTENT_SHA256" }
   ],
-  "libraries": [{"name": "fixture.Top", "package": "top-v1"}]
+  "libraries": [{ "name": "fixture.Top", "package": "top-v1" }]
 }
 ```
 

@@ -111,9 +111,9 @@ Save this workspace as `libraries.json` beside `top.lock.json`.
   "schema": "objc3c.source-workspace.v4",
   "packages": ["top/package.json"],
   "binary_packages": [
-    {"consumer": "fixture.Top", "lock_file": "top.lock.json", "store": "installed"}
+    { "consumer": "fixture.Top", "lock_file": "top.lock.json", "store": "installed" }
   ],
-  "libraries": [{"name": "fixture.Top", "package": "top-v1"}]
+  "libraries": [{ "name": "fixture.Top", "package": "top-v1" }]
 }
 ```
 
