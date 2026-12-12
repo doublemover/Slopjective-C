@@ -8,6 +8,8 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -30,11 +32,9 @@ struct TaskGroup final {
     objc3_task_t *task{};
     std::shared_ptr<ObjC3TaskScopeDependency> scope_dependency;
     bool completed{false};
-    bool consumed{false};
     bool failed{false};
-    bool scope_cancel_requested{false};
     bool scope_body{false};
-    uint64_t completion_order{0};
+    TaskEntry *next_ready{nullptr};
   };
   struct NextWaiter {
     ObjC3TaskAwaitContinuation continuation;
@@ -70,13 +70,42 @@ struct TaskGroup final {
   std::shared_ptr<GroupParentLink> parent_link;
   std::shared_ptr<objc3_task::AwaitTarget> scope_target;
   std::condition_variable changed;
-  std::vector<TaskEntry> tasks;
+  // Stable nodes preserve registration order across index growth and removal
+  // of failed registrations. Publication and reservation never allocate.
+  std::list<TaskEntry> tasks;
+  std::unordered_map<objc3_task_t *, std::list<TaskEntry>::iterator> members;
+  // Scope cancellation starts after close. Only rollback of an in-flight
+  // registration can still remove a node while cancellation runs unlocked.
+  std::optional<std::list<TaskEntry>::iterator> next_cancellation;
+  TaskEntry *ready_head{nullptr};
+  TaskEntry *ready_tail{nullptr};
+  size_t completed_count{0};
+
+  auto find_member_locked(objc3_task_t *task) {
+    auto found = members.find(task);
+    return found == members.end() ? tasks.end() : found->second;
+  }
+
+  void publish_locked(TaskEntry &entry) {
+    entry.completed = true;
+    ++completed_count;
+    if (ready_tail) ready_tail->next_ready = &entry;
+    else ready_head = &entry;
+    ready_tail = &entry;
+  }
+
+  void consume_locked() {
+    auto *entry = ready_head;
+    ready_head = entry->next_ready;
+    entry->next_ready = nullptr;
+    if (!ready_head) ready_tail = nullptr;
+  }
+
   std::vector<TaskGroup *> children;
   std::list<JoinWaiter> join_waiters;
   std::list<NextWaiter> next_waiters;
   uint32_t registrations_inflight{0};
   uint32_t child_closures_inflight{0};
-  uint64_t next_completion_order{1};
   bool closed{false};
   bool cancelled{false};
   bool explicitly_cancelled{false};
@@ -272,8 +301,7 @@ objc3_service_status mark_group_cancel(TaskGroup *group,
 
 bool contains_task(TaskGroup *group, objc3_task_t *task) {
   std::lock_guard<std::mutex> lock(group->mutex);
-  for (const auto &entry : group->tasks)
-    if (entry.task == task) return true;
+  if (group->members.contains(task)) return true;
   for (auto *child : group->children)
     if (contains_task(child, task)) return true;
   return false;
@@ -282,8 +310,7 @@ bool contains_task(TaskGroup *group, objc3_task_t *task) {
 bool all_tasks_complete_locked(const TaskGroup *group) {
   if (group->registrations_inflight || group->child_closures_inflight)
     return false;
-  return std::all_of(group->tasks.begin(), group->tasks.end(),
-                     [](const auto &entry) { return entry.completed; });
+  return group->completed_count == group->tasks.size();
 }
 
 enum class JoinState { Pending, Ready, Failed };
@@ -306,21 +333,33 @@ void snapshot_join_dependencies_locked(const TaskGroup *group, ObjC3TaskAwaitEdg
   }
 }
 
+// Avoid taking every task lock on every notification while members are
+// outstanding. Failed publication can leave a terminal task unpublished, so
+// cleanup must still inspect the actual tasks in that case. Callers always
+// visit child groups to preserve the precedence of nested failures.
+bool direct_members_quiescent_locked(const TaskGroup *group) {
+  if (!group->closed || group->registrations_inflight ||
+      group->child_closures_inflight)
+    return false;
+  if (!group->failure_propagation_failed &&
+      group->completed_count != group->tasks.size())
+    return false;
+  for (const auto &entry : group->tasks) {
+    std::lock_guard<std::mutex> lock(entry.task->mutex);
+    if (!entry.task->terminal || !entry.task->frame_destroyed ||
+        entry.task->frame_destroying || entry.task->resume_active ||
+        entry.task->callbacks_active || entry.task->continuation_owners_active)
+      return false;
+  }
+  return true;
+}
+
 // The immutable closed tree uses the same parent-to-child lock order as group
 // cancellation. Failure wins over pending work, so an observer never remains
 // unreachable after failure-publication resource exhaustion.
 JoinState join_state_locked(const TaskGroup *group) {
   if (group->failure_propagation_failed) return JoinState::Failed;
-  bool pending = !group->closed || group->registrations_inflight ||
-                 group->child_closures_inflight;
-  for (const auto &entry : group->tasks) {
-    std::lock_guard<std::mutex> lock(entry.task->mutex);
-    if (!entry.completed || !entry.task->terminal ||
-        !entry.task->frame_destroyed || entry.task->frame_destroying ||
-        entry.task->resume_active || entry.task->callbacks_active ||
-        entry.task->continuation_owners_active)
-      pending = true;
-  }
+  bool pending = !direct_members_quiescent_locked(group);
   for (auto *child : group->children) {
     std::lock_guard<std::mutex> lock(child->mutex);
     switch (join_state_locked(child)) {
@@ -337,15 +376,7 @@ JoinState join_state_locked(const TaskGroup *group) {
 // may intentionally leave entry.completed false; it does not erase native work.
 JoinState cleanup_join_state_locked(const TaskGroup *group) {
   bool failed = group->failure_propagation_failed;
-  bool pending = !group->closed || group->registrations_inflight ||
-                 group->child_closures_inflight;
-  for (const auto &entry : group->tasks) {
-    std::lock_guard<std::mutex> lock(entry.task->mutex);
-    if (!entry.task->terminal || !entry.task->frame_destroyed ||
-        entry.task->frame_destroying || entry.task->resume_active ||
-        entry.task->callbacks_active || entry.task->continuation_owners_active)
-      pending = true;
-  }
+  bool pending = !direct_members_quiescent_locked(group);
   for (auto *child : group->children) {
     std::lock_guard<std::mutex> lock(child->mutex);
     switch (cleanup_join_state_locked(child)) {
@@ -356,15 +387,6 @@ JoinState cleanup_join_state_locked(const TaskGroup *group) {
   }
   if (pending) return JoinState::Pending;
   return failed ? JoinState::Failed : JoinState::Ready;
-}
-
-TaskGroup::TaskEntry *next_completed_locked(TaskGroup *group) {
-  TaskGroup::TaskEntry *entry = nullptr;
-  for (auto &candidate : group->tasks)
-    if (candidate.completed && !candidate.consumed &&
-        (!entry || candidate.completion_order < entry->completion_order))
-      entry = &candidate;
-  return entry;
 }
 
 objc3_service_status no_completed_task_status_locked(const TaskGroup *group) {
@@ -387,7 +409,7 @@ objc3_service_status completed_task_type_status(
 void take_next_notifications_locked(
     TaskGroup *group, std::list<TaskGroup::NextWaiter> &ready) {
   while (!group->next_waiters.empty()) {
-    auto *entry = next_completed_locked(group);
+    auto *entry = group->ready_head;
     auto &waiter = group->next_waiters.front();
     const auto *expected = waiter.typed ? &waiter.expected : nullptr;
     auto status = entry ? completed_task_type_status(entry->task, expected)
@@ -403,7 +425,7 @@ void take_next_notifications_locked(
     }
     waiter.claim = objc3_task_claim_await(waiter.continuation, status, result);
     if (waiter.claim.transferred_result)
-      entry->consumed = true;
+      group->consume_locked();
     else
       waiter.untransferred_result = result;
     // Reuse registration nodes after reservation. Dispatch/release can invoke
@@ -537,14 +559,14 @@ void task_quiescent(void *opaque) {
 objc3_service_status take_completed_locked(
     TaskGroup *group, const objc3_async_result_type *expected_type,
     objc3_task_t **out_task, bool *available = nullptr) {
-  auto *next = next_completed_locked(group);
+  auto *next = group->ready_head;
   if (available) *available = next != nullptr;
   if (!next) return no_completed_task_status_locked(group);
   const auto status = completed_task_type_status(next->task, expected_type);
   if (status != OBJC3_SERVICE_OK) return status;
   *out_task = objc3_task_retain(next->task);
   if (!*out_task) return OBJC3_SERVICE_NOT_READY;
-  next->consumed = true;
+  group->consume_locked();
   return OBJC3_SERVICE_OK;
 }
 
@@ -568,10 +590,7 @@ void task_completed(void *opaque, const objc3_completion *completion) {
   if (is_failure) failure_order.lock();
   {
     std::lock_guard<std::mutex> lock(group->mutex);
-    auto found = std::find_if(group->tasks.begin(), group->tasks.end(),
-                              [task](const auto &entry) {
-                                return entry.task == task;
-                              });
+    auto found = group->find_member_locked(task);
     if (found != group->tasks.end() && !found->completed) {
       found->scope_dependency.reset();
       found->failed = completion->kind == OBJC3_COMPLETION_ERROR;
@@ -628,11 +647,9 @@ void task_completed(void *opaque, const objc3_completion *completion) {
   // concurrent consumer may poll without waiting for the condition variable.
   if (publish_completion) {
     std::lock_guard<std::mutex> lock(group->mutex);
-    auto found = std::find_if(group->tasks.begin(), group->tasks.end(),
-                             [task](const auto &entry) { return entry.task == task; });
+    auto found = group->find_member_locked(task);
     if (found != group->tasks.end() && !found->completed) {
-      found->completed = true;
-      found->completion_order = group->next_completion_order++;
+      group->publish_locked(*found);
     }
     // Existing async consumers reserve under the same lock that publishes
     // completion, so a concurrent poll cannot overtake registered waiters.
@@ -774,16 +791,15 @@ objc3_service_status task_group_add_task(TaskGroup *group, objc3_task_t *task,
   {
     std::lock_guard<std::mutex> lock(group->mutex);
     if (group->closed) insertion = OBJC3_SERVICE_CLOSED;
-    else if (std::any_of(group->tasks.begin(), group->tasks.end(),
-                         [task](const auto &entry) {
-                           return entry.task == task;
-                         }))
+    else if (group->members.contains(task))
       insertion = OBJC3_SERVICE_INVALID_ARGUMENT;
     else {
       try {
-        auto &entry = group->tasks.emplace_back();
+        std::list<TaskGroup::TaskEntry> pending;
+        auto &entry = pending.emplace_back();
         entry.task = task;
         entry.scope_body = scope_body;
+        group->members.emplace(task, pending.begin());
         // Every member must finish before the scope's finalizer. Publish that
         // obligation with membership, so finalization needs no graph allocation
         // and cannot introduce a cycle after installing its cleanup waiter.
@@ -791,12 +807,16 @@ objc3_service_status task_group_add_task(TaskGroup *group, objc3_task_t *task,
           insertion = objc3_task_register_scope_dependency(group->scope_target,
               task->await_target, entry.scope_dependency);
         if (insertion == OBJC3_SERVICE_OK) {
+          group->tasks.splice(group->tasks.end(), pending);
           ++group->registrations_inflight;
           cancelled = group->cancelled && (!scope_body || group->explicitly_cancelled);
         } else {
-          group->tasks.pop_back();
+          group->members.erase(task);
         }
-      } catch (...) { insertion = OBJC3_SERVICE_OUT_OF_MEMORY; }
+      } catch (...) {
+        group->members.erase(task);
+        insertion = OBJC3_SERVICE_OUT_OF_MEMORY;
+      }
     }
   }
   if (insertion != OBJC3_SERVICE_OK) {
@@ -813,12 +833,12 @@ objc3_service_status task_group_add_task(TaskGroup *group, objc3_task_t *task,
     objc3_task_t *removed_task = nullptr;
     {
       std::lock_guard<std::mutex> lock(group->mutex);
-      auto found = std::find_if(group->tasks.begin(), group->tasks.end(),
-                                [task](const auto &entry) {
-                                  return entry.task == task;
-                                });
+      auto found = group->find_member_locked(task);
       if (found != group->tasks.end()) {
         removed_task = found->task;
+        group->members.erase(task);
+        if (group->next_cancellation == found)
+          ++*group->next_cancellation;
         group->tasks.erase(found);
       }
       --group->registrations_inflight;
@@ -833,10 +853,7 @@ objc3_service_status task_group_add_task(TaskGroup *group, objc3_task_t *task,
   {
     std::lock_guard<std::mutex> lock(group->mutex);
     --group->registrations_inflight;
-    auto found = std::find_if(group->tasks.begin(), group->tasks.end(),
-                              [task](const auto &entry) {
-                                return entry.task == task;
-                              });
+    auto found = group->find_member_locked(task);
     if (group->cancelled && found != group->tasks.end() && !found->completed &&
         (!found->scope_body || group->explicitly_cancelled))
       cancel_after_registration = true;
@@ -885,12 +902,9 @@ objc3_service_status task_group_next_completed(TaskGroup *group,
   objc3_task_t *current = objc3_task_current_callback();
   if (current && contains_task(group, current)) {
     std::lock_guard<std::mutex> lock(group->mutex);
-    const bool available = std::any_of(
-        group->tasks.begin(), group->tasks.end(), [](const auto &entry) {
-          return entry.completed && !entry.consumed;
-        });
-    if (!available) return group->explicitly_cancelled ? OBJC3_SERVICE_CANCELLED
-                                                      : OBJC3_SERVICE_NOT_READY;
+    if (!group->ready_head)
+      return group->explicitly_cancelled ? OBJC3_SERVICE_CANCELLED
+                                         : OBJC3_SERVICE_NOT_READY;
   }
   std::unique_lock<std::mutex> lock(group->mutex);
   for (;;) {
@@ -903,10 +917,7 @@ objc3_service_status task_group_next_completed(TaskGroup *group,
     group->changed.wait(lock, [group] {
       if (group->failure_propagation_failed || group->explicitly_cancelled) return true;
       if (group->closed && all_tasks_complete_locked(group)) return true;
-      return std::any_of(group->tasks.begin(), group->tasks.end(),
-                         [](const auto &entry) {
-                           return entry.completed && !entry.consumed;
-                         });
+      return group->ready_head != nullptr;
     });
   }
 }
@@ -1052,8 +1063,7 @@ objc3_service_status await_group(TaskGroup *group, objc3_task_t *parent,
     // Closing fixes membership before checking for a cyclic dependency. A
     // concurrent recursive close is safe: child locks serialize membership.
     if (!closed_tree_locked(group)) return OBJC3_SERVICE_NOT_READY;
-    for (const auto &entry : group->tasks)
-      if (entry.task == parent) return OBJC3_SERVICE_INVALID_ARGUMENT;
+    if (group->members.contains(parent)) return OBJC3_SERVICE_INVALID_ARGUMENT;
     for (auto *child : group->children)
       if (contains_task(child, parent)) return OBJC3_SERVICE_INVALID_ARGUMENT;
     const auto state = cleanup ? cleanup_join_state_locked(group)
@@ -1147,23 +1157,24 @@ void cancel_scope_tree(TaskGroup *group) {
   {
     std::lock_guard<std::mutex> lock(group->mutex);
     publish_explicit_cancellation_locked(group, ready);
+    if (!group->next_cancellation)
+      group->next_cancellation = group->tasks.begin();
   }
   for (;;) {
     objc3_task_t *task = nullptr;
     {
       std::lock_guard<std::mutex> lock(group->mutex);
-      for (auto &entry : group->tasks) {
-        if (entry.completed || entry.scope_cancel_requested) continue;
+      auto &cursor = *group->next_cancellation;
+      while (cursor != group->tasks.end()) {
+        auto &entry = *cursor++;
+        if (entry.completed) continue;
         if (!objc3_task_internal_retain(entry.task)) std::terminate();
-        entry.scope_cancel_requested = true;
         task = entry.task;
         break;
       }
     }
     if (!task) break;
     // Cancellation and arbitrary frame destruction run outside group locks.
-    // A failed in-flight registration can erase/reindex entries; the per-entry
-    // mark, rather than a saved vector index, prevents lost cancellation.
     objc3_task_request_cancel(task);
     objc3_task_internal_release(task);
   }
@@ -1340,8 +1351,7 @@ objc3_service_status task_group_await_next(
   {
     std::lock_guard<std::mutex> lock(group->mutex);
     if (!closed_tree_locked(group)) return OBJC3_SERVICE_NOT_READY;
-    for (const auto &entry : group->tasks)
-      if (entry.task == parent) return OBJC3_SERVICE_INVALID_ARGUMENT;
+    if (group->members.contains(parent)) return OBJC3_SERVICE_INVALID_ARGUMENT;
     for (auto *child : group->children)
       if (contains_task(child, parent)) return OBJC3_SERVICE_INVALID_ARGUMENT;
     auto &waiter = registration.front();

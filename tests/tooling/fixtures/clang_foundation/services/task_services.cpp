@@ -843,6 +843,59 @@ void test_group_add_racing_close() {
   objc3_executor_release(executor);
 }
 
+void test_group_completion_queue_growth_and_refill() {
+  using namespace objc3::services;
+  auto *executor = manual_executor();
+  TaskGroup *group = nullptr;
+  assert(task_group_create(nullptr, &group) == OBJC3_SERVICE_OK);
+  std::atomic<int> destroyed{0};
+  std::vector<objc3_task_t *> tasks;
+  objc3_completion cancelled{};
+  cancelled.struct_size = sizeof(cancelled);
+  cancelled.version = OBJC3_SERVICE_ABI_VERSION;
+  cancelled.kind = OBJC3_COMPLETION_CANCELLED;
+  auto add = [&](bool terminal) {
+    auto *task = start_task(executor, new Frame{executor, 0, 0, false, &destroyed});
+    uint32_t executed = 0;
+    assert(objc3_executor_pump(executor, 1, &executed) == OBJC3_SERVICE_OK);
+    assert(executed == 1);
+    if (terminal) assert(objc3_task_complete(task, &cancelled) == OBJC3_SERVICE_OK);
+    assert(task_group_add_task(group, task) == OBJC3_SERVICE_OK);
+    tasks.push_back(task);
+  };
+
+  // Leave the first result queued across repeated membership index growth.
+  constexpr size_t count = 1024;
+  add(true);
+  for (size_t i = 1; i < count; ++i) add(false);
+  for (size_t i = count - 1; i > 0; --i)
+    assert(objc3_task_complete(tasks[i], &cancelled) == OBJC3_SERVICE_OK);
+
+  objc3_task_t *result = nullptr;
+  for (size_t i = 0; i < count; ++i) {
+    auto status = i % 2 ? task_group_next_completed(group, &result)
+                        : task_group_try_next_completed(group, &result);
+    assert(status == OBJC3_SERVICE_OK);
+    assert(result == tasks[i == 0 ? 0 : count - i]);
+    objc3_task_release(result);
+  }
+  assert(task_group_try_next_completed(group, &result) == OBJC3_SERVICE_NOT_READY);
+  assert(!result);
+  assert(task_group_add_task(group, tasks.front()) == OBJC3_SERVICE_INVALID_ARGUMENT);
+  add(true);
+  assert(task_group_close(group) == OBJC3_SERVICE_OK);
+  assert(task_group_next_completed(group, &result) == OBJC3_SERVICE_OK);
+  assert(result == tasks.back());
+  objc3_task_release(result);
+  assert(task_group_try_next_completed(group, &result) == OBJC3_SERVICE_CLOSED);
+  assert(!result);
+  assert(task_group_join(group) == OBJC3_SERVICE_OK);
+  for (auto *task : tasks) objc3_task_release(task);
+  task_group_release(group);
+  assert(destroyed == static_cast<int>(tasks.size()));
+  objc3_executor_release(executor);
+}
+
 void test_group_rejects_duplicate_task_association() {
   using namespace objc3::services;
   auto *executor = manual_executor();
@@ -1726,6 +1779,65 @@ void test_cross_group_dependency_cycles() {
   }
 }
 
+void test_scope_cancellation_visits_direct_and_nested_members() {
+  struct State {
+    objc3_executor_t *executor;
+    std::array<objc3_task_t *, 128> children{};
+    objc3_service_status cleanup{OBJC3_SERVICE_NOT_READY};
+    unsigned resumes{};
+    unsigned destroyed{};
+  } state{manual_executor()};
+  objc3_task_start_options options{};
+  options.struct_size = sizeof(options);
+  options.version = OBJC3_SERVICE_ABI_VERSION;
+  options.executor = state.executor;
+  options.frame = &state;
+  options.destroy = [](void *) {};
+  options.resume = [](objc3_task_t *parent, void *opaque) {
+    auto &state = *static_cast<State *>(opaque);
+    if (++state.resumes == 1) {
+      assert(objc3_task_group_scope_enter(parent) == OBJC3_SERVICE_OK);
+      auto *direct = objc3_task_group_scope_current();
+      objc3_task_group_t *nested = nullptr;
+      assert(objc3_task_group_create(direct, &nested) == OBJC3_SERVICE_OK);
+      objc3_task_start_options child{};
+      child.struct_size = sizeof(child);
+      child.version = OBJC3_SERVICE_ABI_VERSION;
+      child.executor = state.executor;
+      child.frame = opaque;
+      child.destroy = [](void *value) { ++static_cast<State *>(value)->destroyed; };
+      child.resume = [](objc3_task_t *task, void *) {
+        assert(objc3_task_is_cancel_requested(task));
+        const objc3_completion cancelled{sizeof(cancelled), OBJC3_SERVICE_ABI_VERSION,
+            OBJC3_COMPLETION_CANCELLED, 0, nullptr, nullptr, nullptr, nullptr};
+        assert(objc3_task_complete(task, &cancelled) == OBJC3_SERVICE_OK);
+      };
+      for (size_t i = 0; i < state.children.size(); ++i) {
+        auto &task = state.children[i];
+        assert(objc3_task_start_child_on(parent, &child, &task) == OBJC3_SERVICE_OK);
+        assert(objc3_task_group_add(i % 2 ? nested : direct, task) == OBJC3_SERVICE_OK);
+      }
+      objc3_task_group_release(nested);
+      assert(objc3_task_group_scope_finish(parent, true, &state.cleanup) == OBJC3_SERVICE_OK);
+      for (auto *task : state.children) assert(objc3_task_is_cancel_requested(task));
+      return;
+    }
+    assert(state.cleanup == OBJC3_SERVICE_OK);
+    assert(state.destroyed == state.children.size());
+    const objc3_completion success{sizeof(success), OBJC3_SERVICE_ABI_VERSION,
+        OBJC3_COMPLETION_SUCCESS, 0, nullptr, nullptr, nullptr, nullptr};
+    assert(objc3_task_complete(parent, &success) == OBJC3_SERVICE_OK);
+  };
+  objc3_task_t *parent = nullptr;
+  assert(objc3_task_start(&options, &parent) == OBJC3_SERVICE_OK);
+  uint32_t work = 0;
+  assert(objc3_executor_pump(state.executor, 512, &work) == OBJC3_SERVICE_OK);
+  assert(state.resumes == 2);
+  for (auto *task : state.children) objc3_task_release(task);
+  objc3_task_release(parent);
+  objc3_executor_release(state.executor);
+}
+
 void test_implicit_scope_dependency_cycles() {
   enum Scenario { Direct, ClosedJoin, LateMembership, Simultaneous, Ungrouped };
   for (auto scenario : {Direct, ClosedJoin, LateMembership, Simultaneous, Ungrouped}) {
@@ -2026,6 +2138,12 @@ void test_refcount_saturation_fails_without_losing_ownership() {
   assert(task_group_retain(group) == nullptr);
   assert(task_group_add_task(group, task) == OBJC3_SERVICE_NOT_READY);
   assert(task_group_test_set_references(group, 1) == OBJC3_SERVICE_OK);
+  // The membership retain succeeds but the observer retain fails. The
+  // same task must be admissible again without a stale index or queue node.
+  task->references.store(maximum - 1);
+  assert(task_group_add_task(group, task) == OBJC3_SERVICE_NOT_READY);
+  assert(task->references.load() == maximum - 1);
+  task->references.store(task_references);
   assert(task_group_add_task(group, task) == OBJC3_SERVICE_OK);
 
   objc3_completion cancelled{};
@@ -2250,6 +2368,7 @@ int main() {
   test_group_join_waits_for_frame_and_observers();
   test_group_release_with_live_child();
   test_group_add_racing_close();
+  test_group_completion_queue_growth_and_refill();
   test_group_rejects_duplicate_task_association();
   test_group_next_completed_self_wait_returns_not_ready();
   test_nested_group_failure_cancels_ancestor_siblings();
@@ -2262,6 +2381,7 @@ int main() {
   test_interrupted_dependency_waiters_release_registration();
   test_task_dependency_cycle_rejection();
   test_cross_group_dependency_cycles();
+  test_scope_cancellation_visits_direct_and_nested_members();
   test_implicit_scope_dependency_cycles();
   test_forced_scope_join_retires_body_await();
   test_executor_admission_and_queue_saturation();
