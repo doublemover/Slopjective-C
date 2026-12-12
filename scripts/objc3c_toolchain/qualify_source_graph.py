@@ -326,6 +326,21 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
         rejected = subprocess.run(command, cwd=root, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, errors='replace')
         require_diagnostic_exit(rejected.returncode, rejected.stdout, 'package build failed:', 'identity lock')
+        # Check the SDK command once for the PR's locked transport mode.
+        if (language, standard, ownership, optimization) == LOCKED_TRANSPORT_MODE:
+            check = subprocess.run([*command[:3], '--check-dependencies'], cwd=root, capture_output=True)
+            if check.returncode != 1 or check.stderr:
+                raise ValueError('installed dependency check did not return a structured lock error')
+            report = json.loads(check.stdout)
+            mismatch, = report['diagnostics']
+            consumer, provider = mismatch['sites']
+            if (report['status'] != 'FAIL' or mismatch['code'] != 'package-mismatch'
+                    or consumer['location']['pointer'] != '/dependencies/0/package'
+                    or consumer['location']['source_sha256'] != digest(manifest)
+                    or provider['location']['pointer'] != '/package'
+                    or provider['location']['source_sha256'] != digest(sources / 'left/package.json')):
+                raise ValueError('dependency check lost the consumer lock or provider declaration')
+            write_json(output / f'{case_prefix}-dependency-check.json', report)
         if (build / 'build-report.json').read_bytes() != prior_report:
             raise ValueError('wrong package lock did not reject before changing a prior build record')
         manifest.write_bytes(content)

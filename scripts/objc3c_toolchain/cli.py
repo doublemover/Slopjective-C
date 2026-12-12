@@ -142,6 +142,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"objc3c-toolchain: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2))
+    if args.command == "build-packages" and args.check_dependencies and result['status'] != 'PASS':
+        return 1
     return 0
 
 

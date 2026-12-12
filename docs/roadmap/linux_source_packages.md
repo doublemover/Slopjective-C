@@ -117,6 +117,37 @@ flowchart TD
   Right -->|private| Leaf
 ```
 
+## Check dependency declarations offline
+
+Run this check before compiling or when editing package manifests. It reads
+the complete workspace, including inactive products and installed package
+inventories. It needs no SDK or network connection and writes no build files.
+
+```sh
+objc3c-build --workspace showcase/parcel-quotes/workspace.json --check-dependencies
+```
+
+The command prints an `objc3c.workspace-dependency-check.v1` JSON report.
+It exits with status 0 on success or 1 when it finds problems. Once the
+graph is available, it reports missing providers, package identity and
+language mode mismatches, library lock errors and dependency cycles together.
+A missing file, malformed manifest or invalid installed package can prevent
+graph construction. In that case the report describes the blocking input.
+
+Each diagnostic has a code, a message and a list of sites. A mismatched lock
+points to the consumer's expected value and the provider's declaration.
+Cycle sites follow the import chain and retain visibility and SPI grants.
+Token sites include a JSON Pointer into the file as written, a source hash
+and a one-based line and byte column. Normal builds also print these
+locations when dependency validation fails.
+
+Editors can use the `publishDiagnostics` entries with zero-based UTF-16
+ranges. Related locations link to the other sites. Check file hashes before
+using ranges and clear previously published entries absent from a new
+snapshot. Errors without a reliable source position appear only in
+`diagnostics`. This check validates declared edges. Compile the workspace to
+check source-level `@module` and `@import` syntax and native visibility.
+
 ## Build several applications together
 
 The development builder after Preview 3 can share modules across executables.

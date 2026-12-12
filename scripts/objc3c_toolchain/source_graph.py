@@ -41,6 +41,12 @@ def fields(value: dict, required: set[str], label: str) -> None:
         raise ValueError(f'{label}: expected fields {sorted(required)}')
 
 
+class ManifestSyntaxError(ValueError):
+    def __init__(self, path, error, signature):
+        self.path, self.error, self.signature = path, error, signature
+        super().__init__(f'{path}:{error.lineno}:{error.colno}: {error.msg}')
+
+
 def _read_manifest(path: Path) -> tuple[dict, str]:
     def unique_object(pairs):
         result = {}
@@ -51,7 +57,11 @@ def _read_manifest(path: Path) -> tuple[dict, str]:
         return result
 
     content = path.read_bytes()
-    return json.loads(content.decode('utf-8'), object_pairs_hook=unique_object), hashlib.sha256(content).hexdigest()
+    signature = hashlib.sha256(content).hexdigest()
+    try:
+        return json.loads(content.decode('utf-8'), object_pairs_hook=unique_object), signature
+    except json.JSONDecodeError as error:
+        raise ManifestSyntaxError(path, error, signature) from error
 
 
 def within(root: Path, name: str, label: str, *, directory=False) -> Path:
@@ -398,7 +408,7 @@ def check_contracts(contracts, applications, packages):
             raise ValueError('registry contract differs from workspace consumer: ' + name)
 
 
-def dependency_order(roots, children, *, kind, describe_cycle=None):
+def dependency_order(roots, children, *, kind, on_cycle=None):
     """Depth-first postorder with one iterator per active module, independent of Python stack depth."""
     active, ordered = {}, {}
     stack = [(None, iter(roots))]
@@ -416,16 +426,63 @@ def dependency_order(roots, children, *, kind, describe_cycle=None):
             continue
         if name in active:
             chain = [node for node, _ in stack[active[name]:]] + [name]
-            details = describe_cycle(chain) if describe_cycle else ''
-            raise ValueError(f'cyclic {kind} dependency: ' + ' -> '.join(chain) + details)
+            if on_cycle is None:
+                raise ValueError(f'cyclic {kind} dependency: ' + ' -> '.join(chain))
+            on_cycle(chain)
+            continue
         active[name] = len(stack)
         stack.append((name, iter(children(name))))
     return list(ordered)
 
 
-def validate_source_edges(workspace, packages, applications, *, allow_external=False):
-    """Validate all local declarations, including unused roots, before scheduling builds."""
+class DependencyError(ValueError):
+    def __init__(self, diagnostics):
+        self.diagnostics = diagnostics
+        lines = []
+        for diagnostic in diagnostics:
+            lines.append(diagnostic['message'])
+            for site in diagnostic['sites']:
+                location = site.get('location')
+                label = site['manifest']
+                if location:
+                    label += f":{location['line']}:{location['byte_column']}"
+                lines.append(f"  {label}: {site['description']}")
+        super().__init__('\n'.join(lines))
+
+
+def validate_source_edges(workspace, packages, applications, *, allow_external=False, libraries=(), manifests=None):
+    """Check every declared edge and collect independent errors before scheduling work."""
     root = workspace.parent
+    diagnostics, documents = [], {}
+
+    def site(owner, key, value, description, dependency=None):
+        if owner == '@library':
+            path, keys = workspace, ['libraries', ('name', dependency)]
+        elif owner in applications:
+            path = workspace
+            keys = ['application'] if owner == APP else ['applications', owner.removeprefix(APP + '.')]
+        else:
+            config = packages[owner]
+            path, keys = config['manifest'], []
+            if 'binary_sha256' in config:
+                keys = ['packages', ('module', owner)]
+                if key == 'package' and dependency is None:
+                    keys.append('module')
+                    key = 'package_identity'
+        if dependency is not None and owner != '@library':
+            keys.extend(['dependencies', ('name', dependency)])
+        result = {'manifest': path.relative_to(root).as_posix(), 'owner': owner, 'description': description}
+        if path not in documents and path.is_file():
+            if __package__:
+                from .workspace_diagnostics import ManifestLocations
+            else:
+                from workspace_diagnostics import ManifestLocations
+            documents[path] = ManifestLocations(path)
+            if manifests and documents[path].source.sha256 != manifests[path]:
+                raise ValueError('manifest changed during dependency validation: ' + str(path))
+        if path in documents:
+            result['location'] = documents[path].locate([*keys, key], value)
+        return result
 
     def children(owner):
         config = packages[owner] if owner in packages else applications[owner]
@@ -437,28 +494,85 @@ def validate_source_edges(workspace, packages, applications, *, allow_external=F
                 continue
             edge = f'{owner} -> {name} ({manifest})'
             if selected is None:
-                raise ValueError(f'package identity lock cannot be resolved: {edge}, missing package {expected!r}')
+                message = f'package identity lock cannot be resolved: {edge}, missing package {expected!r}'
+                diagnostics.append({'code': 'missing-provider', 'message': message, 'dependency': dependency,
+                                    'sites': [site(owner, 'name', name, f'missing {dependency["visibility"]} provider {name}', name)]})
+                continue
             for key in ('package', 'language', 'standard', 'ownership'):
                 wanted = expected if key == 'package' else config[key]
                 if selected[key] != wanted:
                     provider = selected['manifest'].relative_to(root).as_posix()
                     issue = ('package identity lock cannot be resolved' if key == 'package'
                              else f'{key} lock differs across package edge')
-                    raise ValueError(f'{issue}: {edge}, expected {wanted!r}, declared {selected[key]!r} '
-                                     f'[{dependency["visibility"]}, provider {provider}]')
+                    message = (f'{issue}: {edge}, expected {wanted!r}, declared {selected[key]!r} '
+                               f'[{dependency["visibility"]}, provider {provider}]')
+                    diagnostics.append({'code': key + '-mismatch', 'message': message, 'dependency': dependency,
+                        'sites': [site(owner, key, wanted, f'{owner} requires {key} {wanted!r}',
+                                       name if key == 'package' else None),
+                                  site(name, key, selected[key], f'{name} declares {key} {selected[key]!r}')]})
             yield name
 
-    def describe_cycle(chain):
-        details = []
+    def cycle(chain):
+        sites = []
         for owner, target in zip(chain, chain[1:]):
             config = packages[owner]
             manifest = config['manifest'].relative_to(root).as_posix()
             edge = next(dep for dep in config['dependencies'] if dep['name'] == target)
-            details.append(f'{manifest} imports {target} ({edge["package"]}, {edge["visibility"]})')
-        return '\n' + '\n'.join(details)
+            text = f'{manifest} imports {target} ({edge["package"]}, {edge["visibility"]})'
+            sites.append({**site(owner, 'name', target, text, target), 'dependency': edge})
+        message = 'cyclic source-package dependency: ' + ' -> '.join(chain)
+        diagnostics.append({'code': 'cycle', 'message': message, 'chain': chain, 'sites': sites})
 
-    dependency_order([*sorted(packages), *applications], children,
-                     kind='source-package', describe_cycle=describe_cycle)
+    for name in sorted(libraries):
+        if name not in packages or packages[name]['package'] != libraries[name]:
+            sites = [site('@library', 'package', libraries[name], f'library {name} package lock', name)]
+            if name in packages:
+                sites.append(site(name, 'package', packages[name]['package'], f'{name} provider identity'))
+            diagnostics.append({'code': 'library-mismatch', 'sites': sites,
+                                'message': f'library identity lock cannot be resolved: {name!r}'})
+    dependency_order([*sorted(packages), *applications], children, kind='source-package', on_cycle=cycle)
+    if diagnostics:
+        raise DependencyError(diagnostics)
+
+
+def check_dependencies(workspace):
+    try:
+        load_graph(workspace)
+    except DependencyError as error:
+        diagnostics = error.diagnostics
+    except ManifestSyntaxError as failure:
+        error = failure.error
+        prefix = error.doc[:error.pos]
+        lines = re.split(r'\r\n|\r|\n', prefix)
+        point = {'line': len(lines) - 1, 'character': len(lines[-1].encode('utf-16-le')) // 2}
+        site = {'manifest': failure.path.relative_to(workspace.resolve().parent).as_posix(),
+                'description': error.msg, 'location': {
+                    'uri': failure.path.as_uri(), 'line': len(lines), 'byte_column': len(lines[-1].encode()) + 1,
+                    'source_sha256': failure.signature, 'range': {'start': point, 'end': point}}}
+        diagnostics = [{'code': 'manifest-syntax', 'message': error.msg, 'sites': [site]}]
+    except (OSError, ValueError) as error:
+        # An unreadable or malformed input can prevent constructing the graph.
+        diagnostics = [{'code': 'workspace-input', 'message': str(error), 'sites': []}]
+    else:
+        diagnostics = []
+    documents = {}
+    for index, diagnostic in enumerate(diagnostics):
+        if not diagnostic['sites']:
+            continue
+        primary, *related = diagnostic['sites']
+        if 'location' not in primary:
+            continue
+        location = primary['location']
+        record = {'source': 'objc3c-build', 'severity': 1, 'code': diagnostic['code'],
+                  'message': diagnostic['message'], 'range': location['range'], 'data': {'index': index}}
+        if related:
+            record['relatedInformation'] = [
+                {'location': {key: site['location'][key] for key in ('uri', 'range')},
+                 'message': site['description']} for site in related if 'location' in site]
+        documents.setdefault(location['uri'], []).append(record)
+    return {'schema': 'objc3c.workspace-dependency-check.v1', 'position_encoding': 'utf-16',
+            'status': 'FAIL' if diagnostics else 'PASS', 'diagnostics': diagnostics,
+            'publishDiagnostics': [{'uri': uri, 'diagnostics': rows} for uri, rows in sorted(documents.items())]}
 
 
 def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
@@ -484,7 +598,7 @@ def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
         for item in data['libraries']:
             fields(item, {'name', 'package'}, 'library root')
             name = item['name']
-            if not isinstance(name, str) or name not in packages or packages[name]['package'] != item['package']:
+            if not isinstance(name, str) or not isinstance(item['package'], str):
                 raise ValueError(f'library identity lock cannot be resolved: {name!r}')
             if name in libraries:
                 raise ValueError('duplicate library root: ' + name)
@@ -498,7 +612,7 @@ def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
         for module, signature in lock['providers'].items():
             if signature not in packages.get(module, {}).get('binary_owners', set()):
                 raise ValueError('registry provider does not contain the locked module: ' + module)
-    validate_source_edges(workspace, packages, applications)
+    validate_source_edges(workspace, packages, applications, libraries=libraries, manifests=manifests)
     # Preserve each executable's own link order. A sibling's private dependencies
     # must never become available to the linker for this product.
     selected, orders, union = {}, {}, {}
@@ -1597,6 +1711,7 @@ def add_build_arguments(parser):
     parser.add_argument('--workspace', type=Path, required=True)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--output-dir', type=Path)
+    action.add_argument('--check-dependencies', action='store_true', help='report manifest dependency errors with token ranges')
     action.add_argument('--impact', nargs='+', metavar='PATH', help='show products affected by workspace-relative paths')
     action.add_argument('--why-module', nargs='+', metavar='NAME', help='trace reverse imports to application and library roots')
     action.add_argument('--sarif', type=Path, metavar='BUILD_DIR',
@@ -1637,6 +1752,11 @@ def run_workspace(args):
     recorded = args.preview_fixes or args.sarif or args.editor_diagnostics
     if args.from_plan and (affected or args.failed_from or args.case or recorded or args.test_plan):
         raise ValueError('--from-plan replaces test selectors and requires a matrix, worker or report check')
+    if args.check_dependencies:
+        if (affected or args.failed_from or args.test_suite or args.case or args.test_shard or args.from_plan or
+                args.explain or args.build_only or args.product):
+            raise ValueError('--check-dependencies inspects the entire workspace without selecting products or tests')
+        return check_dependencies(args.workspace)
     if recorded:
         if (affected or args.failed_from or args.test_suite or args.case or args.test_shard or
                 args.explain or args.build_only or args.product):
@@ -1729,6 +1849,8 @@ def main():
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'package build failed: {error}\n')
     print(json.dumps(result))
+    if args.check_dependencies and result['status'] != 'PASS':
+        raise SystemExit(1)
 
 
 if __name__ == '__main__':

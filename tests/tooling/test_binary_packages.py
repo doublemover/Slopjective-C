@@ -1891,3 +1891,19 @@ def test_mirror_fetch_rechecks_producing_sdk_and_direct_identity(hosted_workspac
     monkeypatch.setattr(packages, 'sdk_identity', lambda _: identity)
     fetched = registry.fetch(*args, [('fixture.Top', 'top-v1')], store, mirror=media)
     assert not fetched['cache_hit'] and not calls
+
+
+def test_dependency_check_links_local_lock_to_installed_identity(mixed_workspace, bundle):
+    directory, manifest, _ = bundle
+    local = mixed_workspace.parent / 'local/package.json'
+    data = json.loads(local.read_bytes())
+    data['dependencies'][0]['package'] = 'outdated'
+    local.write_text(json.dumps(data))
+    result = graph.check_dependencies(mixed_workspace)
+    mismatch, = result['diagnostics']
+    assert mismatch['code'] == 'package-mismatch'
+    consumer, provider = mismatch['sites']
+    assert consumer['location']['pointer'] == '/dependencies/0/package'
+    index = next(i for i, row in enumerate(manifest['packages']) if row['module']['canonical_name'] == 'fixture.Top')
+    assert provider['location']['pointer'] == f'/packages/{index}/module/package_identity'
+    assert provider['location']['uri'] == (directory / 'package.json').as_uri()

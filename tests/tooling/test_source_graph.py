@@ -1312,3 +1312,100 @@ def test_saved_plan_cannot_outlive_selection_during_build_or_report_check(applic
         build_graph(sdk, applications, tmp_path / 'out', test_suite=suite, cases=plan['cases'], expected_plan=plan)
     with pytest.raises(ValueError, match='changed after test selection'):
         check_reports(applications, suite, [], 'O2', plan['cases'], expected_plan=plan)
+
+
+def test_dependency_check_recovers_written_order_unicode_and_escaped_tokens(applications):
+    from scripts.objc3c_toolchain.source_graph import check_dependencies
+    data = json.loads(applications.read_bytes())
+    left = data['applications']['Left']
+    left['dependencies'].insert(0, {'name': 'zed', 'package': '🍐', 'visibility': 'private'})
+    left['dependencies'][1].update(package='stale', spi=['Tools'])
+    raw = json.dumps(data, ensure_ascii=False).replace('"dependencies"', '"dependenc\\u0069es"')
+    raw = raw.replace('"stale"', '"st\\u0061le"').replace('"Left": {', '\r\n"Left": {')
+    applications.write_bytes(raw.encode())
+    report = check_dependencies(applications)
+    assert report['status'] == 'FAIL'
+    mismatch, missing = report['diagnostics']
+    assert [mismatch['code'], missing['code']] == ['package-mismatch', 'missing-provider']
+    assert mismatch['dependency']['spi'] == ['Tools']
+    assert missing['sites'][0]['location']['pointer'] == '/applications/Left/dependencies/0/name'
+    site, provider = mismatch['sites']
+    assert provider['location']['pointer'] == '/package'
+    assert provider['manifest'] == 'left/package.json'
+    location = site['location']
+    assert location['pointer'] == '/applications/Left/dependencies/1/package'
+    assert location['uri'] == applications.as_uri()
+    assert location['source_sha256'] == hashlib.sha256(raw.encode()).hexdigest()
+    line = raw.splitlines()[1]
+    start = line.index('"st\\u0061le"')
+    assert location['line'] == 2 and location['byte_column'] == len(line[:start].encode()) + 1
+    offset = len(line[:start].encode('utf-16-le')) // 2
+    assert location['range'] == {'start': {'line': 1, 'character': offset},
+                                 'end': {'line': 1, 'character': offset + len('"st\\u0061le"')}}
+    document, = report['publishDiagnostics']
+    assert document['uri'] == applications.as_uri()
+    assert document['diagnostics'][0]['relatedInformation'][0]['location']['uri'] == provider['location']['uri']
+    with pytest.raises(ValueError, match='package identity') as failure:
+        workspace_plan(applications)
+    assert f"workspace.json:2:{location['byte_column']}:" in str(failure.value)
+
+
+def test_dependency_check_reports_independent_cycles_and_modes(workspace):
+    from scripts.objc3c_toolchain.source_graph import check_dependencies
+    for name in ['Left', 'Right']:
+        edge = {'name': 'fixture.' + name, 'package': name.lower() + '-v1', 'visibility': 'public'}
+        edit(workspace.parent / name.lower() / 'package.json', lambda data: data.update(dependencies=[edge]))
+    edit(workspace, lambda data: data['application'].update(ownership='mrc'))
+    report = check_dependencies(workspace)
+    assert [item['code'] for item in report['diagnostics']] == ['cycle', 'cycle', 'ownership-mismatch']
+    for cycle in report['diagnostics'][:2]:
+        assert cycle['sites'][0]['location']['pointer'] == '/dependencies/0/name'
+        assert cycle['sites'][0]['dependency']['visibility'] == 'public'
+    consumer, provider = report['diagnostics'][-1]['sites']
+    assert consumer['location']['pointer'] == '/application/ownership'
+    assert provider['location']['pointer'] == '/ownership'
+    edit(workspace, lambda data: data['packages'].reverse())
+    assert report['diagnostics'][:2] == check_dependencies(workspace)['diagnostics'][:2]
+
+
+def test_dependency_check_cli_in_checkout_and_standalone(workspace, tmp_path):
+    tools = Path(__file__).resolve().parents[2] / 'scripts/objc3c_toolchain'
+    for name in ['source_graph.py', 'sdk_example.py', 'workspace_diagnostics.py']:
+        shutil.copyfile(tools / name, tmp_path / name)
+    commands = [[sys.executable, '-m', 'scripts.objc3c_toolchain', 'build-packages'],
+                [sys.executable, tmp_path / 'source_graph.py']]
+    args = ['--workspace', workspace, '--check-dependencies']
+    for command in commands:
+        assert json.loads(subprocess.check_output([*command, *args]))['status'] == 'PASS'
+    data = json.loads(workspace.read_bytes())
+    data.pop('application')
+    data['libraries'] = [{'name': 'fixture.Top', 'package': 'v0'}, {'name': 'Absent', 'package': 'v1'}]
+    workspace.write_text(json.dumps(data))
+    for command in commands:
+        result = subprocess.run([*command, *args], capture_output=True)
+        assert result.returncode == 1 and not result.stderr
+        report = json.loads(result.stdout)
+        assert [row['sites'][0]['location']['pointer'] for row in report['diagnostics']] == [
+            '/libraries/1/package', '/libraries/0/package']
+    assert not (tmp_path / '__pycache__').exists()
+
+
+def test_dependency_check_syntax_failure_is_located_and_missing_input_is_unlocated(workspace):
+    from scripts.objc3c_toolchain.source_graph import check_dependencies
+    path = workspace.parent / 'leaf/package.json'
+    prefix = '{\r\n"note":"🍐", "dependencies": '
+    path.write_bytes((prefix + ']}').encode())
+    result = check_dependencies(workspace)
+    diagnostic, = result['diagnostics']
+    assert diagnostic['code'] == 'manifest-syntax' and result['status'] == 'FAIL'
+    location = diagnostic['sites'][0]['location']
+    assert location['uri'] == path.as_uri()
+    tail = prefix.splitlines()[-1]
+    assert location['line'] == 2 and location['byte_column'] == len(tail.encode()) + 1
+    point = {'line': 1, 'character': len(tail.encode('utf-16-le')) // 2}
+    assert result['publishDiagnostics'][0]['diagnostics'][0]['range'] == {'start': point, 'end': point}
+    path.unlink()
+    result = check_dependencies(workspace)
+    assert result['status'] == 'FAIL' and not result['publishDiagnostics']
+    assert result['diagnostics'][0]['code'] == 'workspace-input'
+    assert 'package.json' in result['diagnostics'][0]['message']

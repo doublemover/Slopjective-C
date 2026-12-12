@@ -4,6 +4,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import defaultdict, deque
 import hashlib
+import json
 from pathlib import Path
 import re
 from urllib.parse import quote
@@ -303,3 +304,62 @@ def export(workspace: Path, report: dict, *, sarif: bool) -> dict:
         return editor_report(items, metadata, guards, primary)
     paths = {path.as_uri(): quote(path.relative_to(root).as_posix()) for path in sources}
     return sarif_report(items, metadata, guards, paths)
+
+
+class ManifestLocations:
+    """Locate JSON value tokens in the original file, before dependency sorting."""
+
+    def __init__(self, path):
+        self.source = Source(path)
+        self.text = self.source.data.decode('utf-8')
+        self.uri = path.as_uri()
+        self.decoder = json.JSONDecoder()
+        self.children = {}
+        self.names = {}
+
+    def members(self, start):
+        # The manifest has already passed schema and duplicate-key checks.
+        # Decode each direct child once, including any escaped keys or strings.
+        if start not in self.children:
+            space = re.compile(r'[ \t\r\n]*')
+            obj = self.text[start] == '{'
+            pos = space.match(self.text, start + 1).end()
+            entries = {}
+            while self.text[pos] not in ']}':
+                key = len(entries)
+                if obj:
+                    key, pos = self.decoder.raw_decode(self.text, pos)
+                    pos = space.match(self.text, pos).end()
+                    pos = space.match(self.text, pos + 1).end()
+                value, end = self.decoder.raw_decode(self.text, pos)
+                entries[key] = (value, pos, end)
+                pos = space.match(self.text, end).end()
+                if self.text[pos] != ',':
+                    break
+                pos = space.match(self.text, pos + 1).end()
+            self.children[start] = entries
+        return self.children[start]
+
+    def locate(self, keys, value):
+        start = len(self.text) - len(self.text.lstrip())
+        pointer = []
+        for key in keys:
+            entries = self.members(start)
+            if isinstance(key, tuple):
+                # Resolve by module identity, never by the normalized graph index.
+                field, name = key
+                if start not in self.names:
+                    self.names[start] = {
+                        (row['module']['canonical_name'] if field == 'module' else row['name']): i
+                        for i, (row, _, _) in entries.items()}
+                key = self.names[start][name]
+            actual, start, end = entries[key]
+            pointer.append(str(key).replace('~', '~0').replace('/', '~1'))
+        if actual != value:
+            raise ValueError('manifest changed while locating dependency: ' + self.uri)
+        offset = len(self.text[:start].encode())
+        limit = offset + len(self.text[start:end].encode())
+        first = self.source.position(offset)
+        return {'uri': self.uri, 'pointer': '/' + '/'.join(pointer), 'source_sha256': self.source.sha256,
+                'line': first['line'] + 1, 'byte_column': offset - self.source.starts[first['line']] + 1,
+                'range': {'start': first, 'end': self.source.position(limit)}}
