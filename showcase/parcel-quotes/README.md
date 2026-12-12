@@ -39,3 +39,23 @@ batch, edit `consumer/main.mm` and run the example with a new output directory.
 Use `sh showcase/parcel-quotes/verify.sh` with the SDK active to check the
 formatted output and zero provider compilations from a fresh directory.
 [Immutable package commands](../../docs/roadmap/linux_immutable_packages.md)
+
+## Replay through a registry
+
+After `run.sh` completes, try the development package CLI from this checkout.
+Pass the same SDK and output directory to the [registry example](registry.py).
+
+```sh
+python3 showcase/parcel-quotes/registry.py "$OBJC3C_SDK_ROOT" ./out/parcel-quote-output
+```
+
+The example serves the published package on a temporary loopback HTTP server,
+resolves the exact `Parcel.Quotes` identity and restores it into an empty store.
+It shuts down the server, removes the registry and moves the store before
+building offline. It compares all four output lines with the original run and
+checks that the client reused the published object.
+
+Inspect `registry-replay/dependencies.lock.json` and
+`registry-replay/build/consumer-report.json` under the output directory.
+The example's URL expires with the server. Keep the relocated cache for
+offline use. For a shared project, [pin a persistent snapshot](../../docs/roadmap/linux_hosted_package_registry.md#lock-and-build-an-application).
