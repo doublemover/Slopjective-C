@@ -32,6 +32,11 @@ GROUPS = {
     'runtime-schedules': ('runtime-schedules',),
 }
 CONSUMER_GROUPS = tuple(name for name in GROUPS if name != 'product-producer')
+PRODUCT_GROUPS = ('foundation', 'runtime', 'frontend', 'installed-sanitizers', 'swift', 'semantic')
+
+
+def product_groups(*, installed_only: bool) -> tuple[str, ...]:
+    return ('swift',) if installed_only else PRODUCT_GROUPS
 
 
 def _require_checkout(repo: Path, plan: dict) -> None:

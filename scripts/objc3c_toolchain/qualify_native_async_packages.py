@@ -95,7 +95,7 @@ def qualify_owned_c17_pch(sdk, target, provider, output, ownership, optimization
             'executable_sha256': packages.digest(executable), 'commands': commands}
 
 
-def qualify(sdk: Path, output: Path) -> dict:
+def qualify(sdk: Path, output: Path, *, c17_only: bool = False) -> dict:
     sdk, output = sdk.resolve(strict=True), output.resolve()
     packages.disjoint(output, sdk)
     output.mkdir(parents=True, exist_ok=True)
@@ -105,8 +105,8 @@ def qualify(sdk: Path, output: Path) -> dict:
     cases = []
     optimization_controls = None
     try:
-        modes = [(*mode, 'native-async-packages', 'fixture.NativeAsync')
-                 for mode in configurations()]
+        modes = [] if c17_only else [(*mode, 'native-async-packages', 'fixture.NativeAsync')
+                                     for mode in configurations()]
         modes += [('objective-c', 'c17', ownership, optimization,
                    'async-c-frame-packages', 'fixture.CFrame')
                   for ownership in ('arc', 'mrc') for optimization in ('O0', 'O2')]
@@ -187,9 +187,10 @@ def qualify(sdk: Path, output: Path) -> dict:
                     **c17_ownership,
                     'interface_sha256': interface_sha, 'package_sha256': publication['content_sha256'],
                     'source_graph': first, 'reused_graph': repeated, 'consumer': consumed})
-        if optimization_controls is None:
+        if not c17_only and optimization_controls is None:
             raise ValueError('native package qualification omitted metadata optimization controls')
         report = {'schema': 'objc3c.native-async-packages.v1', 'status': 'PASS',
+                  'scope': 'owned-c17' if c17_only else 'full',
                   'sdk_seal': manifest['seal_sha256'], 'target': manifest['target'],
                   'executions': 3 * len(cases),
                   'owned_c17_pch_executions': sum('owned_pch' in case for case in cases),
@@ -881,15 +882,19 @@ def verify_metadata_modes(metadata_path: Path) -> dict:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sdk-root', type=Path)
+    parser.add_argument('--c17-only', action='store_true', help='Replay the complete owned C17 matrix')
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument('--output-dir', type=Path)
     selection.add_argument('--metadata-controls', type=Path)
     args = parser.parse_args(argv)
     if args.metadata_controls:
+        if args.c17_only:
+            parser.error('--c17-only requires --output-dir')
         print(json.dumps({**metadata_controls(json.loads(args.metadata_controls.read_bytes())),
                           'optimize': sys.flags.optimize}))
         return 0
-    report = qualify(args.sdk_root or Path(__file__).resolve().parents[3], args.output_dir)
+    report = qualify(args.sdk_root or Path(__file__).resolve().parents[3], args.output_dir,
+                     c17_only=args.c17_only)
     print(json.dumps({'status': report['status'], 'cases': len(report['cases']),
                       'executions': report['executions']}))
     return 0

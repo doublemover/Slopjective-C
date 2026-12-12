@@ -24,6 +24,8 @@ def test_typed_keypath_fixture_exports_its_actual_consumer_contract(tmp_path, la
     assert len(exports) == len(set(exports))
     assert {'package_checked_scalar_path', 'package_checked_record_path',
             'package_checked_read'} <= set(exports)
+    assert set(exports) & set(keypaths.CHECKED_RESOURCE_EXPORTS) == (
+        set(keypaths.CHECKED_RESOURCE_EXPORTS) if '++' in language else set())
     cpp_roots = {name for name in exports if name.startswith('PackageDependentPaths::')}
     assert bool(cpp_roots) == ('++' in language)
     if cpp_roots:

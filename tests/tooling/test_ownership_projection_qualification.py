@@ -60,3 +60,44 @@ def test_qualification_preserves_compiler_worker_budget(tmp_path, jobs):
     with pytest.raises(ValueError, match='between 1 and 4'):
         qualification.qualify(sdk, tmp_path / 'output', jobs=jobs)
     assert not (tmp_path / 'output').exists()
+
+
+@pytest.mark.parametrize('fault', [
+    None, 'stale-fingerprint', 'wrong-package', 'wrong-module', 'publication', 'wrong-code',
+    'missing-diagnostic', 'success', 'crash', 'overwritten-object',
+])
+def test_consumer_abi_rejection_requires_exact_import_lock(tmp_path, monkeypatch, fault):
+    module = {'canonical_name': 'fixture.CxxABI', 'semantic_fingerprint': 'a' * 64,
+              'package_identity': 'cxx-abi-v1'}
+    obj = tmp_path / 'application/module.o'
+    obj.parent.mkdir()
+    obj.write_bytes(b'original')
+    argv = ['objc3c', 'main.mm', '--source-imports', '--import-module', module['canonical_name'],
+            module['semantic_fingerprint'], module['package_identity'], '--', '-std=c++20']
+    node = {'argv': argv, 'outputs': {str(obj): qualification.packages.digest(obj)}}
+    if fault == 'stale-fingerprint':
+        argv[5] = 'b' * 64
+    if fault == 'wrong-package':
+        argv[6] = 'other'
+    log = tmp_path / 'different-abi.log'
+
+    def run(command, **kwargs):
+        assert fault not in ('stale-fingerprint', 'wrong-package')
+        assert command == [*argv[:7], '--diagnostics-json', '--', '-std=c++20', '-fshort-wchar']
+        row = {'code': 'O3IFC135' if fault == 'wrong-code' else 'O3IFC134',
+               'subject': 'other' if fault == 'wrong-module' else module['canonical_name'],
+               'stage': 'publication' if fault == 'publication' else 'import'}
+        report = {'contract_id': 'objc3c.native-diagnostics.v1', 'success': fault == 'success',
+                  'interface_diagnostics': [] if fault == 'missing-diagnostic' else [row]}
+        if fault == 'overwritten-object':
+            obj.write_bytes(b'changed')
+        return qualification.subprocess.CompletedProcess(command, -6 if fault == 'crash' else 1,
+                                                         json.dumps(report), 'O3IFC134')
+
+    monkeypatch.setattr(qualification.subprocess, 'run', run)
+    if fault:
+        with pytest.raises(ValueError):
+            qualification.check_consumer_abi(tmp_path, tmp_path, node, module, log)
+    else:
+        qualification.check_consumer_abi(tmp_path, tmp_path, node, module, log)
+        assert 'fixture.CxxABI' in log.read_text()

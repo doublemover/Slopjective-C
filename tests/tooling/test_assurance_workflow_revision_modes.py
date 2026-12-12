@@ -94,6 +94,7 @@ python3() { "$TEST_PYTHON" "$ARGV_RECORDER" "$@"; }
             subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', prefix + command], check=True,
                 env={**os.environ, 'TEST_PYTHON': sys.executable, 'ARGV_RECORDER': str(recorder),
                      'ARGV_FILE': str(output), 'GITHUB_EVENT_NAME': event, 'GITHUB_SHA': SHA,
+                     'GITHUB_OUTPUT': str(tmp_path / 'github-output'),
                      'SOURCE_SHA': called_sha, 'NATIVE_SHARD': 'core', 'GITHUB_WORKSPACE': str(tmp_path),
                      'PLAN_RESULT': 'success', 'PRODUCER_RESULT': 'success',
                      'CONSUMERS_RESULT': 'success', 'ASAN_PRODUCER_RESULT': 'success',

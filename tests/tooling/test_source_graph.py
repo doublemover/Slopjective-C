@@ -81,20 +81,34 @@ def test_workspace_plan_reports_the_locked_graph_without_sdk_or_build_products(w
     assert report['packages']['fixture.Right']['reexports'] == []
     assert report['packages']['fixture.Unused']['visible_imports'] == []
     assert report['manifests']['unused/package.json'] == hashlib.sha256(unused_manifest.read_bytes()).hexdigest()
+    unsigned = {key: value for key, value in report.items() if key != 'plan_sha256'}
+    assert report['plan_sha256'] == hashlib.sha256(json.dumps(unsigned, sort_keys=True,
+        separators=(',', ':')).encode()).hexdigest()
     assert not (tmp_path / 'absent').exists()
     assert sorted(path.name for path in workspace.parent.iterdir()) == [
-        'app', 'leaf', 'left', 'right', 'top', 'unused', 'workspace.json']
+        'app', 'leaf', 'left', 'pch', 'right', 'top', 'unused', 'workspace.json']
 
     moved = tmp_path / 'relocated'
     workspace.parent.rename(moved)
     assert workspace_plan(moved / workspace.name) == report
     edit(moved / 'unused/package.json', lambda data: data.update(dependencies=[
         {'name': 'fixture.Leaf', 'package': 'stale-v0', 'visibility': 'private'}]))
-    with pytest.raises(ValueError, match='identity lock'):
+    with pytest.raises(ValueError, match=r"fixture.Unused -> fixture.Leaf \(unused/package.json\), expected 'stale-v0', declared 'leaf-v1'"):
         workspace_plan(moved / workspace.name)
     edit(moved / 'unused/package.json', lambda data: data.update(dependencies=[], standard='c++23'))
     with pytest.raises(ValueError, match='unsupported standard'):
         workspace_plan(moved / workspace.name)
+
+
+def test_workspace_cycle_reports_every_edge_independently_of_manifest_order(workspace):
+    edit(workspace.parent / 'leaf/package.json', lambda data: data.update(dependencies=[
+        {'name': 'fixture.Top', 'package': 'top-v1', 'visibility': 'private'}]))
+    error = r'cyclic source-package dependency: fixture.Leaf -> fixture.Top -> fixture.Left -> fixture.Leaf'
+    with pytest.raises(ValueError, match=error):
+        workspace_plan(workspace)
+    edit(workspace, lambda data: data['packages'].reverse())
+    with pytest.raises(ValueError, match=error):
+        workspace_plan(workspace)
 
 
 @pytest.mark.parametrize('fail', [False, True])

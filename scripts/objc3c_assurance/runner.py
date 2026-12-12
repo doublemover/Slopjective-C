@@ -286,9 +286,11 @@ def run(repo: Path, plan: dict, output: Path, *, shard: str | None = None,
             swift = json.loads((repo / 'toolchains/swift/manifest.json').read_text())
             root = Path(environment['OBJC3C_CLOUD_SETUP_ROOT']) / ('swift-' + swift['version'])
             install(repo, root)
-            prefix = directory / 'build/compiler-prefix'
-            prepare_compiler_prefix(sdk, prefix, source_build_id=report['product']['source_build_id'],
-                                    target=report['product']['host_environment']['target_triple'])
+            prefix = sdk
+            if package_release is None:
+                prefix = directory / 'build/compiler-prefix'
+                prepare_compiler_prefix(sdk, prefix, source_build_id=report['product']['source_build_id'],
+                                        target=report['product']['host_environment']['target_triple'])
             result = qualify(repo, directory / 'consumer', sdk=prefix, swift_root=root,
                              symbolizer=bootstrap / 'bin/llvm-symbolizer')
             return result['cases'] + result['async_cases']

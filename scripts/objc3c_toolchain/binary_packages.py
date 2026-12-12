@@ -413,17 +413,18 @@ def inspect(source: Path, expected: str, selections: list[tuple[str, str]]) -> d
         raise ValueError('binary package input cannot be a symbolic link')
     manifest = read_archive(source, expected) if source.is_file() else verify_package(source, expected)
     rows = package_rows(manifest)
-    roots = []
+    roots = set()
     for name, package in selections:
         if name not in rows or rows[name]['module']['package_identity'] != package:
             raise ValueError('inspection module identity lock cannot be resolved: ' + name)
         if name in roots:
             raise ValueError('duplicate inspection module lock: ' + name)
-        roots.append(name)
-    order = closure(rows, roots or sorted(rows))
+        roots.add(name)
+    selected = sorted(roots)
+    order = closure(rows, selected or sorted(rows))
     return {'schema': 'objc3c.binary-package-inspection.v1', 'status': 'PASS', 'content_sha256': expected,
             'sdk_seal': manifest['sdk_seal'], 'target': manifest['target'], 'optimization': manifest['optimization'],
-            'roots': roots, 'modules': [rows[name] for name in order]}
+            'roots': selected, 'modules': [rows[name] for name in order]}
 
 
 def publish(sdk: Path, build: Path, store: Path) -> dict:

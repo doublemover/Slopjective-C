@@ -1,5 +1,5 @@
 name: Extended Linux native assurance
-run-name: ${{ inputs.diagnostic_core_only && 'Linux core diagnosis (partial surface)' || 'Extended Linux native assurance' }}
+run-name: ${{ inputs.installed_product_only && 'Linux installed SDK owner qualification' || inputs.diagnostic_core_only && 'Linux core diagnosis (partial surface)' || 'Extended Linux native assurance' }}
 on:
   schedule:
     - cron: "37 5 * * 0"
@@ -10,6 +10,10 @@ on:
         type: choice
         options: [linux-x86_64, linux-aarch64]
         default: linux-x86_64
+      installed_product_only:
+        description: Qualify native C17 frames, package projection and Swift from one SDK build
+        type: boolean
+        default: false
       diagnostic_core_only:
         description: Diagnose the core frontend only; no full gate or SDK publication
         type: boolean
@@ -263,6 +267,7 @@ jobs:
     outputs:
       native: ${{ steps.plan.outputs.native }}
       shards: ${{ steps.plan.outputs.shards }}
+      product-consumers: ${{ steps.plan.outputs.product_consumers }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -270,13 +275,27 @@ jobs:
           persist-credentials: false
       - id: plan
         shell: bash
+        env:
+          INSTALLED_PRODUCT_ONLY: ${{ inputs.installed_product_only }}
+          CORE_DIAGNOSIS: ${{ inputs.diagnostic_core_only }}
         run: |
           python3 -B scripts/objc3c_toolchain/linux_host.py --expect-host "$OBJC3C_REQUESTED_HOST" --field host
+          if [[ "$INSTALLED_PRODUCT_ONLY" == true && "$CORE_DIAGNOSIS" == true ]]; then
+            echo 'Choose either installed SDK qualification or core diagnosis.' >&2
+            exit 1
+          fi
           periodic=()
           if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             periodic=(--periodic-sha "$GITHUB_SHA")
           fi
           python3 -B -m scripts.objc3c_assurance plan --plan out/native-assurance/plan.json "${periodic[@]}"
+          python3 -B - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          from scripts.objc3c_assurance.release_matrix import product_groups
+          groups = product_groups(installed_only=os.environ['INSTALLED_PRODUCT_ONLY'] == 'true')
+          print('product_consumers=' + json.dumps([{'group': group, 'swift': group == 'swift'} for group in groups]))
+          PY
       - name: Preserve source classification
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -287,7 +306,7 @@ jobs:
   diagnostic-native:
     name: Diagnose Linux compiler core
     needs: plan
-    if: needs.plan.outputs.native == 'true' && inputs.diagnostic_core_only && inputs.diagnostic_transport_run == '' && inputs.diagnostic_coverage_run == ''
+    if: needs.plan.outputs.native == 'true' && inputs.diagnostic_core_only && !inputs.installed_product_only && inputs.diagnostic_transport_run == '' && inputs.diagnostic_coverage_run == ''
     runs-on: ${{ inputs.linux_host == 'linux-aarch64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     container:
       image: debian:13
@@ -415,19 +434,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        include:
-          - group: foundation
-            swift: false
-          - group: runtime
-            swift: false
-          - group: frontend
-            swift: false
-          - group: installed-sanitizers
-            swift: false
-          - group: swift
-            swift: true
-          - group: semantic
-            swift: false
+        include: ${{ fromJSON(needs.plan.outputs.product-consumers) }}
     runs-on: ${{ inputs.linux_host == 'linux-aarch64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     container:
       image: debian:13
@@ -462,6 +469,7 @@ jobs:
           output: out/native-assurance/startup/${{ matrix.group }}
           include_swift: ${{ matrix.swift }}
       - name: Install the exact producer archive
+        id: product-install
         shell: bash
         run: |
           mapfile -d '' archives < <(find /release -name '*.tar.zst' -type f -print0)
@@ -496,11 +504,28 @@ jobs:
             out/release-matrix/evidence/
           if-no-files-found: error
           retention-days: 7
+      - name: Run native package owners from the installed archive
+        id: installed-owner-run
+        if: inputs.installed_product_only && !cancelled() && steps.product-install.outcome == 'success'
+        shell: bash
+        run: |
+          source /opt/objc3c-host/activate.sh
+          python3 -B -m scripts.objc3c_assurance.installed_product --revision "$GITHUB_SHA" \
+            --output out/installed-owners run --sdk /opt/objc3c-product/current \
+            --release /producer/product-producer/package/release.json
+      - name: Preserve installed owner evidence
+        if: always() && steps.installed-owner-run.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installed-owners-${{ github.sha }}-${{ inputs.linux_host || 'linux-x86_64' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/installed-owners/
+          if-no-files-found: error
+          retention-days: 7
 
   asan-foundation-producer:
     name: Build exact sanitizer compiler producer
     if: >-
-      !inputs.diagnostic_core_only && inputs.diagnostic_transport_run == '' &&
+      !inputs.installed_product_only && !inputs.diagnostic_core_only && inputs.diagnostic_transport_run == '' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ${{ inputs.linux_host == 'linux-aarch64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     container:
@@ -690,7 +715,7 @@ jobs:
   independent-native:
     name: Execute independent native owner (frontend-fuzz)
     if: >-
-      !inputs.diagnostic_core_only && inputs.diagnostic_transport_run == '' &&
+      !inputs.installed_product_only && !inputs.diagnostic_core_only && inputs.diagnostic_transport_run == '' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ${{ inputs.linux_host == 'linux-aarch64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     container:
@@ -753,7 +778,7 @@ jobs:
   coverage-producer:
     name: Build exact source-coverage compiler producer
     if: >-
-      !inputs.diagnostic_core_only && inputs.diagnostic_transport_run == '' &&
+      !inputs.installed_product_only && !inputs.diagnostic_core_only && inputs.diagnostic_transport_run == '' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ${{ inputs.linux_host == 'linux-aarch64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     container:
@@ -987,9 +1012,55 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  installed-product-gate:
+    name: Require exact installed SDK owner evidence
+    if: "!cancelled() && inputs.installed_product_only"
+    needs: [plan, product-producer, product-consumers]
+    runs-on: ${{ inputs.linux_host == 'linux-aarch64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
+    steps:
+      - name: Require the producer and installed archive consumers
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          PRODUCER_RESULT: ${{ needs.product-producer.result }}
+          CONSUMERS_RESULT: ${{ needs.product-consumers.result }}
+        shell: bash
+        run: |
+          printf 'Plan %s, producer %s, consumers %s\n' "$PLAN_RESULT" "$PRODUCER_RESULT" "$CONSUMERS_RESULT"
+          [[ "$PLAN_RESULT" == success && "$PRODUCER_RESULT" == success && "$CONSUMERS_RESULT" == success ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-plan-${{ github.sha }}-${{ inputs.linux_host || 'linux-x86_64' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/installed-product/plan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-partial-${{ github.sha }}-${{ inputs.linux_host || 'linux-x86_64' }}-${{ github.run_id }}-${{ github.run_attempt }}-*
+          merge-multiple: true
+          path: out/installed-product/partials
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installed-owners-${{ github.sha }}-${{ inputs.linux_host || 'linux-x86_64' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/installed-product/owners
+      - name: Reconcile exact revision, archive identity and native owner results
+        shell: bash
+        run: |
+          python3 -B scripts/objc3c_toolchain/linux_host.py --expect-host "$OBJC3C_REQUESTED_HOST" --field host
+          python3 -B -m scripts.objc3c_assurance.installed_product --revision "$GITHUB_SHA" \
+            --output out/installed-product/result.json verify --plan out/installed-product/plan/plan.json \
+            --partials out/installed-product/partials --owners out/installed-product/owners
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installed-product-${{ github.sha }}-${{ inputs.linux_host || 'linux-x86_64' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/installed-product/result.json
+          if-no-files-found: error
+          retention-days: 7
+
   gate:
     name: Extended Linux native assurance gate
-    if: "!cancelled() && !inputs.diagnostic_core_only"
+    if: "!cancelled() && !inputs.diagnostic_core_only && !inputs.installed_product_only"
     needs:
       [
         plan,

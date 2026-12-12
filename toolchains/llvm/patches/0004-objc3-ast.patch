@@ -20710,10 +20710,9 @@ index 000000000..1e0226ed1
 +#endif
 diff --git a/clang/include/clang/AST/ObjC3KeyPath.h b/clang/include/clang/AST/ObjC3KeyPath.h
 new file mode 100644
-index 000000000..3fc167c7e
 --- /dev/null
 +++ b/clang/include/clang/AST/ObjC3KeyPath.h
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,305 @@
 +//===--- ObjC3KeyPath.h - Native key-path record identity ---------*- C++ -*-===//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 +// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -20725,6 +20724,7 @@ index 000000000..3fc167c7e
 +#include "clang/AST/DeclObjC.h"
 +#include "clang/AST/Expr.h"
 +#include "clang/AST/ExprCXX.h"
++#include "clang/AST/ExprObjC.h"
 +#include <iterator>
 +
 +namespace clang {
@@ -20901,6 +20901,34 @@ index 000000000..3fc167c7e
 +  return Expression && getObjC3KeyPathApplication(
 +      dyn_cast<CallExpr>(Expression->getSyntacticForm()->IgnoreParenImpCasts()),
 +      Info);
++}
++
++/// Locate the written typed key-path subscript inside a read or mutation.
++inline const ObjCSubscriptRefExpr *getObjC3KeyPathSubscript(const Expr *Syntax) {
++  const Expr *Base = Syntax->IgnoreParenImpCasts();
++  if (const auto *Assignment = dyn_cast<BinaryOperator>(Base);
++      Assignment && Assignment->isAssignmentOp())
++    Base = Assignment->getLHS()->IgnoreParenImpCasts();
++  if (const auto *Increment = dyn_cast<UnaryOperator>(Base);
++      Increment && Increment->isIncrementDecrementOp())
++    Base = Increment->getSubExpr()->IgnoreParenImpCasts();
++  const auto *Subscript = dyn_cast<ObjCSubscriptRefExpr>(Base);
++  ObjC3KeyPathInfo Info;
++  return Subscript && getObjC3KeyPathInfo(Subscript->getKeyExpr()->getType(), Info)
++             ? Subscript : nullptr;
++}
++
++/// Checked pseudo-objects print and transform through their written form.
++inline const ObjC3TryExpr *
++getObjC3CheckedKeyPathSyntax(const PseudoObjectExpr *Expression) {
++  const auto *Checked = dyn_cast<ObjC3TryExpr>(Expression->getSyntacticForm());
++  if (!Checked)
++    return nullptr;
++  const Expr *Operand = Checked->getOperand()->IgnoreParenImpCasts();
++  ObjC3KeyPathApplicationInfo Application;
++  return getObjC3KeyPathApplication(dyn_cast<CallExpr>(Operand), Application) ||
++                 getObjC3KeyPathSubscript(Operand)
++             ? Checked : nullptr;
 +}
 +
 +/// Recognize the semantic member selections used by application/narrowing.

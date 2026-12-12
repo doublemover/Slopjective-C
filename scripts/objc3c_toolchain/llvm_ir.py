@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import time
 
 from .binary_packages import digest, installed_shared_library, write_json
@@ -102,6 +103,28 @@ def pipeline_options(optimization: str, ownership: str) -> list[str]:
     return result
 
 
+def split_unit_stages(tools: dict, unit: Path, target: str, optimization: str, ownership: str):
+    raw, baseline, optimized = (unit / name for name in ('frontend.ll', 'baseline.bc', 'optimized.bc'))
+    base_text, opt_text, obj = (unit / name for name in ('baseline.ll', 'optimized.ll', 'split.o'))
+    level = 'O2' if optimization == 'Os' else optimization
+    return [
+        ('input-verifier', [tools['opt'], '-passes=verify', raw, '-o', baseline], [baseline], 'input-verifier'),
+        ('baseline-dis', [tools['llvm-dis'], baseline, '-o', base_text], [base_text], 'infrastructure'),
+        ('optimizer', [tools['opt'], *pipeline_options(optimization, ownership), baseline, '-o', optimized],
+         [optimized], 'pass-verifier'),
+        ('optimized-dis', [tools['llvm-dis'], optimized, '-o', opt_text], [opt_text], 'infrastructure'),
+        ('backend', [tools['llc'], '-verify-machineinstrs', '-'+level, '-mtriple='+target,
+                     '-relocation-model=pic', '-filetype=obj', optimized, '-o', obj], [obj], 'backend-verifier')]
+
+
+def link_arguments(tools: dict, target: str, inputs: list[Path], runtime: Path, objc_runtime: Path, binary: Path):
+    return [tools['clang++'], '--no-default-config', '--target='+target, '--ld-path='+str(tools['ld.lld']),
+            '-B'+str(tools['clang++'].parent), *inputs, runtime, '-Wl,--no-as-needed', objc_runtime,
+            '-Wl,--as-needed', '-pthread', '-Wl,-rpath,'+str(objc_runtime.parent),
+            '-Wl,-z,dead-reloc-in-nonalloc=.debug_addr=0xffffffffffffffff',
+            '-Wl,-z,dead-reloc-in-nonalloc=.debug_info=0xffffffffffffffff', '-o', binary]
+
+
 def link_thinlto(name: str, link: list, binary: Path, inputs: list[Path], tools: dict, run) -> dict[str, Path]:
     checks = thinlto_checks(binary, inputs)
     artifacts = {'index': thinlto_index(binary), **checks}
@@ -172,8 +195,9 @@ def qualify(repo: Path, output: Path, *, runtime: Path, objc_runtime: Path,
     stage = Path(plan['paths']['stage'])
     document = corpus(repo)
     target = document['target']
+    revision = subprocess.check_output(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip()
     report = {'schema': 'objc3c.llvm-ir-qualification.v1', 'status': 'running',
-        'subject': 'real-native-frontend-ir', 'target': target,
+        'subject': 'real-native-frontend-ir', 'target': target, 'revision': revision,
         'started_seconds': time.time(), 'cases': [], 'expected_cases': [],
         'boundaries': ['Verification establishes well-formedness, not semantic equivalence.',
                        'Split opt/llc is additional to the production driver and actual ThinLTO.',
@@ -199,8 +223,12 @@ def qualify(repo: Path, output: Path, *, runtime: Path, objc_runtime: Path,
     report['permitted_environment'] = environment
     try:
         tool_receipt, tools, _ = qualify_tools(repo, run=run, receipt=tools_receipt)
-        write_json(output / 'tools.json', tool_receipt)
+        tools_path = output / 'tools.json'
+        write_json(tools_path, tool_receipt)
         report['tool_identity'] = tool_receipt['identity']
+        symbolizer = Path(environment['LLVM_SYMBOLIZER_PATH'])
+        report['split_replay'] = {'tool_receipt_sha256': digest(tools_path),
+                                  'symbolizer': {'path': str(symbolizer), 'sha256': digest(symbolizer)}}
         report['controls'] = capability_controls(repo, output, tools, run)
         # Imported source runs inside the already qualified embedding facade.
         libraries = [installed_shared_library(stage / 'lib', name)
@@ -217,10 +245,12 @@ def qualify(repo: Path, output: Path, *, runtime: Path, objc_runtime: Path,
                 work.mkdir()
                 sources = work / 'sources'
                 sources.mkdir()
-                for path in folder.iterdir():
+                source_artifacts = {}
+                for path in sorted(folder.iterdir()):
                     if path.is_file() and path.suffix in ('.m', '.mm', '.cpp', '.h', '.hpp'):
-                        shutil.copyfile(path, sources / path.name)
-                        report['inputs'][str(path.resolve())] = digest(path)
+                        copied = sources / path.name
+                        shutil.copyfile(path, copied)
+                        report['inputs'][str(path.resolve())] = source_artifacts[str(copied.relative_to(output))] = digest(copied)
                 (work / 'include/objc3c').mkdir(parents=True)
                 (work / 'include/objc3c/runtime').symlink_to(headers, target_is_directory=True)
                 for tree in (stage / 'include', repo / 'stdlib/include', objc_runtime.parent.parent / 'include'):
@@ -259,7 +289,7 @@ def qualify(repo: Path, output: Path, *, runtime: Path, objc_runtime: Path,
                     interface_extra = ['--source-imports', '--module-search-path', work, '--import-module',
                         case['module'], module['semantic_fingerprint'], case['package']]
                 row = {'name': name, 'status': 'running', 'configuration': case,
-                       'units': [], 'expected_units': case['sources'], 'executions': []}
+                       'units': [], 'expected_units': case['sources'], 'executions': [], 'source_artifacts': source_artifacts}
                 report['cases'].append(row)
                 objects = {'production': [], 'split': [], 'thinlto': []}
                 for index, source_name in enumerate(case['sources']):
@@ -281,23 +311,14 @@ def qualify(repo: Path, output: Path, *, runtime: Path, objc_runtime: Path,
                     # actual command, so reproductions keep target/codegen flags.
                     if not imported:
                         run(unit_name+'-cc1', [tools['clang'], *flags, *extra, '-###', '-c', source])
-                    raw, baseline, base_text = unit / 'frontend.ll', unit / 'baseline.bc', unit / 'baseline.ll'
+                    raw = unit / 'frontend.ll'
                     compile_to('frontend-ir', raw, 'ir', ['-Xclang', '-disable-llvm-passes'])
                     facts = module_facts(raw.read_text(), target, require_optimizable=optimization != 'O0')
                     if optimization == 'Os' and 'optsize' not in raw.read_text():
                         raise StageFailure(unit_name, 'infrastructure', 'size canary lost frontend optsize policy')
-                    run(unit_name+'-input-verifier', [tools['opt'], '-passes=verify', raw, '-o', baseline],
-                        outputs=[baseline], stage='input-verifier')
-                    run(unit_name+'-baseline-dis', [tools['llvm-dis'], baseline, '-o', base_text], outputs=[base_text])
-                    optimized, opt_text = unit / 'optimized.bc', unit / 'optimized.ll'
-                    run(unit_name+'-optimizer', [tools['opt'], *pipeline_options(optimization, case['ownership']),
-                        baseline, '-o', optimized], outputs=[optimized], stage='pass-verifier')
-                    run(unit_name+'-optimized-dis', [tools['llvm-dis'], optimized, '-o', opt_text], outputs=[opt_text])
+                    for step, argv, outputs, kind in split_unit_stages(tools, unit, target, optimization, case['ownership']):
+                        run(unit_name+'-'+step, argv, outputs=outputs, stage=kind)
                     split = unit / 'split.o'
-                    backend_level = 'O2' if optimization == 'Os' else optimization
-                    run(unit_name+'-backend', [tools['llc'], '-verify-machineinstrs', '-'+backend_level,
-                        '-mtriple='+target, '-relocation-model=pic', '-filetype=obj', optimized, '-o', split],
-                        outputs=[split], stage='backend-verifier')
                     production_ir, production = unit / 'production.ll', unit / 'production.o'
                     compile_to('production-ir', production_ir, 'ir')
                     run(unit_name+'-production-verifier', [tools['opt'], '-passes=verify', '-disable-output', production_ir],
@@ -313,19 +334,15 @@ def qualify(repo: Path, output: Path, *, runtime: Path, objc_runtime: Path,
                             stage='input-verifier')
                         objects['thinlto'].append(bitcode)
                     row['units'].append({'source': source_name, 'facts': facts, 'status': 'PASS',
-                        'instructions_changed': instruction_body(base_text.read_text()) != instruction_body(opt_text.read_text()),
+                        'instructions_changed': instruction_body((unit / 'baseline.ll').read_text()) !=
+                                                instruction_body((unit / 'optimized.ll').read_text()),
                         'artifacts': {str(path.relative_to(output)): digest(path) for path in unit.iterdir() if path.is_file()}})
                     executor.save()
                 for route, inputs in objects.items():
                     if not inputs:
                         continue
                     binary = work / (route+'.bin')
-                    link = [tools['clang++'], '--no-default-config', '--target='+target,
-                        '--ld-path='+str(tools['ld.lld']),
-                        '-B'+str(stage / 'bin'), *inputs, runtime, '-Wl,--no-as-needed', objc_runtime,
-                        '-Wl,--as-needed', '-pthread', '-Wl,-rpath,'+str(objc_runtime.parent),
-                        '-Wl,-z,dead-reloc-in-nonalloc=.debug_addr=0xffffffffffffffff',
-                        '-Wl,-z,dead-reloc-in-nonalloc=.debug_info=0xffffffffffffffff', '-o', binary]
+                    link = link_arguments(tools, target, inputs, runtime, objc_runtime, binary)
                     if route == 'thinlto':
                         saved = link_thinlto(name, link, binary, inputs, tools, run)
                         row['thinlto_artifacts'] = {label: {'path': str(path.relative_to(output)), 'sha256': digest(path)}
@@ -362,6 +379,15 @@ def qualify(repo: Path, output: Path, *, runtime: Path, objc_runtime: Path,
         for name, tool in tool_receipt['tools'].items():
             if digest(Path(tool['path'])) != tool['sha256']:
                 raise StageFailure('immutable-tools', 'infrastructure', 'qualification tool changed: '+name)
+        for row in report['cases']:
+            for relative, signature in row['source_artifacts'].items():
+                if digest(output / relative) != signature:
+                    raise StageFailure('immutable-sources', 'infrastructure', 'retained qualification source changed: '+relative)
+        if (digest(tools_path) != report['split_replay']['tool_receipt_sha256'] or
+                digest(symbolizer) != report['split_replay']['symbolizer']['sha256']):
+            raise StageFailure('immutable-tools', 'infrastructure', 'qualification tool receipt or symbolizer changed')
+        if subprocess.check_output(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip() != revision:
+            raise StageFailure('immutable-source', 'infrastructure', 'qualification checkout revision changed')
         verify_receipt(tool_receipt, plan=plan, tools=tools, repo=repo)
         report.update(status='PASS', changed_O2_cases=changed,
                       executed_cases=len(report['cases']),

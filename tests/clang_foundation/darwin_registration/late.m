@@ -1,5 +1,22 @@
 #include "late_api.h"
 
+@protocol DarwinLateReadable
+- (int)storedValue;
+@end
+
+@protocol DarwinLateDecorated <DarwinLateReadable>
++ (int)categoryClassAnswer;
+- (int)categoryValue;
+@end
+
+@interface DarwinRegistrationLateParent (InstalledExtension) <DarwinLateDecorated>
+@end
+
+@implementation DarwinRegistrationLateParent (InstalledExtension)
++ (int)categoryClassAnswer { return 71; }
+- (int)categoryValue { return [self storedValue] + 100; }
+@end
+
 @interface DarwinRegistrationLate : DarwinRegistrationLateParent
 + (int)answer;
 - (int)answer;
@@ -29,4 +46,8 @@ int darwin_registration_late_instance_answer(void) {
   int answer = [instance answer];
   objc3_darwin_deallocate_v1(instance);
   return answer;
+}
+
+const objc3_darwin_protocol *darwin_registration_late_protocol(void) {
+  return (const objc3_darwin_protocol *)@protocol(DarwinLateReadable);
 }

@@ -139,6 +139,30 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str,
                 'relocated': True, 'reexported': True, 'rejections': rejected}
 
 
+def check_consumer_abi(sdk: Path, build: Path, app_node: dict, module: dict, log: Path) -> None:
+    # The CLI lock supplies name, fingerprint and package. The compiler fills
+    # its profile from the invocation, so changing wchar_t fails exact lookup
+    # (O3IFC134) before the separate full-identity compatibility check (O3IFC135).
+    argv = list(app_node['argv'])
+    lock = argv.index('--import-module') + 1
+    if argv[lock:lock + 3] != [module['canonical_name'], module['semantic_fingerprint'], module['package_identity']]:
+        raise ValueError('consumer ABI probe requires the verified provider lock')
+    argv.insert(argv.index('--'), '--diagnostics-json')
+    rejected = subprocess.run([*argv, '-fshort-wchar'], cwd=build, env=environment(sdk),
+                              capture_output=True, text=True, errors='replace')
+    transcript = rejected.stdout + rejected.stderr
+    log.write_text(transcript)
+    require_diagnostic_exit(rejected.returncode, transcript, 'O3IFC134')
+    report = json.loads(rejected.stdout)
+    if (report.get('contract_id') != 'objc3c.native-diagnostics.v1' or report.get('success') is not False or
+            not any(row.get('stage') == 'import' and row.get('code') == 'O3IFC134' and
+                    row.get('subject') == module['canonical_name'] for row in report.get('interface_diagnostics', []))):
+        raise ValueError('consumer ABI rejection did not diagnose the selected module lock')
+    app_object = build / 'application/module.o'
+    if packages.digest(app_object) != app_node['outputs'][str(app_object)]:
+        raise ValueError('consumer ABI rejection replaced a previously verified object')
+
+
 def qualify_cxx_projection(sdk: Path, output: Path, standard: str, ownership: str) -> dict:
     label = f'cxx-abi-{standard}-{ownership}'
     with tempfile.TemporaryDirectory(prefix="objc3 C ABI 'projection ") as temporary:
@@ -177,16 +201,8 @@ def qualify_cxx_projection(sdk: Path, output: Path, standard: str, ownership: st
         inventory = packages.verify_package(Path(installed['package']), identity)
         if inventory['packages'][0]['provider_language'] != 'c++':
             raise ValueError('the C++ producer mode did not survive immutable publication')
-        app_node = initial['nodes']['@application']
-        wrong_abi = [*app_node['argv'], '-fshort-wchar']
-        rejected = subprocess.run(wrong_abi, cwd=build, env=environment(sdk),
-                                  capture_output=True, text=True, errors='replace')
-        abi_log = rejected.stdout + rejected.stderr
-        (output / (label + '-different-abi.log')).write_text(abi_log)
-        require_diagnostic_exit(rejected.returncode, abi_log, 'profile differs from the consumer')
-        app_object = build / 'application/module.o'
-        if packages.digest(app_object) != app_node['outputs'][str(app_object)]:
-            raise ValueError('consumer ABI rejection replaced a previously verified object')
+        check_consumer_abi(sdk, build, initial['nodes']['@application'], sidecar['module'],
+                           output / (label + '-different-abi.log'))
 
         rejection_cases = (
             ('reference', 'extern "C" int next(const int &value) { return value + 1; }',
@@ -222,7 +238,7 @@ def qualify_cxx_projection(sdk: Path, output: Path, standard: str, ownership: st
                 'inline_rejected': True, 'different_abi_rejected': True}
 
 
-def qualify(sdk: Path, output: Path, jobs: int = 1) -> dict:
+def qualify(sdk: Path, output: Path, jobs: int = 1, *, cxx_abi_only: bool = False) -> dict:
     sdk, output = sdk.resolve(strict=True), output.resolve()
     packages.disjoint(output, sdk)
     if jobs not in range(1, 5):
@@ -230,7 +246,7 @@ def qualify(sdk: Path, output: Path, jobs: int = 1) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     receipt = output / 'qualification.json'
     receipt.unlink(missing_ok=True)
-    modes = [('objective-c', 'c17'), ('objective-c++', 'c++20'), ('objective-c++', 'c++23')]
+    modes = [] if cxx_abi_only else [('objective-c', 'c17'), ('objective-c++', 'c++20'), ('objective-c++', 'c++23')]
     configurations = [(language, standard, ownership, opt) for language, standard in modes
                       for ownership in ('arc', 'mrc') for opt in ('O0', 'O2')]
     cross_modes = [(standard, ownership) for standard in ('c++20', 'c++23') for ownership in ('arc', 'mrc')]
@@ -256,6 +272,7 @@ def qualify(sdk: Path, output: Path, jobs: int = 1) -> dict:
         if fingerprints.setdefault(mode, current) != current:
             failures.append({'configuration': mode, 'error': 'projection identity changed with optimization'})
     report = {'schema': 'objc3c.ownership-projection-qualification.v1',
+              'scope': 'closed-c-abi' if cxx_abi_only else 'full',
               'status': 'FAIL' if failures else 'PASS', 'outside_checkout': True,
               'executions': sum(row['source_executions'] + row['binary_executions'] for row in cases),
               'source_executions': sum(row['source_executions'] for row in cases),
@@ -275,9 +292,10 @@ def main():
     parser.add_argument('--sdk-root', type=Path)
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--jobs', type=int, choices=range(1, 5), default=2)
+    parser.add_argument('--cxx-abi-only', action='store_true', help='Replay the complete closed C ABI matrix')
     args = parser.parse_args()
     sdk = args.sdk_root or Path(__file__).resolve().parents[3]
-    report = qualify(sdk, args.output_dir, args.jobs)
+    report = qualify(sdk, args.output_dir, args.jobs, cxx_abi_only=args.cxx_abi_only)
     print(json.dumps({'status': report['status'], 'ownership_projection_executions': report['executions'],
                       'ownership_projection_rejections': report['rejections']}))
 

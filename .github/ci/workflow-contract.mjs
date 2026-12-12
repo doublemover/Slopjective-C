@@ -260,14 +260,18 @@ export function validateNativeGate(text) {
     );
   }
   const diagnosis = events.workflow_dispatch?.inputs?.diagnostic_core_only;
+  const installed = events.workflow_dispatch?.inputs?.installed_product_only;
   if (
     diagnosis?.type !== "boolean" ||
     diagnosis.default !== false ||
+    installed?.type !== "boolean" ||
+    installed.default !== false ||
     events.workflow_call?.inputs?.diagnostic_core_only ||
+    events.workflow_call?.inputs?.installed_product_only ||
     workflow["run-name"] !==
-      "${{ inputs.diagnostic_core_only && 'Linux core diagnosis (partial surface)' || 'Extended Linux native assurance' }}"
+      "${{ inputs.installed_product_only && 'Linux installed SDK owner qualification' || inputs.diagnostic_core_only && 'Linux core diagnosis (partial surface)' || 'Extended Linux native assurance' }}"
   )
-    throw new Error("Core diagnosis must be explicit, partial, and unavailable to release callers");
+    throw new Error("Focused native modes must be explicit and unavailable to release callers");
 
   const jobs = workflow.jobs ?? {};
   const gate = jobs.gate;
@@ -287,7 +291,7 @@ export function validateNativeGate(text) {
   ];
   if (
     gate?.name !== "Extended Linux native assurance gate" ||
-    gate.if !== "!cancelled() && !inputs.diagnostic_core_only" ||
+    gate.if !== "!cancelled() && !inputs.diagnostic_core_only && !inputs.installed_product_only" ||
     JSON.stringify(gate.needs?.toSorted()) !== JSON.stringify(requiredGateNeeds) ||
     gate["continue-on-error"]
   )
@@ -302,6 +306,33 @@ export function validateNativeGate(text) {
   const coverageProducer = jobs["coverage-producer"];
   const coveragePartitions = jobs["coverage-partitions"];
   const coverageAggregate = jobs["coverage-aggregate"];
+  const installedGate = jobs["installed-product-gate"];
+  const installedOutcomes = installedGate?.steps?.find((step) => step.env?.PRODUCER_RESULT);
+  const installedVerify = installedGate?.steps?.find((step) =>
+    step.run?.includes("scripts.objc3c_assurance.installed_product"));
+  const installedRun = consumers?.steps?.find((step) => step.id === "installed-owner-run");
+  const installedUpload = consumers?.steps?.find((step) => step.name === "Preserve installed owner evidence");
+  const planStep = jobs.plan?.steps?.find((step) => step.id === "plan");
+  if (
+    installedGate?.if !== "!cancelled() && inputs.installed_product_only" ||
+    JSON.stringify(installedGate.needs?.toSorted()) !==
+      JSON.stringify(["plan", "product-consumers", "product-producer"]) ||
+    installedOutcomes?.env?.PLAN_RESULT !== "${{ needs.plan.result }}" ||
+    installedOutcomes?.env?.PRODUCER_RESULT !== "${{ needs.product-producer.result }}" ||
+    installedOutcomes?.env?.CONSUMERS_RESULT !== "${{ needs.product-consumers.result }}" ||
+    !installedOutcomes.run?.includes('[[ "$PLAN_RESULT" == success && "$PRODUCER_RESULT" == success && "$CONSUMERS_RESULT" == success ]]') ||
+    !installedVerify?.run?.includes('--revision "$GITHUB_SHA"') ||
+    !installedVerify.run.includes("verify --plan out/installed-product/plan/plan.json") ||
+    installedRun?.if !== "inputs.installed_product_only && !cancelled() && steps.product-install.outcome == 'success'" ||
+    !installedRun.run?.includes("--sdk /opt/objc3c-product/current") ||
+    !installedRun.run.includes("--release /producer/product-producer/package/release.json") ||
+    installedUpload?.if !== "always() && steps.installed-owner-run.outcome != 'skipped'" ||
+    !installedUpload.with?.name?.startsWith("installed-owners-${{ github.sha }}-") ||
+    jobs.plan?.outputs?.["product-consumers"] !== "${{ steps.plan.outputs.product_consumers }}" ||
+    planStep?.env?.INSTALLED_PRODUCT_ONLY !== "${{ inputs.installed_product_only }}" ||
+    !planStep.run?.includes("product_groups(installed_only=")
+  )
+    throw new Error("Installed SDK qualification must reconcile exact producer and independent owner evidence");
   const retainedAggregate = (jobs["diagnostic-coverage-aggregate"]?.steps ?? []).find((step) =>
     step.run?.includes("scripts.objc3c_assurance.coverage_matrix aggregate"),
   );
@@ -333,7 +364,8 @@ export function validateNativeGate(text) {
     const selection = (job?.steps ?? []).find((step) =>
       step.run?.includes("scripts.objc3c_assurance plan"),
     );
-    if (job?.needs || job?.if !== fullOwnerCondition || selection?.if ||
+    const condition = job === producer ? fullOwnerCondition : "!inputs.installed_product_only && " + fullOwnerCondition;
+    if (job?.needs || job?.if !== condition || selection?.if ||
         !selection?.run.includes('--plan out/native-assurance/selection/plan.json --periodic-sha "$GITHUB_SHA"') ||
         !selection.run.includes('--expect-host "$OBJC3C_REQUESTED_HOST"') ||
         !selection.run.includes('git config --global --add safe.directory "$GITHUB_WORKSPACE"'))
@@ -341,7 +373,7 @@ export function validateNativeGate(text) {
   }
   if (
     diagnostic?.if !==
-      "needs.plan.outputs.native == 'true' && inputs.diagnostic_core_only && inputs.diagnostic_transport_run == '' && inputs.diagnostic_coverage_run == ''" ||
+      "needs.plan.outputs.native == 'true' && inputs.diagnostic_core_only && !inputs.installed_product_only && inputs.diagnostic_transport_run == '' && inputs.diagnostic_coverage_run == ''" ||
     events.workflow_dispatch.inputs.diagnostic_transport_run?.default !== "" ||
     events.workflow_dispatch.inputs.diagnostic_transport_artifact?.default !== "" ||
     transport?.if !== "inputs.diagnostic_core_only && inputs.diagnostic_transport_run != ''" ||
@@ -353,7 +385,6 @@ export function validateNativeGate(text) {
       "Artifact transport must be explicit, separate from compiler execution and use the hosted deadline",
     );
 
-  const productGroups = (consumers?.strategy?.matrix?.include ?? []).map((entry) => entry.group);
   const instrumentedGroups = instrumentedConsumers?.strategy?.matrix?.group ?? [];
   const consumerRun = (consumers?.steps ?? []).find((step) =>
     step.run?.includes("scripts.objc3c_assurance.release_matrix run"),
@@ -372,15 +403,7 @@ export function validateNativeGate(text) {
   );
   if (
     consumers?.strategy?.["fail-fast"] !== true ||
-    JSON.stringify(productGroups) !==
-      JSON.stringify([
-        "foundation",
-        "runtime",
-        "frontend",
-        "installed-sanitizers",
-        "swift",
-        "semantic",
-      ]) ||
+    consumers?.strategy?.matrix?.include !== "${{ fromJSON(needs.plan.outputs.product-consumers) }}" ||
     JSON.stringify(consumers.needs?.toSorted()) !== JSON.stringify(["plan", "product-producer"]) ||
     !consumers.if?.includes("needs.product-producer.result == 'success'") ||
     consumers.env?.RELEASE_GROUP !== "${{ matrix.group }}" ||
@@ -526,6 +549,7 @@ export function validateNativeGate(text) {
     "coverage-partitions",
     "coverage-aggregate",
     "archive-install",
+    "installed-product-gate",
     "gate",
   ]) {
     const job = jobs[id];
@@ -588,6 +612,7 @@ export function validateNativeRelease(nativeText, releaseText, workflows = {}) {
     native.on.workflow_call.inputs?.archive_install?.type !== "boolean" ||
     native.on.workflow_call.inputs.archive_install.default !== false ||
     Object.hasOwn(call.with ?? {}, "diagnostic_core_only") ||
+    Object.hasOwn(call.with ?? {}, "installed_product_only") ||
     call["continue-on-error"] ||
     releaseGate?.needs !== "build" ||
     releaseGate.if !== "!cancelled()" ||

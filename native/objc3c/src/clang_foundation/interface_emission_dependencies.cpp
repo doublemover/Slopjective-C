@@ -950,8 +950,11 @@ class TypeDependencyVisitor final
         if (!TraverseStmt(const_cast<clang::Expr *>(argument))) return false;
       return true;
     }
-    if (auto *syntax = CheckedKeyPathApplicationSyntax(expression))
-      return TraverseStmt(syntax);
+    if (const auto *checked = clang::getObjC3CheckedKeyPathSyntax(expression)) {
+      UsesTypedKeyPaths = true;
+      UsesKeyPathSubscripts |= clang::getObjC3KeyPathSubscript(checked->getOperand()) != nullptr;
+      return TraverseStmt(const_cast<clang::ObjC3TryExpr *>(checked));
+    }
     if (auto *syntax=KeyPathSubscriptSyntax(expression)) {
       UsesKeyPathSubscripts = UsesTypedKeyPaths = true;
       return TraverseStmt(syntax);

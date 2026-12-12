@@ -66,6 +66,21 @@ bool HasImported(const CompileResult &result, const std::string &name) {
   return false;
 }
 
+void TestProviderReplayOmitsClientPCH() {
+  InterfaceImportTarget target;
+  const auto args = BuildInterfaceASTArguments(
+      {"-include-pch", "client with spaces.pch", "-Xclang", "-include-pch",
+       "-Xclang", "forwarded.pch", "-isystem", "owned headers", "-DABI_VERSION=42",
+       "-Xclang", "-fno-spell-checking"},
+      "objective-c++", "c++20", target);
+  // The driver renders joined macro definitions as separate arguments.
+  const std::vector<std::string> expected = {
+      "-fsyntax-only", "-x", "objective-c++", "-std=c++20",
+      "-isystem", "owned headers", "-D", "ABI_VERSION=42",
+      "-Xclang", "-fno-spell-checking"};
+  assert(args == expected);
+}
+
 void TestAArch64ReplayUsesEffectiveDriverTarget() {
   const auto root = fs::temp_directory_path() / "objc3-aarch64-interface-target";
   fs::create_directories(root);
@@ -1413,6 +1428,7 @@ void TestCompilerVarargsMembersAreReused() {
 
 int main() {
   test::IsolatedCases cases;
+  cases.Run("TestProviderReplayOmitsClientPCH", TestProviderReplayOmitsClientPCH);
   cases.Run("TestAdmissionDiagnosticsUseInvocationFileSystem", TestAdmissionDiagnosticsUseInvocationFileSystem);
   cases.Run("TestAArch64ReplayUsesEffectiveDriverTarget", TestAArch64ReplayUsesEffectiveDriverTarget);
   cases.Run("TestPreparedImportBudgets", TestPreparedImportBudgets);

@@ -204,6 +204,8 @@ def _verify_case(name: str, directory: Path, record: dict, seal: str) -> None:
         elif any((directory / ('run-' + mode + '.log')).read_bytes() != WITNESS_OUTPUT for mode in ('O0', 'O2')):
             raise ValueError('installed native PR application produced unexpected output')
     elif name == 'source-graph':
+        from scripts.objc3c_toolchain.qualify_source_graph import verify_locked_transports
+
         cases = [row['case'] for row in record['builds']]
         if (cases != ['cold', 'warm', 'leaf-body-preserved-mtime', 'private-header-preserved-mtime',
                       'damaged-object', 'damaged-interface', 'transitive-public-api'] or
@@ -217,6 +219,9 @@ def _verify_case(name: str, directory: Path, record: dict, seal: str) -> None:
                     raw['installation']['content_sha256'] != row['installation'] or
                     sorted(name for name, result in raw['nodes'].items() if result['reused']) != row['reused']):
                 raise ValueError('installed source graph PR evidence differs from the retained build')
+            if row['case'] == 'cold':
+                verify_locked_transports(directory / ('-'.join(MODE) + '-locked-transports'), seal=seal,
+                                         plan_sha256=raw['workspace_plan_sha256'])
     elif name == 'binary-packages':
         consumer = json.loads((directory / ('-'.join(MODE) + '-consumer.json')).read_bytes())
         registry = record.get('hosted_registry', {})

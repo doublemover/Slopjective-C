@@ -198,6 +198,9 @@ def test_archive_and_inspection_are_reproducible_and_need_no_sdk(bundle, tmp_pat
     inspected = json.loads(outputs[0])
     assert inspected['roots'] == ['fixture.Top']
     assert inspected['modules'] == manifest['packages']
+    selections = [('fixture.Top', 'top-v1'), ('fixture.Leaf', 'leaf-v1')]
+    assert packages.inspect(archive, identity, selections) == packages.inspect(directory, identity, selections[::-1])
+    assert packages.inspect(archive, identity, selections)['roots'] == ['fixture.Leaf', 'fixture.Top']
     with pytest.raises(ValueError, match='identity lock'):
         packages.inspect(archive, identity, [('fixture.Top', 'wrong-v1')])
 

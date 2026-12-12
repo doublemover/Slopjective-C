@@ -144,3 +144,19 @@ evidence pairs these queries with execution of deferred cleanup at `-O0` and
 The report checks both Objective-C and Objective-C++ with the same catalog.
 The advertised feature set excludes async and actors. Strict profiles and
 full Core conformance have separate acceptance criteria.
+
+The published SDK examples workflow runs the installed
+[language behavior witness](../../tests/clang_foundation/installed_sdk/preview-language.objc3)
+on both Linux architectures. It exercises both Optional arms, both Result
+arms, typed error identity and LIFO cleanup on normal and checked exits. Each
+architecture compiles, links and executes the same source as Objective-C C17
+and Objective-C++ C++20 at `-O0` and `-O2`. The terminal job binds all ten query
+modes and four behavior executions per architecture to the released archive,
+SDK seal, catalog and clean-install scopes. Download the
+`published-capability-review` artifact for the exact evidence to review.
+
+For a Core profile claim, the release reviewer also needs the Part 12 report,
+executed conformance buckets with their counts and traceability, and the
+runtime and ABI manifest validations for that release. Record the independent
+conformance, spec and release reviews in the same release evidence bundle.
+[Profile release evidence checklist](../../spec/conformance/profile_release_evidence_checklist.md)

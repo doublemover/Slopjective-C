@@ -49,6 +49,16 @@ def driver_command(prefix: Path, manifest: dict, sdk: Path, linker: Path, args: 
             manifest['compiler_runtime_flag'] != '-fobjc-runtime=gnustep-2.99' or
             not re.fullmatch(r'lib/clang/[1-9][0-9]*', resource)):
         raise ValueError('incompatible installed Objective-C 3 SDK')
+    # Native CMake adds the host architecture to compiler probes, compiles
+    # and links on Apple Silicon even with an empty CMAKE_OSX_ARCHITECTURES.
+    # CMake can also supply the SDK returned by xcrun for non-Apple Clang.
+    # Consume each matching pair once. The checks below reject any leftover
+    # duplicate, incomplete or conflicting selection.
+    for option, expected in (('-arch', 'arm64'), ('-isysroot', str(sdk))):
+        if option in args:
+            index = args.index(option)
+            if args[index + 1:index + 2] == [expected]:
+                args = args[:index] + args[index + 2:]
     fixed = ('-fobjc-runtime', '-fobjc-version', '-fnext-runtime', '-fgnu-runtime', '-target', '--target',
              '-arch', '-isysroot', '--sysroot', '-resource-dir', '--ld-path', '-fuse-ld', '-mmacosx-version-min')
     for arg in args:

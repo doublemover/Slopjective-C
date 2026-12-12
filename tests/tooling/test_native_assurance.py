@@ -20,6 +20,94 @@ from scripts.objc3c_assurance.runner import package_execution, retain_foundation
 REV = dict(head='a'*40, base='b'*40, tested='c'*40)
 
 
+def test_installed_only_dispatch_reuses_the_sdk_producer_and_selects_one_consumer():
+    from scripts.objc3c_assurance.release_matrix import GROUPS, product_groups
+
+    assert product_groups(installed_only=True) == ('swift',)
+    assert set(product_groups(installed_only=False)) == {
+        'foundation', 'runtime', 'frontend', 'installed-sanitizers', 'swift', 'semantic'}
+    assert GROUPS['product-producer'] == ('package', 'upstream')
+
+
+@pytest.mark.parametrize('defect', [None, 'c17-replay', 'c17-mode', 'cxx-source', 'swift-seal', 'wrong-product', 'wrong-sha'])
+def test_installed_product_verifier_binds_all_owner_results(tmp_path, monkeypatch, defect):
+    from scripts.objc3c_assurance import installed_product as owner
+
+    plan = select([], **REV, periodic=True)
+    monkeypatch.setattr(owner, 'from_checkout', lambda *args, **kwargs: plan)
+    monkeypatch.setattr(owner, 'aggregate', lambda *args, suite_ids, **kwargs: {'status': 'PASS', 'suites': suite_ids})
+    root = tmp_path / 'receipts'
+    owners = root / 'owners'
+    partials = root / 'partials'
+    seal = 'd' * 64
+    target = owner.native_target()
+    producer = {'status': 'PASS', 'host': owner.native_linux_host(), 'target': target, 'source_build_id': 'source-build',
+                'seal_sha256': seal, 'archive_sha256': 'e' * 64}
+    product = owner._product(producer)
+
+    def write(directory, name, value):
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
+
+    write(partials, 'product-producer/package/release.json', producer)
+    for name in ('product-producer', 'swift'):
+        identity = {**product, 'seal_sha256': 'f' * 64} if defect == 'wrong-product' and name == 'swift' else product
+        write(partials, f'{name}/result.json', {'release_matrix_group': name, 'product': identity})
+    write(partials, 'swift/swift-consumer/consumer/qualification.json', {
+        'source_build_id': product['source_build_id'], 'sdk_seal': 'f' * 64 if defect == 'swift-seal' else seal})
+
+    cases = []
+    for ownership in ('arc', 'mrc'):
+        for optimization in ('O0', 'O2'):
+            pch = {'status': 'PASS', **{name: 'f' * 64 for name in (
+                'pch_sha256', 'provider_object_sha256', 'consumer_object_sha256', 'executable_sha256')}}
+            pch['commands'] = [[], [], ['-include-pch', '-DC_FRAME_HEADER_REPLAY'], [], []]
+            cases.append({'language': 'objective-c', 'standard': 'c17', 'ownership': ownership,
+                'optimization': optimization, 'provider_source_removed': True, 'provider_compilations': 0,
+                'owned_pch': pch, 'package_sha256': 'a' * 64, 'consumer': {'status': 'PASS', 'sdk_seal': seal,
+                    'provider_compilations': 0, 'modules': ['fixture.CFrame'], 'package_content_sha256': 'a' * 64}})
+    write(owners, 'native-c17-frames/qualification.json', {'schema': 'objc3c.native-async-packages.v1',
+        'status': 'PASS', 'scope': 'owned-c17', 'sdk_seal': seal, 'target': target,
+        'owned_c17_pch_executions': 4, 'cases': cases})
+
+    projections = []
+    for standard in ('c++20', 'c++23'):
+        for ownership in ('arc', 'mrc'):
+            projections.append({'status': 'PASS', 'language': 'objective-c++', 'native_provider': 'c++',
+                'standard': standard, 'ownership': ownership, 'provider_compilations': 0,
+                'package_content_sha256': 'b' * 64, 'reference_rejected': True, 'inline_rejected': True,
+                'different_abi_rejected': True})
+            write(owners, f'closed-c-abi/cxx-abi-{standard}-{ownership}-consumer.json', {
+                'status': 'PASS', 'sdk_seal': seal, 'provider_compilations': 0, 'package_content_sha256': 'b' * 64})
+    projection = {'schema': 'objc3c.ownership-projection-qualification.v1',
+                  'status': 'PASS', 'scope': 'closed-c-abi', 'outside_checkout': True, 'cxx_projections': projections}
+    write(owners, 'closed-c-abi/qualification.json', projection)
+    write(owners, 'installed-owners.json', {'schema': owner.SCHEMA, 'status': 'PASS', 'product': product,
+        'revision': {**REV, 'tested': 'f' * 40} if defect == 'wrong-sha' else REV, 'plan_sha256': plan['sha256'],
+        'c17': owner._c17(owners, product), 'cxx': owner._cxx(owners, product), 'artifacts': owner._owner_artifacts(owners),
+        'commands': [{'name': name, 'exit_code': 0, 'timed_out': False} for name in owner.OWNERS]})
+
+    if defect in ('c17-replay', 'c17-mode'):
+        path = owners / 'native-c17-frames/qualification.json'
+        report = json.loads(path.read_text())
+        if defect == 'c17-replay':
+            report['cases'][0]['owned_pch']['commands'][2].remove('-include-pch')
+        else:
+            report['cases'].pop()
+        write(owners, 'native-c17-frames/qualification.json', report)
+    elif defect == 'cxx-source':
+        projections[0]['provider_compilations'] = 1
+        write(owners, 'closed-c-abi/qualification.json', projection)
+    if defect:
+        with pytest.raises(ValueError, match='C17 frame|closed C ABI|different .*SDK|exact-archive execution'):
+            owner.verify(tmp_path, plan, partials, owners, revision=REV['tested'])
+    else:
+        result = owner.verify(tmp_path, plan, partials, owners, revision=REV['tested'])
+        assert result['product'] == product and result['status'] == 'PASS'
+        assert set(result['groups']) == {'product-producer', 'swift'}
+
+
 def test_retained_foundation_keeps_producer_receipt_bytes_for_pr_analysis(tmp_path):
     producer = tmp_path / 'foundation-build-report.json'
     log = tmp_path / 'test-0.log'

@@ -7,25 +7,27 @@ import pytest
 from scripts.objc3c_toolchain import qualify_structured_sanitizers as qualification
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def product_boundary(monkeypatch):
     # These tests exercise owner-level failure propagation; the shared process
     # owner has separate real compiler/loader/runtime mutation controls.
+    process = SimpleNamespace(run=None)
     class Products:
         def __init__(self, *args, **kwargs): pass
         def record(self, gate, name, argv, rows, *, cwd, log):
             with log.open('w') as stream:
-                result = qualification.subprocess.run(list(map(str, argv)), cwd=cwd,
-                    env=gate.environment, stdout=stream, stderr=qualification.subprocess.STDOUT)
+                result = process.run(list(map(str, argv)), cwd=cwd,
+                    env=gate.environment, stdout=stream)
             rows.append({'name': name, 'exit_code': result.returncode, 'log': str(log),
                          'log_sha256': qualification.digest(log)})
             if result.returncode:
                 raise ValueError('instrumented structured runtime failed: '+name)
         def finalize(self): pytest.fail('a failed owner reached product promotion')
     monkeypatch.setattr(qualification, 'ProductCommands', Products)
+    return process
 
 
-def test_instrumented_runtime_failure_replaces_prior_success(tmp_path, monkeypatch):
+def test_instrumented_runtime_failure_replaces_prior_success(tmp_path, monkeypatch, product_boundary):
     compiler = tmp_path / 'compiler'
     resources = tmp_path / 'resources'
     compiler.mkdir()
@@ -53,7 +55,7 @@ def test_instrumented_runtime_failure_replaces_prior_success(tmp_path, monkeypat
         def __init__(self, *args, **kwargs): pass
         def ensure_controls(self, optimization): controls.append(optimization)
     monkeypatch.setattr(qualification, 'SanitizerQualification', Gate)
-    monkeypatch.setattr(qualification.subprocess, 'run', run)
+    product_boundary.run = run
     with pytest.raises(ValueError, match='address-undefined-O0-compile-0'):
         qualification.qualify(tmp_path, compiler, resources, output)
     report = json.loads(receipt.read_text())
@@ -71,7 +73,7 @@ def test_instrumented_runtime_failure_replaces_prior_success(tmp_path, monkeypat
     assert report['commands'][0]['log_sha256'] == qualification.digest(output / 'address-undefined-O0-compile-0.log')
 
 
-def test_detector_failure_prevents_project_compilation_and_replaces_pass(tmp_path, monkeypatch):
+def test_detector_failure_prevents_project_compilation_and_replaces_pass(tmp_path, monkeypatch, product_boundary):
     compiler, resources, output = (tmp_path / name for name in ('compiler', 'resources', 'output'))
     for path in (compiler, resources, output): path.mkdir()
     receipt = output / 'qualification.json'
@@ -87,14 +89,14 @@ def test_detector_failure_prevents_project_compilation_and_replaces_pass(tmp_pat
         def ensure_controls(self, optimization): raise ValueError('detector disabled')
     monkeypatch.setattr(qualification, 'SanitizerQualification', Gate)
     def forbidden(*args, **kwargs): pytest.fail('project compilation preceded detector qualification')
-    monkeypatch.setattr(qualification.subprocess, 'run', forbidden)
+    product_boundary.run = forbidden
     with pytest.raises(ValueError, match='detector disabled'):
         qualification.qualify(tmp_path, compiler, resources, output)
     report = json.loads(receipt.read_text())
     assert report['status'] == 'FAIL' and report['commands'] == []
 
 
-def test_wrong_loaded_native_dependency_prevents_runtime_execution(tmp_path, monkeypatch):
+def test_wrong_loaded_native_dependency_prevents_runtime_execution(tmp_path, monkeypatch, product_boundary):
     compiler, resources, output = (tmp_path / name for name in ('compiler', 'resources', 'output'))
     compiler.mkdir(); resources.mkdir()
     dependency = tmp_path / 'libobjc.so'; dependency.write_bytes(b'qualified dependency fixture')
@@ -121,7 +123,7 @@ def test_wrong_loaded_native_dependency_prevents_runtime_execution(tmp_path, mon
         assert loader == Gate.loader and libraries == [dependency]
         assert required == (dependency.resolve(),)
         raise ValueError('wrong loaded native runtime')
-    monkeypatch.setattr(qualification.subprocess, 'run', run)
+    product_boundary.run = run
     monkeypatch.setattr(qualification, 'loaded_graph', loaded)
     with pytest.raises(ValueError, match='wrong loaded native runtime'):
         qualification.qualify(tmp_path, compiler, resources, output)

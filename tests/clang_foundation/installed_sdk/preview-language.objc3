@@ -1,0 +1,64 @@
+#include <objc3/errors.h>
+#include <stdio.h>
+
+__attribute__((objc_root_class))
+@interface PreviewError <Error>
++ (id<Error>)token;
+@end
+
+@implementation PreviewError
++ (id<Error>)token { return (id<Error>)self; }
+@end
+
+static int cleanup_order;
+
+static Optional(int) select_value(int available) {
+  return available ? Some(int, 40) : None(int);
+}
+
+static Result(int, int) increment(int value) {
+  if (value == 40)
+    return Ok(int, int, value + 2);
+  return Err(int, int, 7);
+}
+
+static int value_for(int available, int valid) throws(id<Error>) {
+  defer { cleanup_order = cleanup_order * 10 + 1; }
+  {
+    defer { cleanup_order = cleanup_order * 10 + 2; }
+    match (select_value(available)) {
+    case .None: { return 0; }
+    case .Some(let value): {
+      match (increment(valid ? value : -1)) {
+      case .Ok(let answer): { return answer; }
+      case .Err(let code): {
+        if (code != 7)
+          return -1;
+        throwError([PreviewError token]);
+      }
+      }
+    }
+    }
+  }
+}
+
+int main(void) {
+  id<Error> expected = [PreviewError token];
+  int caught = 0;
+  handle {
+    if (tryValue(value_for(1, 1)) != 42 || cleanup_order != 21)
+      return 1;
+    cleanup_order = 0;
+    if (tryValue(value_for(0, 1)) != 0 || cleanup_order != 21)
+      return 2;
+    cleanup_order = 0;
+    (void)tryValue(value_for(1, 0));
+    return 3;
+  } catch (id<Error> error) {
+    caught = error == expected;
+  }
+  if (!caught || cleanup_order != 21)
+    return 4;
+  puts("Preview language behavior passed");
+  return 0;
+}

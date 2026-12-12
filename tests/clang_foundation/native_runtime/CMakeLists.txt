@@ -27,6 +27,11 @@ foreach(_case IN ITEMS root_class_arc_weak_blocks root_class_arc_consumed root_c
   add_test(NAME "${_case}" COMMAND "${_case}")
 endforeach()
 
+add_executable(class_initialization ../installed_sdk/class-initialization.m)
+target_compile_options(class_initialization PRIVATE -fobjc-arc)
+target_link_libraries(class_initialization PRIVATE objc3_native_adapter)
+add_test(NAME class_initialization COMMAND class_initialization)
+
 objc3c_install_native_runtime(TARGET objc3_native_adapter DESTINATION ".")
 
 add_executable(exception_adapter "${_fixtures}/exception_adapter.m" "${_fixtures}/exception_adapter.mm")
