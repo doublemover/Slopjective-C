@@ -106,6 +106,19 @@ the same contents. It shares immutable storage without copying payloads.
 Use `objc3_generic_array_retain` when both callers should observe the same
 mutations. Both operations create a release obligation.
 
+Use `objc3_generic_array_snapshot_range` for a subarray that survives edits
+to its source. A view from `objc3_generic_array_slice` instead becomes stale
+after an edit. `objc3_generic_array_concat` returns a new array, while
+`objc3_generic_array_append_array` extends the destination in place.
+
+To splice arrays, call `objc3_generic_array_replace_from(destination, start,
+removed, source, offset, count)`. All indices count elements. The operation
+reads both inputs together before editing, so a source range can overlap
+the destination in the same array. Both descriptors must agree on layout
+and callbacks. Aligned full chunks share ownership even across arrays.
+A partial chunk is copied so that a small snapshot need not retain elements
+outside its range.
+
 `objc3_generic_array_replace_range` and `objc3_generic_array_append_many`
 borrow input storage with the descriptor stride used by array creation.
 Whole unchanged 32-element chunks can be shared. A shift by a nonmultiple

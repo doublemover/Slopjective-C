@@ -61,6 +61,21 @@ objc3_generic_collection_status objc3_generic_array_get(
  * preserve the generation. Failed copies never publish a partial change. */
 objc3_generic_collection_status objc3_generic_array_snapshot(
     objc3_generic_array_t array, objc3_generic_array_t *out_snapshot);
+/* Range snapshots and concatenations return independent arrays. Two-array
+ * operations require matching layouts and callbacks. Read both inputs before
+ * editing, even for overlapping ranges of the same array. Complete aligned
+ * chunks are shared. Copy failures leave the destination unchanged. */
+objc3_generic_collection_status objc3_generic_array_snapshot_range(
+    objc3_generic_array_t array, uint64_t start, uint64_t count,
+    objc3_generic_array_t *out_snapshot);
+objc3_generic_collection_status objc3_generic_array_concat(
+    objc3_generic_array_t left, objc3_generic_array_t right,
+    objc3_generic_array_t *out_array);
+objc3_generic_collection_status objc3_generic_array_append_array(
+    objc3_generic_array_t array, objc3_generic_array_t source);
+objc3_generic_collection_status objc3_generic_array_replace_from(
+    objc3_generic_array_t array, uint64_t start, uint64_t removed,
+    objc3_generic_array_t source, uint64_t offset, uint64_t count);
 objc3_generic_collection_status objc3_generic_array_replace_range(
     objc3_generic_array_t array, uint64_t start, uint64_t removed,
     const void *elements, uint64_t count);

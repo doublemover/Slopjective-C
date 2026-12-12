@@ -1,5 +1,6 @@
 #include "runtime/public/generic_collection_service.h"
 
+#include "runtime/stdlib/collection_value_ops.h"
 #include "runtime/stdlib/opaque_service_storage.h"
 
 #include <algorithm>
@@ -345,7 +346,14 @@ Status Commit(Array &array, std::uint64_t expected,
 
 Status CloneRange(const std::shared_ptr<Buffer> &source, std::uint64_t start,
                   std::uint64_t removed, const void *elements, std::uint64_t count,
-                  std::shared_ptr<Buffer> &candidate) {
+                  std::shared_ptr<Buffer> &candidate,
+                  const Buffer *donor = nullptr, std::uint64_t offset = 0) {
+  if (donor) {
+    if (!storage::SameOperations(source->ops, donor->ops))
+      return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+    if (offset > donor->count || count > donor->count - offset)
+      return OBJC3_GENERIC_COLLECTION_OUT_OF_BOUNDS;
+  }
   if (start > source->count || removed > source->count - start)
     return OBJC3_GENERIC_COLLECTION_OUT_OF_BOUNDS;
   const auto retained = source->count - removed;
@@ -353,7 +361,7 @@ Status CloneRange(const std::shared_ptr<Buffer> &source, std::uint64_t start,
   if (!removed && !count) return OBJC3_GENERIC_COLLECTION_OK;
   const auto &ops = source->ops;
   if (!ops.copy_init) return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
-  if (count && ((!elements && ops.payload_size) ||
+  if (!donor && count && ((!elements && ops.payload_size) ||
                 (elements && !IsAligned(elements, ops.payload_alignment))))
     return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
   const auto size = retained + count;
@@ -367,14 +375,20 @@ Status CloneRange(const std::shared_ptr<Buffer> &source, std::uint64_t start,
     const auto end = std::min<std::size_t>(begin + kChunkElements, size);
     // Reuse complete source chunks only. Retaining a truncated chunk would
     // keep removed owners alive and expose the wrong initialized count.
+    const Buffer *origin = nullptr;
+    std::size_t old = 0;
     if (end <= start || begin >= start + count) {
-      const auto old = end <= start ? begin : begin - count + removed;
-      if (old % kChunkElements == 0) {
-        const auto &chunk = source->ChunkAt(old);
-        if (chunk->initialized == end - begin) {
-          PutUnpublishedChunk(candidate->root, kTreeLevel, begin / kChunkElements, chunk);
-          continue;
-        }
+      origin = source.get();
+      old = end <= start ? begin : begin - count + removed;
+    } else if (donor && begin >= start && end <= start + count) {
+      origin = donor;
+      old = offset + (begin - start);
+    }
+    if (origin && old % kChunkElements == 0) {
+      const auto &chunk = origin->ChunkAt(old);
+      if (chunk->initialized == end - begin) {
+        PutUnpublishedChunk(candidate->root, kTreeLevel, begin / kChunkElements, chunk);
+        continue;
       }
     }
     auto chunk = AllocateChunk(ops, end - begin);
@@ -383,6 +397,7 @@ Status CloneRange(const std::shared_ptr<Buffer> &source, std::uint64_t start,
       const void *from = nullptr;
       if (i < start) from = source->At(i);
       else if (i >= start + count) from = source->At(i - count + removed);
+      else if (donor) from = donor->At(offset + (i - start));
       else if (bytes) from = bytes + (i - start) * source->stride;
       const auto status = CopyElement(ops, chunk->At(i - begin), from);
       if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
@@ -657,8 +672,19 @@ extern "C" Status objc3_generic_array_append(objc3_generic_array_t array,
   });
 } catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
   catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
-extern "C" Status objc3_generic_array_snapshot(objc3_generic_array_t handle,
-    objc3_generic_array_t *out) try {
+namespace {
+Status StoreSnapshot(std::shared_ptr<Buffer> buffer, objc3_generic_array_t *out) {
+  auto snapshot = std::make_unique<Array>();
+  snapshot->buffer = std::move(buffer);
+  void *stored = ArrayStorage().Store(std::move(snapshot), kArrayKind);
+  if (!stored) return ArrayStorage().AtCapacity()
+      ? OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED : OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY;
+  *out = static_cast<objc3_generic_array_t>(stored);
+  return OBJC3_GENERIC_COLLECTION_OK;
+}
+
+Status ArraySnapshot(objc3_generic_array_t handle, objc3_generic_array_t *out,
+                     bool whole, std::uint64_t start, std::uint64_t count) try {
   if (!IsAligned(out, alignof(objc3_generic_array_t)))
     return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
   *out = nullptr;
@@ -670,15 +696,89 @@ extern "C" Status objc3_generic_array_snapshot(objc3_generic_array_t handle,
       })) return InspectArray(handle);
   if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
   if (!buffer->ops.copy_init) return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
-  auto snapshot = std::make_unique<Array>();
-  snapshot->buffer = std::move(buffer);
-  void *stored = ArrayStorage().Store(std::move(snapshot), kArrayKind);
-  if (!stored) return ArrayStorage().AtCapacity()
-      ? OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED : OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY;
-  *out = static_cast<objc3_generic_array_t>(stored);
-  return OBJC3_GENERIC_COLLECTION_OK;
+  if (!whole && (start || count != buffer->count)) {
+    std::shared_ptr<Buffer> range;
+    status = CloneRange(buffer, 0, buffer->count, nullptr, count, range, buffer.get(), start);
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+    buffer = std::move(range);
+  }
+  return StoreSnapshot(std::move(buffer), out);
 } catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
   catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+
+enum class ArrayEdit { Replace, Append, Concat };
+
+Status EditFrom(objc3_generic_array_t target, objc3_generic_array_t donor,
+                ArrayEdit edit, std::uint64_t start, std::uint64_t removed,
+                std::uint64_t offset, std::uint64_t count, objc3_generic_array_t *out) try {
+  Status status = OBJC3_GENERIC_COLLECTION_STALE_HANDLE;
+  if (!ArrayStorage().With(target, kArrayKind, [&](Array &array) {
+    std::shared_ptr<Buffer> before, input;
+    std::uint64_t generation = 0;
+    if (target == donor) {
+      status = Snapshot(array, before, generation);
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return;
+      input = before;
+    } else if (!ArrayStorage().With(donor, kArrayKind, [&](Array &other) {
+      std::scoped_lock lock(array.mutex, other.mutex);
+      before = array.buffer;
+      generation = array.generation;
+      input = other.buffer;
+    })) {
+      status = InspectArray(donor);
+      return;
+    }
+    if (!before || !input) return;
+    if (edit != ArrayEdit::Replace) {
+      start = before->count;
+      count = input->count;
+    }
+    std::shared_ptr<Buffer> candidate;
+    status = CloneRange(before, start, removed, nullptr, count, candidate, input.get(), offset);
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return;
+    if (edit == ArrayEdit::Concat) {
+      if (!before->ops.copy_init) {
+        status = OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
+        return;
+      }
+      status = StoreSnapshot(candidate ? candidate : before, out);
+    } else if (candidate) {
+      status = Commit(array, generation, std::move(candidate));
+    }
+  })) return InspectArray(target);
+  return status;
+} catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
+  catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+}  // namespace
+
+extern "C" Status objc3_generic_array_snapshot(objc3_generic_array_t handle,
+    objc3_generic_array_t *out) {
+  return ArraySnapshot(handle, out, true, 0, 0);
+}
+
+extern "C" Status objc3_generic_array_snapshot_range(objc3_generic_array_t handle,
+    std::uint64_t start, std::uint64_t count, objc3_generic_array_t *out) {
+  return ArraySnapshot(handle, out, false, start, count);
+}
+
+extern "C" Status objc3_generic_array_concat(objc3_generic_array_t left,
+    objc3_generic_array_t right, objc3_generic_array_t *out) {
+  if (!IsAligned(out, alignof(objc3_generic_array_t)))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *out = nullptr;
+  return EditFrom(left, right, ArrayEdit::Concat, 0, 0, 0, 0, out);
+}
+
+extern "C" Status objc3_generic_array_append_array(objc3_generic_array_t array,
+    objc3_generic_array_t source) {
+  return EditFrom(array, source, ArrayEdit::Append, 0, 0, 0, 0, nullptr);
+}
+
+extern "C" Status objc3_generic_array_replace_from(objc3_generic_array_t array,
+    std::uint64_t start, std::uint64_t removed, objc3_generic_array_t source,
+    std::uint64_t offset, std::uint64_t count) {
+  return EditFrom(array, source, ArrayEdit::Replace, start, removed, offset, count, nullptr);
+}
 
 extern "C" Status objc3_generic_array_replace_range(objc3_generic_array_t array,
     std::uint64_t start, std::uint64_t removed, const void *elements, std::uint64_t count) {

@@ -618,6 +618,70 @@ void ArrayMutationSweeps() {
   }
 }
 
+void ArrayComposition() {
+  ledger.Reset();
+  auto ops = Ops();
+  std::array<Payload, 96> values{};
+  for (std::size_t i = 0; i < values.size(); ++i) values[i].value = i;
+  objc3_generic_array_t a = nullptr, b = nullptr, joined = nullptr;
+  assert(objc3_generic_array_create(&ops, values.data(), values.size(), &a) == ok);
+  assert(objc3_generic_array_snapshot_range(a, 32, 64, &b) == ok);
+  assert(objc3_generic_array_concat(b, a, &joined) == ok);
+  assert(objc3_generic_array_append_array(b, b) == ok);
+  assert(objc3_generic_array_replace_from(a, 32, 64, a, 0, 64) == ok);
+  assert(objc3_generic_array_replace_from(joined, 64, 32, b, 32, 32) == ok);
+  assert(ledger.copies == 96);
+  auto verify = [](objc3_generic_array_t array, unsigned length, auto expected) {
+    std::uint64_t size = 0;
+    assert(objc3_generic_array_count(array, &size) == ok && size == length);
+    for (unsigned i = 0; i < length; ++i) {
+      Payload out{};
+      assert(objc3_generic_array_get(array, i, &out) == ok);
+      assert(out.value == expected(i));
+      Destroy(&out);
+    }
+  };
+  verify(a, 96, [](unsigned i) { return i < 32 ? i : i - 32; });
+  verify(b, 128, [](unsigned i) { return 32 + i % 64; });
+  assert(objc3_generic_array_release(a) == ok);
+  assert(objc3_generic_array_release(b) == ok);
+  assert(ledger.Live().size() == 64);
+  verify(joined, 160, [](unsigned i) {
+    return i < 64 ? i + 32 : i < 96 ? i : i - 64;
+  });
+
+  objc3_generic_array_t range = nullptr;
+  assert(objc3_generic_array_snapshot_range(joined, 160, 0, &range) == ok);
+  assert(objc3_generic_array_release(range) == ok);
+  assert(objc3_generic_array_snapshot_range(joined, 161, 0, &range) ==
+         OBJC3_GENERIC_COLLECTION_OUT_OF_BOUNDS && !range);
+  assert(objc3_generic_array_replace_from(joined, 1, 0, joined, 1, UINT64_MAX) ==
+         OBJC3_GENERIC_COLLECTION_OUT_OF_BOUNDS);
+  auto different = Ops(true);
+  assert(objc3_generic_array_create(&different, values.data(), 1, &range) == ok);
+  assert(objc3_generic_array_append_array(joined, range) == OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT);
+  assert(objc3_generic_array_release(range) == ok);
+  objc3_generic_view_t view = nullptr;
+  assert(objc3_generic_array_slice(joined, 0, 1, &view) == ok);
+  const auto live = ledger.Live();
+  ledger.FailAt(Callback::Copy, 33, true);
+  assert(objc3_generic_array_replace_from(joined, 1, 5, joined, 2, 6) ==
+         OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY);
+  ledger.FailAt(Callback::None, -1);
+  assert(ledger.Live() == live);
+  std::uint64_t size = 0;
+  assert(objc3_generic_view_count(view, &size) == ok && size == 1);
+  assert(objc3_generic_array_snapshot_range(joined, 1, 45, &range) == ok);
+  assert(objc3_generic_array_replace_from(range, 1, 5, range, 2, 6) == ok);
+  assert(objc3_generic_array_release(joined) == ok);
+  assert(objc3_generic_view_release(view) == ok);
+  verify(range, 46, [](unsigned i) {
+    return i == 0 ? 33u : i < 7 ? 34 + i : 32 + i;
+  });
+  assert(objc3_generic_array_release(range) == ok);
+  ledger.Balanced();
+}
+
 void ArrayRangeSharing() {
   ledger.Reset();
   auto ops = Ops();
@@ -910,6 +974,7 @@ int main() {
   AllocationSweeps();
   ArrayMutationSweeps();
   ArrayRangeSharing();
+  ArrayComposition();
   ArrayScaling();
   ReaderRetirement();
   ArrayReentry();

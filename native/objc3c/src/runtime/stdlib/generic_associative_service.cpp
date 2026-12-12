@@ -1,6 +1,7 @@
 #include "runtime/public/generic_associative_service.h"
 
 #include "runtime/services/value_storage.h"
+#include "runtime/stdlib/collection_value_ops.h"
 #include "runtime/stdlib/opaque_service_storage.h"
 
 #include <algorithm>
@@ -485,17 +486,11 @@ Status ForkRecord(Handle source, std::uint32_t kind, Handle *out) try {
 
 enum class Combination { Union, Intersection, Difference, SymmetricDifference, Merge };
 
-bool SameOperations(const objc3_value_ops &a, const objc3_value_ops &b) {
-  return a.version == b.version && a.payload_size == b.payload_size &&
-         a.payload_alignment == b.payload_alignment && a.copy_init == b.copy_init &&
-         a.move_init == b.move_init && a.destroy == b.destroy;
-}
-
 Status CombineRecords(AssociativeRecord &left, AssociativeRecord &right,
                       Combination op, void **out) {
-  if (!SameOperations(KeyOps(left), KeyOps(right)) ||
+  if (!storage::SameOperations(KeyOps(left), KeyOps(right)) ||
       HashFn(left) != HashFn(right) || EqualFn(left) != EqualFn(right) ||
-      (!left.is_set && !SameOperations(ValueOps(left), ValueOps(right))))
+      (!left.is_set && !storage::SameOperations(ValueOps(left), ValueOps(right))))
     return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
   if (!KeyOps(left).copy_init || (!left.is_set && !ValueOps(left).copy_init))
     return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
