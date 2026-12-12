@@ -1625,3 +1625,136 @@ def test_local_graph_rejected_before_any_registry_request(shared_workspace, dama
         with pytest.raises(ValueError, match=error):
             operation()
     assert not calls
+
+
+@pytest.fixture
+def refresh_client(bundle, locked_client, tmp_path):
+    source, _, signature = bundle
+    app, config, pins = locked_client
+    publication = registry.publish(source, signature, tmp_path / 'registry')
+    url = 'https://example.invalid/index.json'
+    lock = tmp_path / 'previous.json'
+    lock.write_text(json.dumps(registry.make_lock(app, url, publication['index_sha256'], pins)))
+    snapshot = tmp_path / 'new-index.json'
+    index = json.loads(Path(publication['snapshot']).read_bytes())
+    index['packages']['e' * 64] = copy.deepcopy(index['packages'][signature])
+    snapshot.write_text(json.dumps(index))
+    return app, config, url, lock, snapshot, signature
+
+
+def test_refresh_keeps_ambiguous_pins_and_reviews_explicit_replacement(refresh_client, tmp_path):
+    app, config, url, lock, snapshot, signature = refresh_client
+    old = lock.read_bytes()
+    args = ['lock', '--application', app, '--index-url', url, '--index-sha256', packages.digest(snapshot),
+            '--index-file', snapshot, '--resolve', '--previous-lock', lock]
+    pinned, _ = package_cli(tmp_path, 'default', args)
+    assert pinned.returncode == 0, pinned.stderr
+    assert json.loads(pinned.stdout)['providers'] == json.loads(old)['providers']
+    ambiguous, _ = package_cli(tmp_path, 'default', [*args, '--update', 'fixture.Top'])
+    assert ambiguous.returncode == 1 and 'ambiguous provider' in ambiguous.stderr
+    config['dependencies'][0]['spi'] = ['Tools']
+    app.write_text(json.dumps(config))
+    args.extend(['--provider', 'fixture.Top', 'e' * 64])
+    reviewed, _ = package_cli(tmp_path, 'default', [*args, '--review'])
+    assert reviewed.returncode == 0, reviewed.stderr
+    review = json.loads(reviewed.stdout)
+    assert review['provider_changes'] == {'fixture.Top': {'before': signature, 'after': 'e' * 64}}
+    assert review['unchanged_modules'] == ['fixture.Leaf']
+    assert set(review['snapshot_changes']) == {'index_sha256'}
+    assert review['consumer_changes']['consumer']['before'] == json.loads(old)['contract']
+    assert review['consumer_changes']['consumer']['after'] == review['lock']['contract']
+    result, _ = package_cli(tmp_path, 'default', args)
+    assert result.returncode == 0 and json.loads(result.stdout) == review['lock']
+    assert lock.read_bytes() == old
+
+
+def test_refresh_requires_opt_in_for_unavailable_or_reidentified_providers(refresh_client):
+    app, config, url, lock, snapshot, signature = refresh_client
+    index = json.loads(snapshot.read_bytes())
+    del index['packages'][signature]
+    snapshot.write_text(json.dumps(index))
+
+    def resolve(**kwargs):
+        return registry.make_lock(app, url, packages.digest(snapshot), [], resolve=True, previous=lock,
+                                  index_file=snapshot, **kwargs)
+
+    with pytest.raises(ValueError, match='previous provider unavailable'):
+        resolve()
+    both = ['fixture.Top', 'fixture.Leaf']
+    assert set(resolve(updates=both)['providers'].values()) == {'e' * 64}
+    config['dependencies'][0]['package'] = 'top-v2'
+    app.write_text(json.dumps(config))
+    index['packages']['e' * 64]['modules']['fixture.Top'] = 'top-v2'
+    snapshot.write_text(json.dumps(index))
+    with pytest.raises(ValueError, match='package identity changed'):
+        resolve(updates=['fixture.Leaf'])
+    assert resolve(updates=both)['providers']['fixture.Top'] == 'e' * 64
+
+
+def test_refresh_adds_and_removes_direct_imports(refresh_client):
+    app, config, url, lock, snapshot, signature = refresh_client
+    config['dependencies'].pop()
+    config['dependencies'].append({'name': 'fixture.New', 'package': 'new-v1', 'visibility': 'public'})
+    app.write_text(json.dumps(config))
+    index = json.loads(snapshot.read_bytes())
+    index['packages']['e' * 64]['modules'] = {'fixture.New': 'new-v1'}
+    snapshot.write_text(json.dumps(index))
+    review = registry.make_lock(app, url, packages.digest(snapshot), [], resolve=True, previous=lock,
+                                index_file=snapshot, review=True)
+    assert review['provider_changes'] == {'fixture.New': {'before': None, 'after': 'e' * 64},
+                                          'fixture.Leaf': {'before': signature, 'after': None}}
+    assert review['unchanged_modules'] == ['fixture.Top']
+
+
+def test_refresh_shared_workspace_checks_old_contracts_and_current_grants(shared_workspace):
+    sdk, workspace, calls, lock, args = shared_workspace
+    data = json.loads(workspace.read_text())
+    edges = data['applications']['Viewer']['dependencies']
+    next(edge for edge in edges if edge['name'] == 'fixture.Top')['spi'] = ['Tools']
+    workspace.write_text(json.dumps(data))
+    args.extend(['--previous-lock', lock, '--review'])
+    result, _ = package_cli(workspace.parent, 'default', args)
+    assert result.returncode == 0, result.stderr
+    review = json.loads(result.stdout)
+    assert not review['provider_changes'] and not review['snapshot_changes']
+    assert list(review['consumer_changes']) == ['@application.Viewer']
+    assert not calls
+    old = json.loads(lock.read_text())
+    old['consumers']['Local']['dependencies'][0]['package'] = 'wrong'
+    lock.write_text(json.dumps(old))
+    result, _ = package_cli(workspace.parent, 'default', args)
+    assert result.returncode == 1 and 'conflicting workspace package identities' in result.stderr
+
+
+@pytest.mark.parametrize('options,diagnostic', [
+    ({'review': True}, 'require --previous-lock'),
+    ({'updates': ['fixture.Top']}, 'require --previous-lock'),
+    ({'previous': True, 'resolve': False}, 'requires --resolve'),
+    ({'previous': True, 'updates': ['unknown']}, 'both locks'),
+    ({'previous': True, 'updates': ['fixture.Top'] * 2}, 'duplicate --update'),
+    ({'previous': True, 'updates': ['fixture.Top'], 'providers': [('fixture.Top', 'e' * 64)]}, 'either'),
+])
+def test_refresh_rejects_invalid_options_before_network(refresh_client, monkeypatch, options, diagnostic):
+    app, _, url, lock, snapshot, _ = refresh_client
+    monkeypatch.setattr(registry, 'pinned_index', lambda *_args, **_kwargs: pytest.fail('unexpected fetch'))
+    kwargs = {'providers': [], 'resolve': True, **options}
+    if kwargs.get('previous'):
+        kwargs['previous'] = lock
+    with pytest.raises(ValueError, match=diagnostic):
+        registry.make_lock(app, url, packages.digest(snapshot), **kwargs)
+
+
+def test_refresh_cannot_switch_build_under_a_retained_module(refresh_client):
+    app, _, url, lock, snapshot, _ = refresh_client
+    index = json.loads(snapshot.read_bytes())
+    target = 'aarch64-unknown-linux-gnu'
+    index['packages']['e' * 64]['target'] = target
+    snapshot.write_text(json.dumps(index))
+
+    def resolve(updates):
+        return registry.make_lock(app, url, packages.digest(snapshot), [], resolve=True, previous=lock,
+                                  index_file=snapshot, target=target, updates=updates)
+
+    with pytest.raises(ValueError, match='no matching registry provider for fixture.Leaf'):
+        resolve(['fixture.Top'])
+    assert set(resolve(['fixture.Top', 'fixture.Leaf'])['providers'].values()) == {'e' * 64}

@@ -508,10 +508,75 @@ def check_workspace_lock(workspace, index_file=None):
     return result
 
 
+def previous_lock(path, shared):
+    """Validate a historical lock independently of the current source manifests."""
+    value = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    if not shared:
+        return validate_lock(value)
+    consumers = value.get('consumers') if isinstance(value, dict) else None
+    if not isinstance(consumers, dict) or not consumers:
+        raise ValueError('expected a previous shared workspace lock')
+    for owner, contract in consumers.items():
+        if owner != graph.APP and not packages.NAME.fullmatch(owner.removeprefix(graph.APP + '.')):
+            raise ValueError('invalid previous workspace consumer: ' + owner)
+        packages.fields(contract, {*packages.MODE, 'dependencies'}, 'previous consumer contract')
+        validate_language_mode(contract)
+        edges = packages.locks(contract['dependencies'], 'previous consumer')
+        if not edges:
+            raise ValueError('previous workspace consumer has no imports: ' + owner)
+        contract['dependencies'] = edges
+    contracts, direct = workspace_contracts({}, consumers)
+    return workspace_lock(value, contracts, direct)
+
+
+def preserve_providers(previous, direct, selected, updates):
+    current = {edge['name']: edge['package'] for edge in direct}
+    old = previous['providers']
+    if len(set(updates)) != len(updates):
+        raise ValueError('duplicate --update module')
+    for name in updates:
+        if name not in current or name not in old:
+            raise ValueError('--update requires an existing import in both locks: ' + name)
+        if name in selected:
+            raise ValueError('choose either --provider or --update for ' + name)
+    contracts = (previous['consumers'].values() if 'consumers' in previous else [previous['contract']])
+    retained = {}
+    for contract in contracts:
+        for edge in contract['dependencies']:
+            name = edge['name']
+            if name not in current or name in selected or name in updates:
+                continue
+            if edge['package'] != current[name]:
+                raise ValueError('package identity changed for ' + name + ', specify --update or --provider')
+            retained[name] = old[name]
+    return retained
+
+
+def lock_review(previous, candidate):
+    def changes(before, after):
+        return {key: {'before': before.get(key), 'after': after.get(key)}
+                for key in sorted(before.keys() | after.keys()) if before.get(key) != after.get(key)}
+
+    snapshot = ('index_url', 'index_sha256')
+    before, after = previous['providers'], candidate['providers']
+    consumers = (changes(previous['consumers'], candidate['consumers']) if 'consumers' in candidate
+                 else changes({'consumer': previous['contract']}, {'consumer': candidate['contract']}))
+    return {'schema': 'objc3c.registry-lock-review.v1',
+            'snapshot_changes': changes({k: previous[k] for k in snapshot}, {k: candidate[k] for k in snapshot}),
+            'provider_changes': changes(before, after), 'consumer_changes': consumers,
+            'unchanged_modules': sorted(name for name in after if after[name] == before.get(name)),
+            'lock': candidate}
+
+
 def make_lock(application: Path, url: str, pin: str, providers: list, *, resolve: bool = False,
               library: bool = False, consumer: str | None = None, workspace: bool = False,
               index_file: Path | None = None, target: str | None = None,
-              sdk_seal: str | None = None, optimization: str | None = None) -> dict:
+              sdk_seal: str | None = None, optimization: str | None = None,
+              previous: Path | None = None, updates=(), review=False) -> dict:
+    if previous is None and (updates or review):
+        raise ValueError('--update and --review require --previous-lock')
+    if previous is not None and not resolve:
+        raise ValueError('--previous-lock requires --resolve')
     if not resolve and any(value is not None for value in (index_file, target, sdk_seal, optimization)):
         raise ValueError('index file and registry build filters require --resolve')
     if sdk_seal is not None:
@@ -536,21 +601,32 @@ def make_lock(application: Path, url: str, pin: str, providers: list, *, resolve
     selected = dict(providers)
     if len(selected) != len(providers):
         raise ValueError('duplicate registry provider')
+    shared = workspace and consumer is None
+    prior = previous_lock(previous, shared) if previous is not None else None
+    retained = preserve_providers(prior, direct, selected, updates) if prior else {}
     if resolve:
         if index_file is None:
             _, index = pinned_index(url, pin)
         else:
             _, index = pinned_index(url, pin, cached=index_file.read_bytes(), offline=True)
-        selected = resolve_providers(index, direct, selected, target=target,
+        for edge in direct:
+            name = edge['name']
+            if name in retained:
+                entry = index['packages'].get(retained[name])
+                if not entry or entry['modules'].get(name) != edge['package']:
+                    raise ValueError(f'previous provider unavailable for {name}, specify --update or --provider')
+        selected = resolve_providers(index, direct, {**retained, **selected}, target=target,
                                      sdk_seal=sdk_seal, optimization=optimization)
-    if resolve:
         check_module_inventory((index['packages'][sha] for sha in sorted(set(selected.values()))),
                                local if workspace or consumer is not None else {})
-    if workspace and consumer is None:
-        return workspace_lock({'schema': WORKSPACE_LOCK_SCHEMA, 'index_url': url, 'index_sha256': pin,
-                               'consumers': contracts, 'providers': selected}, contracts, direct)
-    return validate_lock({'schema': LOCK_SCHEMA, 'index_url': url, 'index_sha256': pin,
-                          'contract': packages.consumer_contract(config, direct), 'providers': selected})
+    value = {'index_url': url, 'index_sha256': pin, 'providers': selected}
+    if shared:
+        candidate = workspace_lock({**value, 'schema': WORKSPACE_LOCK_SCHEMA, 'consumers': contracts},
+                                   contracts, direct)
+    else:
+        candidate = validate_lock({**value, 'schema': LOCK_SCHEMA,
+                                   'contract': packages.consumer_contract(config, direct)})
+    return lock_review(prior, candidate) if review else candidate
 
 
 def read_lock(path: Path) -> tuple[dict, str]:

@@ -283,9 +283,20 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
     host = root / 'composed registry'
     store = root / 'restored providers'
     lock_file = application.with_name('dependencies.lock.json')
+    previous = root / 'previous.lock.json'
     for path, signature in providers:
         publication = registry_command(sdk, root, 'registry-publish', '--package', str(path),
                                        '--content-sha256', signature, '--registry-dir', str(host))
+        if not previous.exists():
+            original = json.loads(application.read_bytes())
+            original['dependencies'] = [edge for edge in original['dependencies'] if edge['name'] == 'fixture.Left']
+            initial = application.with_name('initial.json')
+            packages.write_json(initial, original)
+            with serve_snapshot(publication) as initial_url:
+                prior = registry_command(sdk, root, 'lock', '--application', str(initial), '--index-url', initial_url,
+                                         '--index-sha256', publication['index_sha256'], '--resolve')
+                packages.write_json(previous, prior)
+            initial.unlink()
     with serve_snapshot(publication) as url:
         lock = registry_command(sdk, root, 'lock', '--application', str(application), '--index-url', url,
                                 '--index-sha256', publication['index_sha256'], '--resolve')
@@ -297,7 +308,14 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
                                  '--sdk-seal', entries[0]['sdk_seal'], '--optimization', 'O2')
         if local != lock:
             raise ValueError('local and hosted index resolution produced different locks')
-        packages.write_json(lock_file, lock)
+        review = registry_command(sdk, root, 'lock', '--application', str(application), '--index-url', url,
+                                  '--index-sha256', publication['index_sha256'], '--resolve',
+                                  '--previous-lock', str(previous), '--review')
+        if (review['lock'] != lock or review['unchanged_modules'] != ['fixture.Left'] or
+                review['provider_changes'] != {'fixture.Right': {'before': None, 'after': expected['fixture.Right']}}
+                or 'index_sha256' not in review['snapshot_changes']):
+            raise ValueError('incremental resolution changed the original provider or lost the new import')
+        packages.write_json(lock_file, review['lock'])
         plan = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(store), '--plan')
         if (plan['download_bytes'] != sum(entry['archive_bytes'] for entry in entries)
                 or [row['action'] for row in plan['packages']] != ['download', 'download'] or store.exists()):
@@ -334,6 +352,7 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
     return {'status': 'PASS', 'index_sha256': receipt['index_sha256'], 'lock_sha256': receipt['lock_sha256'],
             'providers': receipt['providers'], 'executable_sha256': built['executable_sha256'],
             'offline': True, 'stale_identity_rejected': True, 'local_index_reproduced': True,
+            'retained_providers': review['unchanged_modules'],
             'cold_download_bytes': plan['download_bytes'], 'offline_download_bytes': replay['download_bytes']}
 
 

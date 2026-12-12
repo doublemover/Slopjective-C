@@ -269,3 +269,50 @@ response and a verified package with the same content digest. Each store
 gets its own copy. Offline restore checks every store independently and
 fails if a required index or package is missing. If a transfer fails, rerun
 the command to reuse any packages already installed and verified.
+
+## Refresh a lock without changing unrelated providers
+
+When a publisher adds a second build of an existing package, a fresh
+resolution may need an explicit choice. Use the committed lock to preserve
+the content digests of existing imports while resolving new ones. The next
+snapshot must still contain each retained provider with its locked module
+identity. Build filters and the common target, SDK seal and optimization
+checks apply to the entire selection.
+
+For example, review a new snapshot before updating a shared workspace lock.
+
+```sh
+objc3c-package lock --workspace workspace.json --resolve \
+  --previous-lock dependencies.lock.json --review \
+  --index-url "$INDEX_URL" --index-sha256 "$INDEX_SHA256" \
+  --index-file snapshot.json > review.json
+jq 'del(.lock)' review.json
+```
+
+The review shows the old and new index pins, changes to provider digests,
+unchanged module names and both versions of any changed consumer contracts.
+Check visibility, SPI grants and ownership even if the provider digests
+match. Removed imports disappear from the proposed lock. Shared imports
+remain pinned as long as any consumer still needs them.
+
+To reconsider a specific module, repeat the command with
+`--update MODULE`. If the new snapshot offers several compatible choices,
+use `--provider MODULE CONTENT_SHA256` instead. A changed package identity
+or missing provider requires one of these explicit choices. Updating one
+module cannot silently switch another module to a different SDK build.
+
+After review, extract the proposed lock from that same result. This avoids
+a second resolution. Keep the previous lock separate from command output
+so shell redirection cannot truncate it before the command reads it.
+
+```sh
+jq -e '.lock' review.json > dependencies.next.json &&
+  mv dependencies.next.json dependencies.lock.json
+objc3c-package check-lock --workspace workspace.json --index-file snapshot.json
+```
+
+Without `--review`, the command prints the proposed lock directly. The same
+refresh options work with `--application`, `--library` and individual
+workspace consumers. Use a previous lock of the corresponding kind.
+Resolution checks the pinned index. Restore verifies the archives and
+installed files.

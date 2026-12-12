@@ -689,6 +689,10 @@ def main(argv=None):
     pin.add_argument('--consumer', help='workspace library or @application.NAME importing hosted modules')
     pin.add_argument('--provider', nargs=2, metavar=('MODULE', 'CONTENT_SHA256'), action='append', default=[])
     pin.add_argument('--resolve', action='store_true', help='select unique providers from the pinned index')
+    pin.add_argument('--previous-lock', type=Path, help='retain existing provider pins during resolution')
+    pin.add_argument('--update', action='append', default=[], metavar='MODULE',
+                     help='resolve this previous import again, repeatable')
+    pin.add_argument('--review', action='store_true', help='include previous lock differences with the proposed lock')
     pin.add_argument('--index-file', type=Path, help='resolve from an exact local index without network access')
     pin.add_argument('--target', help='resolve for one target triple')
     pin.add_argument('--sdk-seal', help='resolve for one producing SDK seal')
@@ -747,7 +751,8 @@ def main(argv=None):
                                                 library=args.library is not None, consumer=args.consumer,
                                                 workspace=args.workspace is not None,
                                                 index_file=args.index_file, target=args.target,
-                                                sdk_seal=args.sdk_seal, optimization=args.optimization)
+                                                sdk_seal=args.sdk_seal, optimization=args.optimization,
+                                                previous=args.previous_lock, updates=args.update, review=args.review)
         elif args.command == 'install':
             result = install(args.package, args.content_sha256, args.store)
         elif args.command == 'export':
