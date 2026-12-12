@@ -97,6 +97,29 @@ objc3_async_result_type_equal(const objc3_async_result_type *left,
 namespace {
 using AwaitTarget = objc3_task::AwaitTarget;
 
+// Called under the parent token or dependency graph lock. Only scan at
+// capacity, and only compact if that buys at least half a buffer of appends.
+// Otherwise let vector grow geometrically. A single retiring sibling must
+// never turn each new registration into a scan of all the live siblings.
+template<class T, class Reindex>
+void make_registration_room(std::vector<std::weak_ptr<T>> &links,
+                            Reindex reindex) {
+  if (links.empty() || links.size() < links.capacity()) return;
+  const size_t maximum_live = links.size() / 2;
+  size_t live = 0;
+  for (const auto &link : links)
+    if (!link.expired() && ++live > maximum_live) return;
+
+  size_t kept = 0;
+  for (auto &link : links) {
+    if (auto target = link.lock()) {
+      reindex(*target, kept);
+      links[kept++] = target;
+    }
+  }
+  links.resize(kept);
+}
+
 bool branching_dependencies_reach(std::vector<std::shared_ptr<AwaitTarget>> pending,
                                   const AwaitTarget *target) {
   std::unordered_set<const AwaitTarget *> visited;
@@ -105,9 +128,18 @@ bool branching_dependencies_reach(std::vector<std::shared_ptr<AwaitTarget>> pend
     pending.pop_back();
     if (node.get() == target) return true;
     if (!visited.insert(node.get()).second) continue;
-    for (const auto &weak_registration : node->scope_dependencies)
-      if (auto registration = weak_registration.lock())
+    // Tickets have no ordering contract. Retire holes while walking so
+    // later cycle checks visit only the obligations still in force.
+    auto &tickets = node->scope_dependencies;
+    for (size_t i = 0; i < tickets.size();) {
+      if (auto registration = tickets[i].lock()) {
         pending.push_back(registration->member);
+        ++i;
+      } else {
+        if (i + 1 != tickets.size()) tickets[i] = std::move(tickets.back());
+        tickets.pop_back();
+      }
+    }
     const auto edges = node->waiting_dependencies.lock();
     if (!edges || !edges->active.load(std::memory_order_acquire)) continue;
     if (edges->direct) pending.push_back(edges->direct);
@@ -121,8 +153,10 @@ bool dependency_reaches(const ObjC3TaskAwaitEdges &start, const AwaitTarget *tar
   // Ordinary chains stay allocation-free until a group obligation branches.
   for (auto node = start.direct;;) {
     if (node.get() == target) return true;
-    if (!node->scope_dependencies.empty())
-      return branching_dependencies_reach({node}, target);
+    // A scope with only retired tickets is an ordinary chain again.
+    auto &tickets = node->scope_dependencies;
+    while (!tickets.empty() && tickets.back().expired()) tickets.pop_back();
+    if (!tickets.empty()) return branching_dependencies_reach({node}, target);
     const auto edges = node->waiting_dependencies.lock();
     if (!edges || !edges->active.load(std::memory_order_acquire)) return false;
     if (!edges->direct) return branching_dependencies_reach(edges->members, target);
@@ -686,17 +720,9 @@ objc3_service_status start_task(
       // by an ongoing request or inherits the already-published request.
       std::lock_guard<std::mutex> lock(parent->await_target->mutex);
       auto &children = parent->await_target->structured_children;
-      // After cancellation, wake traversal uses stable vector positions while
-      // temporarily dropping the token lock around callback-capable dispatch.
-      if (!parent->await_target->cancel_requested) {
-        size_t kept = 0;
-        for (const auto &weak_child : children)
-          if (auto child = weak_child.lock()) {
-            child->structured_index = kept;
-            children[kept++] = child;
-          }
-        children.resize(kept);
-      }
+      make_registration_room(children, [](AwaitTarget &child, size_t index) {
+        child.structured_index = index;
+      });
       task->await_target->structured_index = children.size();
       children.push_back(task->await_target);
       task->await_target->structured_parent = parent->await_target;
@@ -834,8 +860,9 @@ CancellationTarget next_cancellation_target(CancellationTarget current,
     auto parent = current->structured_parent;
     {
       std::lock_guard<std::mutex> lock(parent->mutex);
-      // Cancellation freezes existing child positions. New registrations append
-      // and inherit cancellation before their first queue publication.
+      // The walk owns current across dispatch, so compaction cannot drop
+      // it. Reload its position under the same lock used to move siblings.
+      // Appended children inherit cancellation before queue publication.
       for (size_t index = current->structured_index + 1;
            index < parent->structured_children.size(); ++index)
         if (auto sibling = parent->structured_children[index].lock())
@@ -1183,6 +1210,8 @@ objc3_service_status objc3_task_register_scope_dependency(
     dependency.direct = member;
     if (dependency_reaches(dependency, owner.get())) return OBJC3_SERVICE_INVALID_ARGUMENT;
     auto ticket = std::make_shared<ObjC3TaskScopeDependency>(member);
+    make_registration_room(owner->scope_dependencies,
+                           [](ObjC3TaskScopeDependency &, size_t) {});
     owner->scope_dependencies.push_back(ticket);
     registration = std::move(ticket);
   } catch (...) {

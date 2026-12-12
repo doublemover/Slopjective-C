@@ -1779,6 +1779,121 @@ void test_cross_group_dependency_cycles() {
   }
 }
 
+void test_structured_registration_during_cancellation() {
+  auto *executor = manual_executor();
+  auto *children = manual_executor();
+  objc3_task_start_options options{};
+  options.struct_size = sizeof(options);
+  options.version = OBJC3_SERVICE_ABI_VERSION;
+  options.executor = executor;
+  options.frame = children;
+  options.destroy = [](void *) {};
+  options.resume = [](objc3_task_t *parent, void *opaque) {
+    auto *destination = static_cast<objc3_executor_t *>(opaque);
+    objc3_task_start_options child{};
+    child.struct_size = sizeof(child);
+    child.version = OBJC3_SERVICE_ABI_VERSION;
+    child.executor = destination;
+    child.resume = [](objc3_task_t *, void *) {};
+    auto spawn = [&] {
+      objc3_task_t *task = nullptr;
+      assert(objc3_task_start_child_on(parent, &child, &task) == OBJC3_SERVICE_OK);
+      return task;
+    };
+    auto drain = [&] {
+      uint32_t work = 0;
+      assert(objc3_executor_pump(destination, UINT32_MAX, &work) == OBJC3_SERVICE_OK);
+    };
+    const objc3_completion success{sizeof(success), OBJC3_SERVICE_ABI_VERSION,
+        OBJC3_COMPLETION_SUCCESS, 0, nullptr, nullptr, nullptr, nullptr};
+    auto finish = [&](objc3_task_t *task) {
+      assert(objc3_task_complete(task, &success) == OBJC3_SERVICE_OK);
+      objc3_task_release(task);
+    };
+
+    // Fill one buffer, then retire the prefix ahead of two live siblings.
+    auto &links = parent->await_target->structured_children;
+    std::vector<objc3_task_t *> tasks;
+    while (tasks.size() < 64 || tasks.size() < links.capacity())
+      tasks.push_back(spawn());
+    drain();
+    auto *last = tasks.back();
+    tasks.pop_back();
+    auto *first = tasks.back();
+    tasks.pop_back();
+    for (auto *task : tasks) finish(task);
+
+    // Pause marking at the first live child. A new registration must
+    // inherit cancellation and preserve the walk's path to its sibling.
+    std::unique_lock<std::mutex> pause(first->await_target->mutex);
+    std::thread cancel([parent] { objc3_task_request_cancel(parent); });
+    while (!objc3_task_is_cancel_requested(parent)) std::this_thread::yield();
+    auto *late = spawn();
+    assert(objc3_task_is_cancel_requested(late));
+    pause.unlock();
+    cancel.join();
+    assert(objc3_task_is_cancel_requested(first));
+    assert(objc3_task_is_cancel_requested(last));
+    assert(links.size() == 3);
+    assert(links[0].lock() == first->await_target);
+    assert(links[1].lock() == last->await_target);
+    assert(first->await_target->structured_index == 0);
+    assert(last->await_target->structured_index == 1);
+    drain();
+    finish(late);
+    const auto capacity = links.capacity();
+    for (size_t i = 0; i < capacity * 4; ++i) {
+      auto *task = spawn();
+      assert(objc3_task_is_cancel_requested(task));
+      drain();
+      finish(task);
+    }
+    assert(links.capacity() == capacity);
+    finish(first);
+    finish(last);
+    assert(objc3_task_complete(parent, &success) == OBJC3_SERVICE_OK);
+  };
+  objc3_task_t *parent = nullptr;
+  assert(objc3_task_start(&options, &parent) == OBJC3_SERVICE_OK);
+  uint32_t work = 0;
+  assert(objc3_executor_pump(executor, 1, &work) == OBJC3_SERVICE_OK && work == 1);
+  objc3_task_release(parent);
+  objc3_executor_release(children);
+  objc3_executor_release(executor);
+}
+
+void test_scope_registration_compaction_preserves_cycles() {
+  using Target = objc3_task::AwaitTarget;
+  auto owner = std::make_shared<Target>(nullptr);
+  auto member = std::make_shared<Target>(nullptr);
+  auto other = std::make_shared<Target>(nullptr);
+  std::shared_ptr<ObjC3TaskScopeDependency> live;
+  assert(objc3_task_register_scope_dependency(owner, member, live) == OBJC3_SERVICE_OK);
+  for (unsigned i = 0; i < 1024; ++i) {
+    std::shared_ptr<ObjC3TaskScopeDependency> transient;
+    assert(objc3_task_register_scope_dependency(owner, other, transient) == OBJC3_SERVICE_OK);
+  }
+  assert(owner->scope_dependencies.size() < 1024);
+  // Put a live obligation after the expired tickets. Checking the first
+  // edge must prune the holes without losing either live obligation.
+  auto sibling = std::make_shared<Target>(nullptr);
+  std::shared_ptr<ObjC3TaskScopeDependency> second;
+  owner->scope_dependencies.reserve(owner->scope_dependencies.size() + 1);
+  assert(objc3_task_register_scope_dependency(owner, sibling, second) == OBJC3_SERVICE_OK);
+  std::shared_ptr<ObjC3TaskScopeDependency> reverse;
+  assert(objc3_task_register_scope_dependency(member, owner, reverse) ==
+         OBJC3_SERVICE_INVALID_ARGUMENT);
+  assert(!reverse);
+  assert(owner->scope_dependencies.size() == 2);
+  assert(objc3_task_register_scope_dependency(sibling, owner, reverse) ==
+         OBJC3_SERVICE_INVALID_ARGUMENT);
+  assert(objc3_task_register_scope_dependency(other, owner, reverse) == OBJC3_SERVICE_OK);
+  live.reset();
+  second.reset();
+  assert(objc3_task_register_scope_dependency(member, owner, live) == OBJC3_SERVICE_OK);
+  assert(owner->scope_dependencies.empty());
+}
+
 void test_scope_cancellation_visits_direct_and_nested_members() {
   struct State {
     objc3_executor_t *executor;
@@ -2381,6 +2496,8 @@ int main() {
   test_interrupted_dependency_waiters_release_registration();
   test_task_dependency_cycle_rejection();
   test_cross_group_dependency_cycles();
+  test_structured_registration_during_cancellation();
+  test_scope_registration_compaction_preserves_cycles();
   test_scope_cancellation_visits_direct_and_nested_members();
   test_implicit_scope_dependency_cycles();
   test_forced_scope_join_retires_body_await();

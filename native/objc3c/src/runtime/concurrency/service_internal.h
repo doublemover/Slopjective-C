@@ -86,7 +86,7 @@ struct objc3_task final {
     // ancestors keep only weak descendant tokens.
     bool cancel_requested{false};
     std::shared_ptr<AwaitTarget> structured_parent;
-    // Protected by structured_parent's mutex; stable after parent cancellation.
+    // Read and reindexed only under structured_parent's mutex.
     size_t structured_index{0};
     std::vector<std::weak_ptr<AwaitTarget>> structured_children;
     // Task dependency graph edges never own the frame or registration.
