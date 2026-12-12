@@ -672,14 +672,18 @@ def main(argv=None):
     consumer_input = pin.add_mutually_exclusive_group(required=True)
     consumer_input.add_argument('--application', type=Path)
     consumer_input.add_argument('--library', type=Path, help='source package manifest importing installed modules')
+    consumer_input.add_argument('--workspace', type=Path)
+    pin.add_argument('--consumer', help='workspace library or @application.NAME importing hosted modules')
     pin.add_argument('--provider', nargs=2, metavar=('MODULE', 'CONTENT_SHA256'), action='append', default=[])
     pin.add_argument('--resolve', action='store_true', help='select unique providers from the pinned index')
-    restore = commands.add_parser('restore', help='install all providers from one registry lock')
+    restore = commands.add_parser('restore', help='install providers from a registry lock or workspace')
     build = commands.add_parser('build', help='restore locked providers, compile and run the consumer')
     build.add_argument('--application', type=Path, required=True)
     build.add_argument('--output-dir', type=Path, required=True)
-    for command in (restore, build):
-        command.add_argument('--lock-file', type=Path, required=True)
+    build.add_argument('--lock-file', type=Path, required=True)
+    inputs = restore.add_mutually_exclusive_group(required=True)
+    inputs.add_argument('--lock-file', type=Path)
+    inputs.add_argument('--workspace', type=Path)
     installation = commands.add_parser('install', help='install a verified package directory or ZIP')
     consumer = commands.add_parser('consume')
     for command in (export, inspection, registry_publish, installation, consumer):
@@ -694,7 +698,7 @@ def main(argv=None):
     fetch.add_argument('--content-sha256', required=True)
     fetch.add_argument('--module', nargs=2, metavar=('NAME', 'PACKAGE'), action='append', required=True)
     for command in (fetch, restore, build):
-        command.add_argument('--store', type=Path, required=True)
+        command.add_argument('--store', type=Path, required=command is not restore)
         command.add_argument('--offline', action='store_true', help='verify the cached index and package without network access')
     installation.add_argument('--store', type=Path, required=True)
     for command in (consumer, build):
@@ -712,9 +716,11 @@ def main(argv=None):
             import package_registry
     try:
         if args.command == 'lock':
-            result = package_registry.make_lock(args.application or args.library, args.index_url,
+            if (args.workspace is None) != (args.consumer is None):
+                parser.error('--workspace and --consumer must be supplied together')
+            result = package_registry.make_lock(args.application or args.library or args.workspace, args.index_url,
                                                 args.index_sha256, args.provider, resolve=args.resolve,
-                                                library=args.library is not None)
+                                                library=args.library is not None, consumer=args.consumer)
         elif args.command == 'install':
             result = install(args.package, args.content_sha256, args.store)
         elif args.command == 'export':
@@ -732,7 +738,12 @@ def main(argv=None):
             if args.command == 'publish':
                 result = publish(sdk, args.build_dir, args.store, selections=args.module)
             elif args.command == 'restore':
-                result = package_registry.restore(sdk, args.lock_file, args.store, offline=args.offline)
+                if (args.lock_file is None) != (args.store is None):
+                    parser.error('--store is required for --lock-file and forbidden for --workspace')
+                if args.workspace:
+                    result = package_registry.restore_workspace(sdk, args.workspace, offline=args.offline)
+                else:
+                    result = package_registry.restore(sdk, args.lock_file, args.store, offline=args.offline)
             elif args.command == 'build':
                 result = package_registry.build(sdk, args.lock_file, args.store, args.application,
                                                 args.output_dir, offline=args.offline, execute=not args.build_only, jobs=args.jobs)

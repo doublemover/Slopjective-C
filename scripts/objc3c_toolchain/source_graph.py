@@ -271,11 +271,11 @@ def source_package(path: Path) -> tuple[dict, str]:
             'units': implementation_sources(config, directory, source)}, manifest_hash
 
 
-def workspace_installs(root: Path, entries: list, manifests: dict) -> tuple[list, dict]:
+def workspace_installs(root: Path, entries: list, manifests: dict, *, restoring=False) -> tuple[list, dict, dict]:
     """Expand checked-in registry locks into exact local directories without contacting the host."""
     if not isinstance(entries, list):
         raise ValueError('binary_packages must be an array of installed package locks')
-    directories, contracts = [], {}
+    directories, contracts, stores = [], {}, {}
     restored = set()
     for item in entries:
         if not isinstance(item, dict) or 'lock_file' not in item:
@@ -290,7 +290,16 @@ def workspace_installs(root: Path, entries: list, manifests: dict) -> tuple[list
         if not isinstance(name, str) or name in contracts:
             raise ValueError('invalid or duplicate workspace registry consumer')
         path = within(root, item['lock_file'], 'registry lock')
-        store = within(root, item['store'], 'registry store', directory=True)
+        if restoring:
+            value = item['store']
+            if not isinstance(value, str) or not value or Path(value).is_absolute() or '..' in Path(value).parts:
+                raise ValueError('registry store requires a relative workspace path')
+            store = (root / value).resolve()
+            if not store.is_relative_to(root) or (store.exists() and not store.is_dir()):
+                raise ValueError('registry store must remain inside the workspace')
+        else:
+            store = within(root, item['store'], 'registry store', directory=True)
+        stores[name] = store
         lock, signature = read_lock(path)
         manifests[path] = signature
         contracts[name] = lock
@@ -299,7 +308,7 @@ def workspace_installs(root: Path, entries: list, manifests: dict) -> tuple[list
             if directory not in restored:
                 directories.append({'directory': directory, 'content_sha256': digest_value})
                 restored.add(directory)
-    return directories, contracts
+    return directories, contracts, stores
 
 
 def application_config(root: Path, app: dict, source_roots: list[Path], label: str) -> dict:
@@ -317,7 +326,7 @@ def application_config(root: Path, app: dict, source_roots: list[Path], label: s
     return app
 
 
-def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
+def workspace_sources(workspace: Path):
     workspace = workspace.resolve(strict=True)
     data, workspace_hash = _read_manifest(workspace)
     optional = {'binary_packages'} if isinstance(data, dict) and 'binary_packages' in data else set()
@@ -328,12 +337,7 @@ def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
         raise ValueError('unsupported source workspace schema')
     root = workspace.parent
     manifests = {workspace: workspace_hash}
-    entries, contracts = workspace_installs(root, data.get('binary_packages', []), manifests)
-    packages, installed = binary_inventory(root, entries)
-    source_roots = list(installed)
-    for directory in installed:
-        manifest_path = directory / 'package.json'
-        manifests[manifest_path] = digest(manifest_path)
+    packages, source_roots = {}, []
     for name in data['packages']:
         path = within(root, name, 'package manifest')
         config, manifest_hash = source_package(path)
@@ -346,7 +350,58 @@ def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
         source_roots.append(directory)
         packages[module] = config
         manifests[path] = manifest_hash
-    libraries, applications = {}, {}
+    applications = {}
+    if product == 'applications':
+        if not isinstance(data['applications'], dict) or not data['applications']:
+            raise ValueError('applications requires a nonempty object of named products')
+        for name, config in sorted(data['applications'].items()):
+            if not NAME.fullmatch(name):
+                raise ValueError('invalid application product name: ' + name)
+            key = APP + '.' + name
+            applications[key] = application_config(root, config, source_roots, key)
+    elif product == 'application':
+        applications[APP] = application_config(root, data['application'], source_roots, 'application')
+    return data, product, manifests, packages, applications, source_roots
+
+
+def hosted_dependencies(config: dict, local: dict) -> list:
+    direct = []
+    for edge in config['dependencies']:
+        provider = local.get(edge['name'])
+        if provider is None:
+            direct.append(edge)
+        elif provider['package'] != edge['package']:
+            raise ValueError('local package identity lock cannot be resolved: ' + edge['name'])
+    return direct
+
+
+def check_contracts(contracts, applications, packages):
+    for name, lock in contracts.items():
+        consumer = applications.get(name) or packages.get(name)
+        if consumer is None or 'binary_sha256' in consumer:
+            raise ValueError('registry lock requires a local consumer: ' + name)
+        consumer = {**consumer, 'dependencies': hosted_dependencies(consumer, packages)}
+        if any(consumer[key] != value for key, value in lock['contract'].items()):
+            raise ValueError('registry contract differs from workspace consumer: ' + name)
+
+
+def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
+    workspace = workspace.resolve(strict=True)
+    root = workspace.parent
+    data, product, manifests, packages, applications, source_roots = workspace_sources(workspace)
+    entries, contracts, _ = workspace_installs(root, data.get('binary_packages', []), manifests)
+    check_contracts(contracts, applications, packages)
+    binaries, installed = binary_inventory(root, entries)
+    if binaries.keys() & packages.keys():
+        raise ValueError('invalid or duplicate source package identity')
+    packages.update(binaries)
+    for directory in installed:
+        if any(directory.is_relative_to(other) or other.is_relative_to(directory) for other in source_roots):
+            raise ValueError('package source roots must be separate')
+        manifest_path = directory / 'package.json'
+        manifests[manifest_path] = digest(manifest_path)
+    source_roots.extend(installed)
+    libraries = {}
     if product == 'libraries':
         if not isinstance(data['libraries'], list) or not data['libraries']:
             raise ValueError('libraries requires a nonempty array of module and package locks')
@@ -358,25 +413,10 @@ def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
             if name in libraries:
                 raise ValueError('duplicate library root: ' + name)
             libraries[name] = item['package']
-    elif product == 'applications':
-        if not isinstance(data['applications'], dict) or not data['applications']:
-            raise ValueError('applications requires a nonempty object of named products')
-        for name, config in sorted(data['applications'].items()):
-            if not NAME.fullmatch(name):
-                raise ValueError('invalid application product name: ' + name)
-            key = APP + '.' + name
-            applications[key] = application_config(root, config, source_roots, key)
-    else:
-        applications[APP] = application_config(root, data['application'], source_roots, 'application')
     available = set(libraries) | {key.removeprefix(APP + '.') for key in applications}
     if len(set(products)) != len(products) or set(products) - available:
         raise ValueError('unknown or duplicate product selection, available products: ' + ', '.join(sorted(available)))
-    for name, lock in contracts.items():
-        consumer = applications.get(name) or packages.get(name)
-        if consumer is None or 'binary_sha256' in consumer:
-            raise ValueError('registry lock requires a local consumer: ' + name)
-        if any(consumer[key] != value for key, value in lock['contract'].items()):
-            raise ValueError('registry contract differs from workspace consumer: ' + name)
+    for lock in contracts.values():
         for module, signature in lock['providers'].items():
             if signature not in packages.get(module, {}).get('binary_owners', set()):
                 raise ValueError('registry provider does not contain the locked module: ' + module)
