@@ -256,6 +256,70 @@ int WithMatches(objc3_text_v2_t text, objc3_text_v2_t needle, Operation operatio
   } catch (const std::bad_alloc &) { return OBJC3_STDLIB_V2_OUT_OF_MEMORY; }
 }
 
+// Advance through the scalar index once even for a match at every byte.
+template <class Emit>
+void ScalarMatches(const TextV2Value &source, const TextV2Value &key,
+                   const TextPattern &pattern, Emit emit) {
+  std::size_t scalar = 0;
+  const auto width = key.scalar_offsets.size() - 1;
+  pattern.Matches(source.bytes, [&](std::size_t byte) {
+    while (source.scalar_offsets[scalar] < byte) ++scalar;
+    emit(scalar, width);
+    scalar += width;
+  });
+}
+
+template <class Emit>
+void LineRanges(const TextV2Value &source, Emit emit) {
+  const auto size = source.scalar_offsets.size() - 1;
+  std::size_t start = 0;
+  for (std::size_t i = 0; i < size; ++i) {
+    const auto byte = source.scalar_offsets[i];
+    const auto *p = source.bytes.data() + byte;
+    // Construction already checked UTF-8, so each lead byte guarantees
+    // the continuation bytes inspected below are present.
+    if (p[0] != 10 && p[0] != 13 && !(p[0] == 0xc2 && p[1] == 0x85) &&
+        !(p[0] == 0xe2 && p[1] == 0x80 && (p[2] == 0xa8 || p[2] == 0xa9)))
+      continue;
+    emit(start, i - start);
+    if (p[0] == 13 && i + 1 < size && p[1] == 10) ++i;
+    start = i + 1;
+  }
+  emit(start, size - start);
+}
+
+template <class Scan>
+int WriteRanges(objc3_text_range_v2_t *ranges, uint64_t capacity,
+                uint64_t *out_count, std::size_t required, Scan scan) {
+  *out_count = required;
+  if (!ranges) return OBJC3_STDLIB_V2_OK;
+  if (capacity < required) return OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
+  std::size_t index = 0;
+  scan([&](std::size_t start, std::size_t length) {
+    ranges[index++] = {start, length};
+  });
+  return OBJC3_STDLIB_V2_OK;
+}
+
+int PatternRanges(objc3_text_v2_t text, objc3_text_v2_t needle, bool split,
+                  objc3_text_range_v2_t *ranges, uint64_t capacity, uint64_t *out_count) {
+  if (!out_count) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *out_count = 0;
+  if (!ranges && capacity) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  return WithMatches(text, needle, [&](const auto &source, const auto &key,
+                                       const auto &pattern, auto matches) {
+    return WriteRanges(ranges, capacity, out_count, matches + split, [&](auto emit) {
+      std::size_t cursor = 0;
+      ScalarMatches(source, key, pattern, [&](auto start, auto width) {
+        if (split) emit(cursor, start - cursor);
+        else emit(start, width);
+        cursor = start + width;
+      });
+      if (split) emit(cursor, source.scalar_offsets.size() - 1 - cursor);
+    });
+  });
+}
+
 }  // namespace
 
 extern "C" objc3_text_v2_t objc3_runtime_stdlib_text_v2_create_utf8(
@@ -531,6 +595,69 @@ extern "C" int objc3_runtime_stdlib_text_v2_count_matches(
   });
 }
 
+extern "C" int objc3_runtime_stdlib_text_v2_match_ranges(
+    objc3_text_v2_t text, objc3_text_v2_t needle, objc3_text_range_v2_t *ranges,
+    uint64_t capacity, uint64_t *out_count) {
+  return PatternRanges(text, needle, false, ranges, capacity, out_count);
+}
+
+extern "C" int objc3_runtime_stdlib_text_v2_split_ranges(
+    objc3_text_v2_t text, objc3_text_v2_t delimiter, objc3_text_range_v2_t *ranges,
+    uint64_t capacity, uint64_t *out_count) {
+  return PatternRanges(text, delimiter, true, ranges, capacity, out_count);
+}
+
+extern "C" int objc3_runtime_stdlib_text_v2_line_ranges(
+    objc3_text_v2_t text, objc3_text_range_v2_t *ranges,
+    uint64_t capacity, uint64_t *out_count) {
+  if (!out_count) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *out_count = 0;
+  if (!ranges && capacity) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  return WithText(text, [&](const TextV2Value &source) {
+    std::size_t required = 0;
+    LineRanges(source, [&](auto, auto) { ++required; });
+    return WriteRanges(ranges, capacity, out_count, required,
+                       [&](auto emit) { LineRanges(source, emit); });
+  });
+}
+
+extern "C" int objc3_runtime_stdlib_text_v2_join_ranges(
+    objc3_text_v2_t text, const objc3_text_range_v2_t *ranges, uint64_t count,
+    objc3_text_v2_t separator, objc3_text_v2_t *out_text) try {
+  if (!out_text) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *out_text = nullptr;
+  if (!ranges && count) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  if (count > kTextV2MaxBytes + 1) return OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
+  return WithText(text, [&](const TextV2Value &source) {
+    return WithText(separator, [&](const TextV2Value &sep) -> int {
+      const auto gaps = count ? count - 1 : 0;
+      if (gaps && sep.bytes.size() > kTextV2MaxBytes / gaps)
+        return OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
+      const auto available = source.scalar_offsets.size() - 1;
+      auto bytes = gaps * sep.bytes.size();
+      auto scalars = gaps * (sep.scalar_offsets.size() - 1);
+      for (uint64_t i = 0; i < count; ++i) {
+        const auto [start, length] = ranges[i];
+        if (start > available || length > available - start)
+          return OBJC3_STDLIB_V2_OUT_OF_BOUNDS;
+        bytes += source.scalar_offsets[start + length] - source.scalar_offsets[start];
+        if (bytes > kTextV2MaxBytes) return OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
+        scalars += length;
+      }
+      auto result = std::make_unique<TextV2Value>();
+      result->bytes.reserve(bytes);
+      result->scalar_offsets.reserve(scalars + 1);
+      result->scalar_offsets.push_back(0);
+      for (uint64_t i = 0; i < count; ++i) {
+        if (i) CopyScalarRange(*result, sep, 0, sep.scalar_offsets.size() - 1);
+        const auto [start, length] = ranges[i];
+        CopyScalarRange(*result, source, start, start + length);
+      }
+      return PublishValidatedText(std::move(result), out_text);
+    });
+  });
+} catch (const std::bad_alloc &) { return OBJC3_STDLIB_V2_OUT_OF_MEMORY; }
+
 extern "C" int objc3_runtime_stdlib_text_v2_replace_all(
     objc3_text_v2_t text, objc3_text_v2_t needle, objc3_text_v2_t replacement,
     objc3_text_v2_t *out_text) {
@@ -549,12 +676,10 @@ extern "C" int objc3_runtime_stdlib_text_v2_replace_all(
       result->scalar_offsets.reserve(source.scalar_offsets.size() - count * removed + count * added);
       result->scalar_offsets.push_back(0);
       std::size_t cursor = 0;
-      if (count) pattern.Matches(source.bytes, [&](std::size_t byte) {
-        auto scalar = cursor;
-        while (source.scalar_offsets[scalar] < byte) ++scalar;
+      if (count) ScalarMatches(source, key, pattern, [&](auto scalar, auto width) {
         CopyScalarRange(*result, source, cursor, scalar);
         CopyScalarRange(*result, insert, 0, added);
-        cursor = scalar + removed;
+        cursor = scalar + width;
       });
       CopyScalarRange(*result, source, cursor, source.scalar_offsets.size() - 1);
       return PublishValidatedText(std::move(result), out_text);

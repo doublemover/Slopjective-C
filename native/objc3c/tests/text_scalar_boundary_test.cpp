@@ -392,11 +392,99 @@ void TextPatterns() {
   for (auto handle : {text, needle, empty, one})
     assert(objc3_runtime_stdlib_text_v2_release_checked(handle) == 0);
 }
+void RecordRanges() {
+  auto make = [](std::string_view bytes) {
+    objc3_text_v2_t text = nullptr;
+    assert(objc3_runtime_stdlib_text_v2_create_utf8_checked(bytes.data(), bytes.size(), &text) == 0);
+    return text;
+  };
+  auto release = [](objc3_text_v2_t text) {
+    assert(objc3_runtime_stdlib_text_v2_release_checked(text) == 0);
+  };
+  const auto empty = make("");
+  const auto comma = make(",");
+  const auto lines = make("A\r\n🙂\n\rα\u0085β\u2028γ\u2029");
+  objc3_text_range_v2_t fields[8] = {{99, 99}};
+  uint64_t n = 0;
+  assert(objc3_runtime_stdlib_text_v2_line_ranges(lines, nullptr, 0, &n) == 0 && n == 7);
+  assert(objc3_runtime_stdlib_text_v2_line_ranges(lines, fields, 6, &n) ==
+         OBJC3_STDLIB_V2_CAPACITY_EXCEEDED && n == 7 && fields[0].start == 99);
+  assert(objc3_runtime_stdlib_text_v2_line_ranges(lines, fields, 7, &n) == 0);
+  const objc3_text_range_v2_t expected[] = {{0,1}, {3,1}, {5,0}, {6,1}, {8,1}, {10,1}, {12,0}};
+  for (unsigned i = 0; i < n; ++i)
+    assert(fields[i].start == expected[i].start && fields[i].count == expected[i].count);
+  objc3_text_v2_t joined = nullptr;
+#ifdef OBJC3_TEXT_CONSTRUCTION_TESTING
+  const auto live = objc3_test_text_live_count();
+  bool completed = false;
+  for (int i = 0; i < 32 && !completed; ++i) {
+    fail_text_allocation = i;
+    const auto status = objc3_runtime_stdlib_text_v2_join_ranges(lines, fields, n, comma, &joined);
+    fail_text_allocation = -1;
+    completed = status == 0;
+    if (completed) release(joined);
+    else assert(status == OBJC3_STDLIB_V2_OUT_OF_MEMORY && !joined);
+    assert(objc3_test_text_live_count() == live);
+  }
+  assert(completed);
+  objc3_test_text_construction_reset();
+#endif
+  assert(objc3_runtime_stdlib_text_v2_join_ranges(lines, fields, n, comma, &joined) == 0);
+  const std::string normalized = "A,🙂,,α,β,γ,";
+#ifdef OBJC3_TEXT_CONSTRUCTION_TESTING
+  assert(objc3_test_text_copied_bytes() == normalized.size() && objc3_test_text_decode_calls() == 0);
+#endif
+  release(lines);
+  assert(Bytes(joined) == std::vector<uint8_t>(normalized.begin(), normalized.end()));
+  release(joined);
+  assert(objc3_runtime_stdlib_text_v2_line_ranges(lines, fields, 8, &n) ==
+         OBJC3_STDLIB_V2_STALE_HANDLE && n == 0);
+  assert(objc3_runtime_stdlib_text_v2_line_ranges(empty, fields, 8, &n) == 0 &&
+         n == 1 && fields[0].count == 0);
+  assert(objc3_runtime_stdlib_text_v2_split_ranges(comma, empty, fields, 8, &n) ==
+         OBJC3_STDLIB_V2_INVALID_ARGUMENT && !n);
+  assert(objc3_runtime_stdlib_text_v2_join_ranges(empty, nullptr, 0, comma, &joined) == 0);
+  assert(Bytes(joined).empty());
+  release(joined);
+  for (const auto &pattern : {std::string("🙂α"), std::string("aa"), std::string(37, 'x'),
+                              std::string("\0", 1)}) {
+    const auto needle = make(pattern);
+    const auto input = pattern + "é" + pattern + pattern + "a" + pattern;
+    const auto source = make(input);
+    assert(objc3_runtime_stdlib_text_v2_match_ranges(source, needle, nullptr, 0, &n) == 0 && n == 4);
+    assert(objc3_runtime_stdlib_text_v2_match_ranges(source, needle, fields, 4, &n) == 0);
+    const auto width = pattern == "🙂α" ? 2 : pattern.size();
+    assert(fields[1].start == width + 1 && fields[1].count == width);
+    assert(objc3_runtime_stdlib_text_v2_split_ranges(source, needle, fields, 4, &n) ==
+           OBJC3_STDLIB_V2_CAPACITY_EXCEEDED && n == 5 && fields[0].count == width);
+    assert(objc3_runtime_stdlib_text_v2_split_ranges(source, needle, fields, 5, &n) == 0);
+    assert(objc3_runtime_stdlib_text_v2_join_ranges(source, fields, n, needle, &joined) == 0);
+    assert(Bytes(joined) == Bytes(source));
+    release(joined);
+    fields[3] = {1, UINT64_MAX};
+    assert(objc3_runtime_stdlib_text_v2_join_ranges(source, fields, n, empty, &joined) ==
+           OBJC3_STDLIB_V2_OUT_OF_BOUNDS && !joined);
+    release(source);
+    release(needle);
+  }
+  const auto huge = make(std::string(1 << 20, ','));
+  assert(objc3_runtime_stdlib_text_v2_split_ranges(huge, comma, nullptr, 0, &n) == 0 &&
+         n == (1 << 20) + 1);
+  const objc3_text_range_v2_t repeated[] = {{0, 1 << 19}, {0, 1 << 19}};
+  assert(objc3_runtime_stdlib_text_v2_join_ranges(huge, repeated, 2, empty, &joined) == 0);
+  release(joined);
+  assert(objc3_runtime_stdlib_text_v2_join_ranges(huge, repeated, 2, comma, &joined) ==
+         OBJC3_STDLIB_V2_CAPACITY_EXCEEDED && !joined);
+  release(huge);
+  release(empty);
+  release(comma);
+}
 }  // namespace
 
 int main() {
   ScalarRanges();
   TextPatterns();
+  RecordRanges();
 #ifdef OBJC3_TEXT_CONSTRUCTION_TESTING
   RawInputRejection();
   ConstructionTransactions();

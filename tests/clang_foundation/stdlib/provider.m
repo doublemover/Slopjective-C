@@ -120,6 +120,17 @@ int stdlib_records(void) {
   assert(objc3_text_suffix(text, 2, &prefix) == 0);
   assert(objc3_runtime_stdlib_text_v2_scalar_at_checked(prefix, 0, &scalar) == 0 && scalar == 0x1f642);
   assert(objc3_runtime_stdlib_text_v2_count_matches(text, prefix, &count) == 0 && count == 1);
+  objc3_text_range_v2_t fields[2];
+  assert(objc3_runtime_stdlib_text_v2_line_ranges(text, fields, 2, &count) == 0 && count == 1);
+  assert(fields[0].count == 3);
+  assert(objc3_runtime_stdlib_text_v2_match_ranges(text, prefix, fields, 2, &count) == 0 && count == 1);
+  assert(fields[0].start == 1 && fields[0].count == 2);
+  assert(objc3_runtime_stdlib_text_v2_split_ranges(text, prefix, fields, 2, &count) == 0 && count == 2);
+  assert(fields[0].count == 1 && fields[1].start == 3 && fields[1].count == 0);
+  assert(objc3_runtime_stdlib_text_v2_join_ranges(text, fields, count, prefix, &joined) == 0);
+  assert(objc3_runtime_stdlib_text_v2_copy_scalars_utf8(joined, 1, 2, copied, sizeof(copied), &count) == 0);
+  assert(count == 5 && copied[0] == bytes[1] && copied[4] == 0);
+  assert(objc3_runtime_stdlib_text_v2_release_checked(joined) == 0);
   assert(objc3_runtime_stdlib_text_v2_replace_all(text, prefix, text, &joined) == 0);
   assert(objc3_runtime_stdlib_text_v2_scalar_count_checked(joined, &count) == 0 && count == 4);
   assert(objc3_runtime_stdlib_text_v2_release_checked(joined) == 0);

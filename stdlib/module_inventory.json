@@ -65,6 +65,7 @@
         "bulk UTF-8 copy, range replacement and builder range append",
         "concatenation",
         "byte and scalar search, nonoverlapping match counts and replacement",
+        "scalar match and split ranges, Unicode line boundaries and ordered range joins",
         "reusable builders",
         "explicit status and ownership"
       ],

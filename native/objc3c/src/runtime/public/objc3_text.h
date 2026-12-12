@@ -70,6 +70,33 @@ int objc3_runtime_stdlib_text_v2_find_bytes(
 // needles are invalid. Replacement bytes are never searched again.
 int objc3_runtime_stdlib_text_v2_count_matches(
     objc3_text_v2_t text, objc3_text_v2_t needle, uint64_t *out_count);
+// Coordinates are Unicode scalars in the original text. No retained owners.
+// Pass NULL and zero capacity to query the required count. Short buffers
+// remain untouched and return CAPACITY_EXCEEDED with the required count.
+typedef struct objc3_text_range_v2 {
+  uint64_t start;
+  uint64_t count;
+} objc3_text_range_v2_t;
+
+// Nonempty literal needles match left to right without overlap. Splitting
+// preserves empty fields, including the final field after a trailing delimiter.
+int objc3_runtime_stdlib_text_v2_match_ranges(
+    objc3_text_v2_t text, objc3_text_v2_t needle, objc3_text_range_v2_t *ranges,
+    uint64_t capacity, uint64_t *out_count);
+int objc3_runtime_stdlib_text_v2_split_ranges(
+    objc3_text_v2_t text, objc3_text_v2_t delimiter, objc3_text_range_v2_t *ranges,
+    uint64_t capacity, uint64_t *out_count);
+// Same empty-field rules. CRLF is one break. Single CR, LF, NEL, LS and PS
+// are breaks. Returned ranges exclude the line terminators.
+int objc3_runtime_stdlib_text_v2_line_ranges(
+    objc3_text_v2_t text, objc3_text_range_v2_t *ranges,
+    uint64_t capacity, uint64_t *out_count);
+// Join up to 1,048,577 ranges in caller order into one independently owned
+// text. Ranges may repeat or overlap. Zero ranges produce an empty text.
+int objc3_runtime_stdlib_text_v2_join_ranges(
+    objc3_text_v2_t text, const objc3_text_range_v2_t *ranges, uint64_t count,
+    objc3_text_v2_t separator, objc3_text_v2_t *out_text);
+
 int objc3_runtime_stdlib_text_v2_replace_all(
     objc3_text_v2_t text, objc3_text_v2_t needle, objc3_text_v2_t replacement,
     objc3_text_v2_t *out_text);

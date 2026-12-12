@@ -174,6 +174,25 @@ Replacement text is never searched again. The result is an owned snapshot,
 including when there are no matches. Long needles use a prefix table to
 bound search time to the combined input and needle lengths.
 
+### Splitting and joining records
+
+Use `objc3_runtime_stdlib_text_v2_match_ranges` for matching spans or
+`objc3_runtime_stdlib_text_v2_split_ranges` for the fields between them.
+A delimiter must be nonempty. Both functions count Unicode scalars and
+return coordinates into the original text. Keep that text alive while
+using the ranges. No field handles need releasing.
+
+Pass a null range buffer and zero capacity to get the number of ranges.
+A short buffer stays untouched and returns the required count. Leading,
+adjacent and trailing delimiters produce empty fields. Empty input produces
+one empty field. `objc3_runtime_stdlib_text_v2_line_ranges` treats CRLF as
+one break and recognizes CR, LF, NEL, line separator and paragraph separator.
+
+`objc3_runtime_stdlib_text_v2_join_ranges` copies selected fields into a new
+owned text, inserting a separator between fields. Reorder or repeat ranges
+to project records. Joining line ranges with LF normalizes line endings and
+preserves a final newline. The result must fit in 1 MiB.
+
 ## Optional and error operations
 
 `okOr(value, factory)` and `orThrow(value, factory)` infer the Optional payload,
