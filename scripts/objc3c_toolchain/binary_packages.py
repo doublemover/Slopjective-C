@@ -700,6 +700,10 @@ def main(argv=None):
     check = commands.add_parser('check-lock', help='compare a shared workspace lock with local declarations offline')
     check.add_argument('--workspace', type=Path, required=True)
     check.add_argument('--index-file', type=Path, help='also verify providers and build compatibility offline')
+    mirror = commands.add_parser('mirror', help='collect or verify locked registry media without an SDK')
+    mirror.add_argument('--lock-file', action='append', type=Path, required=True)
+    mirror.add_argument('--mirror-dir', type=Path, required=True)
+    mirror.add_argument('--offline', action='store_true', help='verify the mirror without writes or network access')
     restore = commands.add_parser('restore', help='install providers from a registry lock or workspace')
     restore.add_argument('--plan', action='store_true', help='verify cached packages and show archive download sizes')
     build = commands.add_parser('build', help='restore locked providers, compile and run the consumer')
@@ -723,10 +727,11 @@ def main(argv=None):
     fetch.add_argument('--content-sha256', required=True)
     fetch.add_argument('--module', nargs=2, metavar=('NAME', 'PACKAGE'), action='append', required=True)
     for command in (fetch, restore, build):
+        command.add_argument('--mirror-dir', type=Path, help='use local registry media for cache misses without network access')
         command.add_argument('--store', type=Path, required=command is not restore)
         command.add_argument('--offline', action='store_true', help='verify the cached index and package without network access')
     installation.add_argument('--store', type=Path, required=True)
-    for command in (consumer, build, restore):
+    for command in (consumer, build, restore, mirror):
         command.add_argument('--jobs', type=int, default=1, help='maximum concurrent workers per phase')
     for command in (consumer, build):
         command.add_argument('--build-only', action='store_true', help='link without running the application')
@@ -735,13 +740,15 @@ def main(argv=None):
     consumer.add_argument('--add-package', nargs=2, metavar=('DIRECTORY', 'CONTENT_SHA256'),
                           action='append', default=[], help='add another exact immutable package lock')
     args = parser.parse_args(argv)
-    if args.command in ('fetch', 'registry-publish', 'lock', 'check-lock', 'restore', 'build'):
+    if args.command in ('fetch', 'registry-publish', 'lock', 'check-lock', 'restore', 'build', 'mirror'):
         if __package__:
             from . import package_registry
         else:
             import package_registry
     try:
-        if args.command == 'check-lock':
+        if args.command == 'mirror':
+            result = package_registry.mirror_locks(args.lock_file, args.mirror_dir, offline=args.offline, jobs=args.jobs)
+        elif args.command == 'check-lock':
             result = package_registry.check_workspace_lock(args.workspace, args.index_file)
         elif args.command == 'lock':
             if args.consumer is not None and args.workspace is None:
@@ -774,16 +781,19 @@ def main(argv=None):
                     parser.error('--store is required for --lock-file and forbidden for --workspace')
                 if args.workspace:
                     result = package_registry.restore_workspace(
-                        sdk, args.workspace, offline=args.offline, jobs=args.jobs, plan_only=args.plan)
+                        sdk, args.workspace, offline=args.offline, jobs=args.jobs, plan_only=args.plan,
+                        mirror=args.mirror_dir)
                 else:
                     result = package_registry.restore(
-                        sdk, args.lock_file, args.store, offline=args.offline, jobs=args.jobs, plan_only=args.plan)
+                        sdk, args.lock_file, args.store, offline=args.offline, jobs=args.jobs, plan_only=args.plan,
+                        mirror=args.mirror_dir)
             elif args.command == 'build':
                 result = package_registry.build(sdk, args.lock_file, args.store, args.application,
-                                                args.output_dir, offline=args.offline, execute=not args.build_only, jobs=args.jobs)
+                                                args.output_dir, offline=args.offline, execute=not args.build_only,
+                                                jobs=args.jobs, mirror=args.mirror_dir)
             elif args.command == 'fetch':
                 result = package_registry.fetch(sdk, args.index_url, args.index_sha256, args.content_sha256,
-                                                args.module, args.store, offline=args.offline)
+                                                args.module, args.store, offline=args.offline, mirror=args.mirror_dir)
             else:
                 additional = tuple((Path(path), signature) for path, signature in args.add_package)
                 result = consume(sdk, args.package, args.content_sha256, args.application, args.output_dir,

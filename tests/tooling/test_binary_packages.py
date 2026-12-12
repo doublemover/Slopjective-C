@@ -861,6 +861,12 @@ def test_registry_lock_online_restore_offline_build_and_recheck(bundle, locked_c
     assert result['registry']['packages'][0]['cache_hit']
     assert result['module_package_content_sha256'] == dict(pins)
     assert json.loads((output / 'consumer-report.json').read_text()) == result
+    mirrored = registry.build(sdk, lock, tmp_path / 'blank', application, output, mirror=host)
+    assert mirrored['executed'] and not mirrored['registry']['packages'][0]['cache_hit']
+    assert mirrored['module_package_content_sha256'] == result['module_package_content_sha256']
+    assert mirrored['executable_sha256'] == result['executable_sha256']
+    with pytest.raises(ValueError, match='disjoint'):
+        registry.build(sdk, lock, relocated, application, host / 'build', mirror=host)
     linked = registry.build(sdk, lock, relocated, application, output, offline=True, execute=False)
     assert not linked['executed'] and not (output / 'execution.log').exists()
     assert linked['executable_sha256'] == result['executable_sha256']
@@ -1758,3 +1764,130 @@ def test_refresh_cannot_switch_build_under_a_retained_module(refresh_client):
     with pytest.raises(ValueError, match='no matching registry provider for fixture.Leaf'):
         resolve(['fixture.Top'])
     assert set(resolve(['fixture.Top', 'fixture.Leaf'])['providers'].values()) == {'e' * 64}
+
+
+def test_mirror_collects_distinct_media_across_shared_and_individual_locks(shared_workspace, tmp_path):
+    sdk, workspace, calls, lock, _ = shared_workspace
+    media = tmp_path / 'portable media'
+    locks = [lock, tmp_path / 'Local.json', tmp_path / '@application.Viewer.json', lock]
+    receipt = registry.mirror_locks(locks, media, jobs=4)
+    assert len(calls) == 2 and receipt['locks'] == sorted({packages.digest(path) for path in locks})
+    assert len(receipt['indexes']) == len(receipt['archives']) == 1
+    assert receipt['archive_bytes'] == receipt['download_bytes'] > 0
+    calls.clear()
+    shutil.rmtree(tmp_path / 'hosted')
+    moved = tmp_path / 'moved'
+    media.rename(moved)
+    before = {path: path.stat().st_mtime_ns for path in moved.rglob('*')}
+    expected = {**receipt, 'download_bytes': 0}
+    assert registry.mirror_locks(locks[::-1], moved, offline=True) == expected
+    assert registry.mirror_locks(locks, moved) == expected
+    result, _ = package_cli(tmp_path, 'default', ['mirror', '--mirror-dir', moved, '--offline',
+        '--lock-file', lock, '--lock-file', locks[1], '--lock-file', locks[2]])
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == expected
+    plan = registry.restore_workspace(sdk, workspace, mirror=moved, plan_only=True)
+    assert plan['download_bytes'] == 0 and [row['action'] for row in plan['packages']] == ['mirror']
+    assert not (tmp_path / 'store').exists()
+    restored = registry.restore_workspace(sdk, workspace, mirror=moved, jobs=3)
+    assert not restored['packages'][0]['cache_hit']
+    assert {path: path.stat().st_mtime_ns for path in moved.rglob('*')} == before
+    shutil.rmtree(moved)
+    assert registry.restore_workspace(sdk, workspace, offline=True)['packages'][0]['cache_hit']
+    assert not calls
+
+
+@pytest.mark.parametrize('damage', ['index', 'archive', 'missing', 'symlink', 'directory-link'])
+def test_mirror_never_replaces_damaged_media_or_falls_back_to_http(hosted_workspace, tmp_path, damage):
+    sdk, workspace, calls = hosted_workspace
+    lock = tmp_path / 'Local.json'
+    media = tmp_path / 'media'
+    registry.mirror_locks([lock], media)
+    calls.clear()
+    archive = next((media / 'archives').glob('*.zip'))
+    if damage == 'index':
+        next(media.glob('index-*.json')).write_bytes(b'{}')
+    elif damage == 'archive':
+        data = archive.read_bytes()
+        archive.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    elif damage == 'missing':
+        archive.unlink()
+    else:
+        path = archive if damage == 'symlink' else archive.parent
+        target = tmp_path / 'substitute'
+        path.rename(target)
+        path.symlink_to(target)
+    with pytest.raises(ValueError):
+        registry.mirror_locks([lock], media, offline=True)
+    for plan in (True, False):
+        with pytest.raises(ValueError):
+            registry.restore_workspace(sdk, workspace, mirror=media, plan_only=plan)
+    assert not calls and not (tmp_path / 'store').exists()
+
+
+def test_mirror_rejects_inconsistent_contracts_before_publication(shared_workspace, tmp_path):
+    sdk, workspace, calls, shared, _ = shared_workspace
+    media = tmp_path / 'media'
+    lock = tmp_path / 'Local.json'
+    value = json.loads(lock.read_bytes())
+    value['contract']['ownership'] = 'mrc'
+    lock.write_text(json.dumps(value))
+    with pytest.raises(ValueError, match='mode lock'):
+        registry.mirror_locks([shared, lock], media)
+    assert not list(media.glob('index-*.json'))
+    assert len(calls) == 2
+    registry.mirror_locks([shared], media)
+    assert len(calls) == 3 and calls[-1].endswith('index.json')
+    with pytest.raises(ValueError, match='disjoint'):
+        registry.restore(sdk, lock, media / 'store', mirror=media)
+    with pytest.raises(ValueError, match='disjoint'):
+        registry.mirror_locks([shared], tmp_path)
+
+
+def test_offline_mirror_requires_local_snapshot_even_before_first_restore(hosted_workspace, tmp_path):
+    sdk, workspace, calls = hosted_workspace
+    media = tmp_path / 'media'
+    with pytest.raises(ValueError, match='pinned index'):
+        registry.mirror_locks([tmp_path / 'Local.json'], media, offline=True)
+    assert not media.exists()
+    media.mkdir()
+    with pytest.raises(ValueError, match='missing mirrored registry snapshot'):
+        registry.restore_workspace(sdk, workspace, mirror=media)
+    assert not calls and not list(media.iterdir())
+
+
+def test_mirror_checks_each_lock_path_even_for_identical_content(hosted_workspace, tmp_path, monkeypatch):
+    first, second = tmp_path / 'Local.json', tmp_path / 'same.json'
+    shutil.copyfile(first, second)
+    original = registry.download_archive
+
+    def changing_lock(*args):
+        second.write_bytes(b'{}')
+        return original(*args)
+
+    monkeypatch.setattr(registry, 'download_archive', changing_lock)
+    media = tmp_path / 'media'
+    with pytest.raises(ValueError, match='lock changed'):
+        registry.mirror_locks([first, second], media)
+    assert not list(media.glob('index-*.json'))
+
+
+def test_mirror_fetch_rechecks_producing_sdk_and_direct_identity(hosted_workspace, tmp_path, monkeypatch):
+    sdk, _, calls = hosted_workspace
+    lock = tmp_path / 'Local.json'
+    media = tmp_path / 'media'
+    registry.mirror_locks([lock], media)
+    calls.clear()
+    value = json.loads(lock.read_bytes())
+    store = tmp_path / 'new'
+    args = (sdk, value['index_url'], value['index_sha256'], value['providers']['fixture.Top'])
+    with pytest.raises(ValueError, match='module identity'):
+        registry.fetch(*args, [('fixture.Top', 'wrong')], store, mirror=media)
+    identity = packages.sdk_identity(sdk)
+    monkeypatch.setattr(packages, 'sdk_identity', lambda _: {**identity, 'seal_sha256': '0' * 64})
+    with pytest.raises(ValueError, match='SDK seal'):
+        registry.fetch(*args, [('fixture.Top', 'top-v1')], store, mirror=media)
+    assert not store.exists()
+    monkeypatch.setattr(packages, 'sdk_identity', lambda _: identity)
+    fetched = registry.fetch(*args, [('fixture.Top', 'top-v1')], store, mirror=media)
+    assert not fetched['cache_hit'] and not calls

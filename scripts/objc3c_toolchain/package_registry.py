@@ -163,8 +163,8 @@ def verify_entry(inspected: dict, entry: dict) -> None:
 
 
 def fetch(sdk: Path, index_url: str, index_sha256: str, expected: str, modules: list,
-          store: Path, *, offline: bool = False) -> dict:
-    return fetch_many(sdk, index_url, index_sha256, {expected: modules}, store, offline=offline)[0]
+          store: Path, *, offline: bool = False, mirror=None) -> dict:
+    return fetch_many(sdk, index_url, index_sha256, {expected: modules}, store, offline=offline, mirror=mirror)[0]
 
 
 def pinned_index(url: str, signature: str, *, cached: bytes | None = None, offline: bool = False) -> tuple[bytes, dict]:
@@ -183,8 +183,8 @@ def pinned_index(url: str, signature: str, *, cached: bytes | None = None, offli
 
 
 def fetch_many(sdk: Path, index_url: str, index_sha256: str, requests: dict, store: Path,
-               *, offline: bool, contract: dict | None = None, jobs: int = 1) -> list[dict]:
-    plan = prepare_fetch(sdk, index_url, index_sha256, requests, store, offline=offline)
+               *, offline: bool, contract: dict | None = None, jobs: int = 1, mirror=None) -> list[dict]:
+    plan = prepare_fetch(sdk, index_url, index_sha256, requests, store, offline=offline, mirror=mirror)
     return install_plans([plan], contract=contract, jobs=jobs)
 
 
@@ -197,9 +197,10 @@ class FetchPlan(NamedTuple):
     cached_index: Path
     cached: bytes | None
     data: bytes
+    mirror: Path | None
 
 
-def prepare_fetch(sdk, index_url, index_sha256, requests, store, *, offline, sdk_data=None, snapshots=None) -> FetchPlan:
+def prepare_fetch(sdk, index_url, index_sha256, requests, store, *, offline, sdk_data=None, snapshots=None, mirror=None) -> FetchPlan:
     """Check every requested identity against one snapshot before downloading any media."""
     http_url(index_url)
     packages.check_hash(index_sha256)
@@ -207,6 +208,10 @@ def prepare_fetch(sdk, index_url, index_sha256, requests, store, *, offline, sdk
         packages.check_hash(expected)
     sdk, store = sdk.resolve(strict=True), store.resolve()
     packages.disjoint(store, sdk)
+    if mirror is not None:
+        mirror = mirror.resolve(strict=True)
+        packages.disjoint(store, mirror)
+        offline = True
     if sdk_data is None:
         sdk_data = packages.sdk_identity(sdk)
     cache = store / '.registry'
@@ -220,9 +225,19 @@ def prepare_fetch(sdk, index_url, index_sha256, requests, store, *, offline, sdk
     if snapshots is not None and cached is None and not offline and key in snapshots:
         data, index = snapshots[key]
     else:
-        data, index = pinned_index(index_url, index_sha256, cached=cached, offline=offline)
+        snapshot = cached
+        if snapshot is None and mirror is not None:
+            snapshot = existing_index(mirror / f'index-{index_sha256}.json')
+            if snapshot is None:
+                raise ValueError('missing mirrored registry snapshot: ' + index_sha256)
+        data, index = pinned_index(index_url, index_sha256, cached=snapshot, offline=offline)
         if snapshots is not None:
             snapshots[key] = (data, index)
+    selected = select_entries(index, requests, sdk_data)
+    return FetchPlan(index_url, index_sha256, selected, store, offline, cached_index, cached, data, mirror)
+
+
+def select_entries(index, requests, sdk_data=None):
     selected = {}
     for expected, modules in requests.items():
         entry = index['packages'].get(expected)
@@ -231,13 +246,15 @@ def prepare_fetch(sdk, index_url, index_sha256, requests, store, *, offline, sdk
         if (not modules or len({name for name, _ in modules}) != len(modules) or
                 any(entry['modules'].get(name) != identity for name, identity in modules)):
             raise ValueError('registry entry does not match the requested module identity locks')
-        if entry['target'] != sdk_data['target'] or entry['sdk_seal'] != sdk_data['seal_sha256']:
+        if sdk_data is not None and (entry['target'] != sdk_data['target'] or entry['sdk_seal'] != sdk_data['seal_sha256']):
             raise ValueError('registry entry requires the exact producing SDK seal and target')
         selected[expected] = entry
     check_module_inventory(selected.values(), {})
     if len({entry['optimization'] for entry in selected.values()}) != 1:
         raise ValueError('consumer packages must share the same optimization')
-    return FetchPlan(index_url, index_sha256, selected, store, offline, cached_index, cached, data)
+    if len({(entry['target'], entry['sdk_seal']) for entry in selected.values()}) != 1:
+        raise ValueError('consumer packages must share the same target and SDK seal')
+    return selected
 
 
 def transfer_groups(plans):
@@ -272,6 +289,9 @@ def describe_transfers(plans):
             if installed.exists() or installed.is_symlink():
                 inspect_cached(installed, expected, entry)
                 action = 'cached'
+            elif plan.mirror is not None:
+                inspect_archive(mirror_archive(plan.mirror, entry), expected, entry)
+                action = 'mirror'
             elif plan.offline:
                 raise ValueError('offline registry replay requires the locked package in the cache')
             elif installed in available:
@@ -301,7 +321,7 @@ def install_plans(plans, *, jobs, contract=None):
         for offset in offsets:
             plan, expected, entry = tasks[offset]
             result = install_entry(plan.url, plan.pin, expected, entry, plan.store,
-                                   offline=plan.offline, publication=stores[plan.store], source=source)
+                                   offline=plan.offline, publication=stores[plan.store], source=source, mirror=plan.mirror)
             source = Path(result[0]['package'])
             completed.append((offset, result))
         return completed
@@ -327,12 +347,46 @@ def install_plans(plans, *, jobs, contract=None):
     return results
 
 
+def mirror_archive(root, entry):
+    archives = root / 'archives'
+    if archives.is_symlink():
+        raise ValueError('mirror archives directory cannot be a symbolic link')
+    return archives / (entry['archive_sha256'] + '.zip')
+
+
+def inspect_archive(archive, expected, entry):
+    if archive.is_symlink() or not archive.is_file():
+        raise ValueError('missing or invalid registry archive: ' + str(archive))
+    if archive.stat().st_size != entry['archive_bytes'] or packages.digest(archive) != entry['archive_sha256']:
+        raise ValueError('registry archive differs from its size or SHA-256 lock')
+    inspection = packages.inspect(archive, expected, [])
+    verify_entry(inspection, entry)
+    return inspection
+
+
+def download_archive(index_url, archive, expected, entry):
+    url = urljoin(index_url, 'archives/' + entry['archive_sha256'] + '.zip')
+    with archive.open('xb') as target, registry_response(url, 'archive') as response:
+        received = 0
+        while chunk := response.read(1024 * 1024):
+            received += len(chunk)
+            if received > entry['archive_bytes']:
+                raise ValueError('registry archive exceeds the pinned byte count')
+            target.write(chunk)
+    return inspect_archive(archive, expected, entry)
+
+
 def install_entry(index_url: str, index_sha256: str, expected: str, entry: dict, store: Path,
-                  *, offline: bool, publication, source: Path | None) -> tuple[dict, dict]:
+                  *, offline: bool, publication, source: Path | None, mirror=None) -> tuple[dict, dict]:
     installed = store / expected
     cache_hit = installed.exists() or installed.is_symlink()
     if cache_hit:
         inspection = inspect_cached(installed, expected, entry)
+    elif mirror is not None:
+        archive = mirror_archive(mirror, entry)
+        inspection = inspect_archive(archive, expected, entry)
+        with publication:
+            packages.install(archive, expected, store)
     elif offline:
         raise ValueError('offline registry replay requires the locked package in the cache')
     elif source is not None:
@@ -344,18 +398,7 @@ def install_entry(index_url: str, index_sha256: str, expected: str, entry: dict,
         store.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='.package-fetch-', dir=store.parent) as temporary:
             archive = Path(temporary) / 'package.zip'
-            url = urljoin(index_url, 'archives/' + entry['archive_sha256'] + '.zip')
-            with archive.open('xb') as target, registry_response(url, 'archive') as response:
-                received = 0
-                while chunk := response.read(1024 * 1024):
-                    received += len(chunk)
-                    if received > entry['archive_bytes']:
-                        raise ValueError('registry archive exceeds the pinned byte count')
-                    target.write(chunk)
-            if received != entry['archive_bytes'] or packages.digest(archive) != entry['archive_sha256']:
-                raise ValueError('registry archive differs from its size or SHA-256 lock')
-            inspection = packages.inspect(archive, expected, [])
-            verify_entry(inspection, entry)
+            inspection = download_archive(index_url, archive, expected, entry)
             with publication:
                 packages.install(archive, expected, store)
     return {'status': 'PASS', 'index_sha256': index_sha256, 'content_sha256': expected,
@@ -510,7 +553,10 @@ def check_workspace_lock(workspace, index_file=None):
 
 def previous_lock(path, shared):
     """Validate a historical lock independently of the current source manifests."""
-    value = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    return validate_previous(json.loads(path.read_bytes(), object_pairs_hook=unique_fields), shared)
+
+
+def validate_previous(value, shared):
     if not shared:
         return validate_lock(value)
     consumers = value.get('consumers') if isinstance(value, dict) else None
@@ -634,7 +680,7 @@ def read_lock(path: Path) -> tuple[dict, str]:
     return validate_lock(json.loads(data, object_pairs_hook=unique_fields)), hashlib.sha256(data).hexdigest()
 
 
-def restore_workspace(sdk: Path, workspace: Path, *, offline: bool = False, jobs: int = 1, plan_only=False) -> dict:
+def restore_workspace(sdk: Path, workspace: Path, *, offline: bool = False, jobs: int = 1, plan_only=False, mirror=None) -> dict:
     """Resolve shared stores once and validate the resulting graph before reporting success."""
     if type(jobs) is not int or jobs < 1:
         raise ValueError('jobs must be a positive integer')
@@ -669,7 +715,7 @@ def restore_workspace(sdk: Path, workspace: Path, *, offline: bool = False, jobs
         url, pin, store = key
         requests = {signature: sorted(edges) for signature, edges in sorted(batches[key].items())}
         prepared[key] = prepare_fetch(sdk, url, pin, requests, store, offline=offline,
-                                      sdk_data=sdk_data, snapshots=snapshots)
+                                      sdk_data=sdk_data, snapshots=snapshots, mirror=mirror)
     plans = [prepared[key] for key in batches]
     check_module_inventory((entry for plan in plans for entry in plan.entries.values()), local)
     if len({entry['optimization'] for plan in plans for entry in plan.entries.values()}) != 1:
@@ -688,7 +734,7 @@ def restore_workspace(sdk: Path, workspace: Path, *, offline: bool = False, jobs
 
 
 def restore(sdk: Path, lock_file: Path, store: Path, *, offline: bool = False,
-            application: Path | None = None, jobs: int = 1, plan_only=False) -> dict:
+            application: Path | None = None, jobs: int = 1, plan_only=False, mirror=None) -> dict:
     if type(jobs) is not int or jobs < 1:
         raise ValueError('jobs must be a positive integer')
     packages.disjoint(store.resolve(), lock_file.resolve(strict=True))
@@ -702,7 +748,7 @@ def restore(sdk: Path, lock_file: Path, store: Path, *, offline: bool = False,
     for edge in contract['dependencies']:
         signature = value['providers'][edge['name']]
         requests.setdefault(signature, []).append((edge['name'], edge['package']))
-    plan = prepare_fetch(sdk, value['index_url'], value['index_sha256'], requests, store, offline=offline)
+    plan = prepare_fetch(sdk, value['index_url'], value['index_sha256'], requests, store, offline=offline, mirror=mirror)
     if plan_only:
         result = describe_transfers([plan])
         if packages.digest(lock_file) != signature_lock:
@@ -716,7 +762,7 @@ def restore(sdk: Path, lock_file: Path, store: Path, *, offline: bool = False,
 
 
 def build(sdk: Path, lock_file: Path, store: Path, application: Path, output: Path,
-          *, offline: bool = False, execute: bool = True, jobs: int = 1) -> dict:
+          *, offline: bool = False, execute: bool = True, jobs: int = 1, mirror=None) -> dict:
     if type(jobs) is not int or jobs < 1:
         raise ValueError('jobs must be a positive integer')
     application = application.resolve(strict=True)
@@ -724,8 +770,88 @@ def build(sdk: Path, lock_file: Path, store: Path, application: Path, output: Pa
     packages.disjoint(store, application.parent)
     packages.disjoint(output, store, application.parent, sdk.resolve(strict=True), lock_file.resolve(strict=True))
     packages.disjoint(store, sdk.resolve(strict=True), lock_file.resolve(strict=True))
+    if mirror is not None:
+        packages.disjoint(output, mirror.resolve(strict=True))
     with packages.consumer_output(output) as report_path:
-        resolution = restore(sdk, lock_file, store, offline=offline, application=application, jobs=jobs)
+        resolution = restore(sdk, lock_file, store, offline=offline, application=application, jobs=jobs, mirror=mirror)
         primary, *additional = [(Path(row['package']), row['content_sha256']) for row in resolution['packages']]
         return packages.consume(sdk, *primary, application, output, additional=tuple(additional), execute=execute, jobs=jobs,
                                 registry_lock=packages.RegistryBuild(lock_file, resolution, report_path))
+
+
+def mirror_locks(lock_files, directory, *, offline=False, jobs=1):
+    """Collect only pinned media, independently of the host architecture and SDK."""
+    if not lock_files or type(jobs) is not int or jobs < 1:
+        raise ValueError('mirror requires registry locks and a positive integer worker count')
+    directory = directory.resolve()
+    inputs, locks, snapshots, transfers = {}, {}, {}, {}
+    consumers = []
+    for path in lock_files:
+        path = path.resolve(strict=True)
+        packages.disjoint(directory, path)
+        data = path.read_bytes()
+        signature = hashlib.sha256(data).hexdigest()
+        if inputs.setdefault(path, signature) != signature:
+            raise ValueError('registry lock changed during mirroring')
+        if signature in locks:
+            continue
+        value = json.loads(data, object_pairs_hook=unique_fields)
+        shared = isinstance(value, dict) and value.get('schema') == WORKSPACE_LOCK_SCHEMA
+        value = validate_previous(value, shared)
+        contracts = list(value['consumers'].values()) if shared else [value['contract']]
+        locks[signature] = (value, contracts)
+
+    for value, contracts in locks.values():
+        url, pin = value['index_url'], value['index_sha256']
+        if pin not in snapshots:
+            cached = existing_index(directory / f'index-{pin}.json')
+            snapshots[pin] = pinned_index(url, pin, cached=cached, offline=offline)
+        requests = {}
+        for contract in contracts:
+            for edge in contract['dependencies']:
+                expected = value['providers'][edge['name']]
+                requests.setdefault(expected, set()).add((edge['name'], edge['package']))
+        entries = select_entries(snapshots[pin][1], requests)
+        archives = []
+        for expected, entry in entries.items():
+            sha = entry['archive_sha256']
+            _, prior, metadata = transfers.setdefault(sha, (url, expected, entry))
+            if prior != expected or metadata != entry:
+                raise ValueError('conflicting registry locks for archive ' + sha)
+            archives.append(sha)
+        consumers.append((contracts, archives))
+
+    def collect(sha):
+        url, expected, entry = transfers[sha]
+        archive = mirror_archive(directory, entry)
+        if offline or archive.exists() or archive.is_symlink():
+            return inspect_archive(archive, expected, entry), 0
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=archive.parent) as temporary:
+            staged = Path(temporary) / 'package.zip'
+            inspection = download_archive(url, staged, expected, entry)
+            try:
+                os.link(staged, archive)
+            except FileExistsError:
+                inspection = inspect_archive(archive, expected, entry)
+        return inspection, entry['archive_bytes']
+
+    names = sorted(transfers)
+    with ThreadPoolExecutor(max_workers=min(jobs, len(names))) as workers:
+        collected = dict(zip(names, workers.map(collect, names), strict=True))
+    for contracts, archives in consumers:
+        rows = {}
+        for sha in archives:
+            inspection = collected[sha][0]
+            packages.merge_modules(rows, {row['module']['canonical_name']: row for row in inspection['modules']})
+        for contract in contracts:
+            packages.consumer_order(rows, contract, contract['dependencies'])
+    if any(packages.digest(path) != signature for path, signature in inputs.items()):
+        raise ValueError('registry lock changed during mirroring')
+    if not offline:
+        for data, _ in snapshots.values():
+            publish_snapshot(directory, data)
+    return {'schema': 'objc3c.registry-mirror.v1', 'status': 'PASS', 'locks': sorted(locks),
+            'indexes': sorted(snapshots), 'archives': names,
+            'archive_bytes': sum(entry['archive_bytes'] for _, _, entry in transfers.values()),
+            'download_bytes': sum(size for _, size in collected.values())}

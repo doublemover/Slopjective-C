@@ -316,3 +316,57 @@ refresh options work with `--application`, `--library` and individual
 workspace consumers. Use a previous lock of the corresponding kind.
 Resolution checks the pinned index. Restore verifies the archives and
 installed files.
+
+## Prepare an offline mirror for empty stores
+
+Use `mirror` on a connected machine to collect the exact snapshots and
+archives required by one or more locks. The command needs the package CLI
+and the lock files. It does not need the producing SDK, workspace sources
+or a populated package store. Repeat `--lock-file` for application, library
+or shared workspace locks.
+
+```sh
+objc3c-package mirror --lock-file dependencies.lock.json \
+  --lock-file tools.lock.json --mirror-dir ./media --jobs 4
+```
+
+The mirror contains `index-INDEX_SHA256.json` snapshots and
+`archives/ARCHIVE_SHA256.zip` files. It retains the complete pinned index
+bytes but downloads only the archives selected by the locks. Locks can
+target different SDKs. Each lock must resolve to a compatible set of
+providers. The receipt lists distinct lock, index and archive digests.
+`archive_bytes` counts required archives once each. `download_bytes`
+counts archive bytes fetched during this invocation.
+
+For CI, transfer the mirror as one artifact and use the original committed
+locks on each worker. Verify the media without network access or writes,
+then preview and perform a workspace restore.
+
+```sh
+objc3c-package mirror --offline --mirror-dir ./media \
+  --lock-file dependencies.lock.json --lock-file tools.lock.json
+objc3c-package restore --workspace workspace.json --mirror-dir ./media --plan
+objc3c-package restore --workspace workspace.json --mirror-dir ./media --jobs 4
+```
+
+`--mirror-dir` on `restore`, `fetch` or `build` disables HTTP requests.
+An existing valid store entry takes priority. For a cache miss the worker
+checks the pinned snapshot, archive size and digest, package contents,
+module identities and compatibility with its SDK. A restore plan marks
+these transfers as `mirror` with zero download bytes. Missing or damaged
+media fails the operation. Keep the mirror outside the destination store
+and build directory.
+
+After restoration the store works with `--offline` alone. To build a single
+locked client directly from a mirror, use the following command.
+
+```sh
+objc3c-package build --application client/application.json \
+  --lock-file dependencies.lock.json --mirror-dir ./media \
+  --store ./installed --output-dir ./build --jobs 4
+```
+
+Reusing a mirror directory verifies existing media and fetches only missing
+files. Interrupted collections can leave verified archives for retry.
+Snapshots are published after the selected archives and consumer contracts
+verify. Use a fresh directory to distribute only the current selection.

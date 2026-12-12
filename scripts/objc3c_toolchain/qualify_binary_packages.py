@@ -324,13 +324,31 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
         library_lock = registry_command(sdk, root, 'lock', '--library', str(provider_manifest), '--index-url', url,
                                         '--index-sha256', publication['index_sha256'], '--resolve')
         packages.write_json(root / 'library.lock.json', library_lock)
+        mirror = root / 'locked media'
+        collect = ['mirror', '--lock-file', str(lock_file), '--lock-file', str(root / 'library.lock.json'),
+                   '--jobs', '2', '--mirror-dir']
+        media = registry_command(sdk, root, *collect, str(mirror))
+        if len(media['archives']) != 2 or media['download_bytes'] != plan['download_bytes']:
+            raise ValueError('registry mirror did not share locked archives across consumers')
         restored = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(store),
                                     '--jobs', '2')
         if len(restored['packages']) != 2 or any(row['cache_hit'] for row in restored['packages']):
             raise ValueError('cold registry restore did not fetch both independent providers')
     shutil.rmtree(host)
+    moved = root / 'moved media'
+    mirror.rename(moved)
+    verified = registry_command(sdk, root, *collect, str(moved), '--offline')
+    if verified != {**media, 'download_bytes': 0}:
+        raise ValueError('relocated registry mirror failed offline verification')
+    mirror_store = root / 'empty store'
+    hydrated = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(mirror_store),
+                                '--mirror-dir', str(moved), '--jobs', '2')
+    if hydrated['providers'] != restored['providers'] or any(row['cache_hit'] for row in hydrated['packages']):
+        raise ValueError('offline mirror did not populate a fresh store')
+    shutil.rmtree(moved)
+    shutil.rmtree(store)
     relocated = root / 'moved providers'
-    store.rename(relocated)
+    mirror_store.rename(relocated)
     replay = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(relocated),
                               '--plan', '--offline')
     if replay['download_bytes'] or [row['action'] for row in replay['packages']] != ['cached', 'cached']:
@@ -352,7 +370,7 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
     return {'status': 'PASS', 'index_sha256': receipt['index_sha256'], 'lock_sha256': receipt['lock_sha256'],
             'providers': receipt['providers'], 'executable_sha256': built['executable_sha256'],
             'offline': True, 'stale_identity_rejected': True, 'local_index_reproduced': True,
-            'retained_providers': review['unchanged_modules'],
+            'retained_providers': review['unchanged_modules'], 'mirror_archives': media['archives'],
             'cold_download_bytes': plan['download_bytes'], 'offline_download_bytes': replay['download_bytes']}
 
 
