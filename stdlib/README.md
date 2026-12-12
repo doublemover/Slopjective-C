@@ -286,6 +286,15 @@ by a combining accent can span multiple scalars. `objc3_text_prefix`,
 the requested count. Release each successful snapshot with
 `objc3_runtime_stdlib_text_v2_release_checked`.
 
+Use `objc3_runtime_stdlib_text_v2_with_utf8` for immediate access to a
+whole string or `objc3_runtime_stdlib_text_v2_with_scalars_utf8` for a range.
+The callback receives a pointer, a byte count and your context. It runs once
+for a valid range, including an empty one. The runtime returns its status
+unchanged. Use the byte count even when writing to a C stream. The buffer
+can contain NUL and has no guaranteed terminator. The bytes stay valid until
+the callback returns, even if it releases the text. Copy any bytes you need
+afterward.
+
 For example, copy a single scalar into a four-byte buffer. The returned byte
 count includes all bytes of the scalar. The function adds no terminator.
 

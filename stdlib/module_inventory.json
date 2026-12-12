@@ -63,6 +63,7 @@
         "byte/scalar counts",
         "scalar prefixes, suffixes, slices and clamped drops",
         "scalar lookup and UTF-8 byte boundary conversion",
+        "scoped zero-copy UTF-8 reads of whole strings and scalar ranges",
         "bulk UTF-8 copy, range replacement and builder range append",
         "concatenation",
         "byte and scalar search, nonoverlapping match counts and replacement",

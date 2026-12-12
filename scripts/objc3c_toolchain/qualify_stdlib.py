@@ -27,12 +27,18 @@ STDLIB_SOURCES = ('provider.h', 'provider.m', 'client.m', 'factory-contract.m',
 
 
 def check_frequencies(executable, output, env, commands):
+    # Exercise a stable tie across several storage chunks and index resizes.
+    labels = [f'item-{i}' for i in range(129)]
+    repeated = labels[::3]
+    singles = [label for i, label in enumerate(labels) if i % 3]
+    ranked = ''.join(f'2\t{x}\n' for x in repeated) + ''.join(f'1\t{x}\n' for x in singles)
     cases = (
         ('empty', [], b'', b''),
         ('tie', ['茶', 'café', '🍐', 'café', '茶', '🍐', '茶'],
          '3\t茶\n2\tcafé\n2\t🍐\n'.encode(), b''),
         ('exact', ['é', 'e\u0301', '', 'e\u0301', ''],
          '2\te\u0301\n2\t\n1\té\n'.encode(), b''),
+        ('chunks', labels + repeated[::-1], ranked.encode(), b''),
         ('invalid', [b'valid', b'\xc3'], b'', b'cannot read argument 2 as UTF-8 text\n'),
     )
     for name, arguments, stdout, stderr in cases:

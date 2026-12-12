@@ -10,6 +10,11 @@ static objc3_service_status descending(const void *left, const void *right,
   return objc3_generic_i64_compare(right, left, context, order);
 }
 
+static int write_label(const char *bytes, uint64_t length, void *context) {
+  FILE *file = context;
+  return fwrite(bytes, 1, length, file) != length || fputc('\n', file) == EOF;
+}
+
 static int print_row(objc3_generic_array_t labels, objc3_generic_array_t counts,
                      uint64_t index) {
   int64_t count;
@@ -18,16 +23,8 @@ static int print_row(objc3_generic_array_t labels, objc3_generic_array_t counts,
       objc3_generic_array_get(labels, index, &label)) return 1;
   defer { objc3_runtime_stdlib_text_v2_release_checked(label); }
 
-  uint64_t bytes, scalars;
-  if (objc3_runtime_stdlib_text_v2_byte_count_checked(label, &bytes) ||
-      objc3_runtime_stdlib_text_v2_scalar_count_checked(label, &scalars)) return 1;
-  char *buffer = malloc(bytes + 1);
-  if (!buffer) return 1;
-  defer { free(buffer); }
-  if (objc3_runtime_stdlib_text_v2_copy_scalars_utf8(
-          label, 0, scalars, buffer, bytes, &bytes)) return 1;
-  buffer[bytes] = '\0';
-  return printf("%" PRId64 "\t%s\n", count, buffer) < 0;
+  if (printf("%" PRId64 "\t", count) < 0) return 1;
+  return objc3_runtime_stdlib_text_v2_with_utf8(label, write_label, stdout);
 }
 
 static int rank_labels(objc3_generic_array_t input) {

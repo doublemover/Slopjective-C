@@ -523,7 +523,56 @@ void RecordRanges() {
 }
 }  // namespace
 
+static void TestBorrowedText() {
+  constexpr char input[] = "A茶\0🍐";
+  struct Read {
+    objc3_text_v2_t text = nullptr;
+    unsigned visits = 0;
+  } read;
+  assert(objc3_runtime_stdlib_text_v2_create_utf8_checked(
+      input, sizeof(input) - 1, &read.text) == 0);
+  auto empty = [](const char *bytes, uint64_t length, void *) {
+    assert(bytes && !length);
+    return 17;
+  };
+  auto visit = [](const char *bytes, uint64_t length, void *context) {
+    auto &read = *static_cast<Read *>(context);
+    ++read.visits;
+    assert(length == sizeof(input) - 1);
+    auto nested = [](const char *range, uint64_t size, void *base) {
+      assert(range == *static_cast<const char **>(base) + 1);
+      assert(std::string_view(range, size) == std::string_view("茶\0", 4));
+      return 23;
+    };
+    assert(objc3_runtime_stdlib_text_v2_with_scalars_utf8(
+        read.text, 1, 2, nested, &bytes) == 23);
+    assert(objc3_runtime_stdlib_text_v2_release_checked(read.text) == 0);
+    assert(std::string_view(bytes, length) == std::string_view("A茶\0🍐", 9));
+    return 42;
+  };
+#ifdef OBJC3_TEXT_CONSTRUCTION_TESTING
+  objc3_test_text_construction_reset();
+#endif
+  assert(objc3_runtime_stdlib_text_v2_with_utf8(read.text, nullptr, nullptr) ==
+         OBJC3_STDLIB_V2_INVALID_ARGUMENT);
+  assert(objc3_runtime_stdlib_text_v2_with_scalars_utf8(
+      read.text, 4, 0, empty, nullptr) == 17);
+  assert(objc3_runtime_stdlib_text_v2_with_scalars_utf8(
+      read.text, 1, UINT64_MAX, visit, &read) == OBJC3_STDLIB_V2_OUT_OF_BOUNDS);
+  assert(objc3_runtime_stdlib_text_v2_with_utf8(read.text, visit, &read) == 42);
+  assert(objc3_runtime_stdlib_text_v2_with_utf8(read.text, visit, &read) ==
+         OBJC3_STDLIB_V2_STALE_HANDLE);
+  assert(read.visits == 1);
+#ifdef OBJC3_TEXT_CONSTRUCTION_TESTING
+  assert(objc3_test_text_copied_bytes() == 0 && objc3_test_text_decode_calls() == 0);
+#endif
+  assert(objc3_runtime_stdlib_text_v2_create_utf8_checked("", 0, &read.text) == 0);
+  assert(objc3_runtime_stdlib_text_v2_with_utf8(read.text, empty, nullptr) == 17);
+  assert(objc3_runtime_stdlib_text_v2_release_checked(read.text) == 0);
+}
+
 int main() {
+  TestBorrowedText();
   ScalarRanges();
   TextPatterns();
   RecordRanges();

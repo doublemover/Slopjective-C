@@ -600,6 +600,32 @@ extern "C" int objc3_runtime_stdlib_text_v2_scalar_at_checked(
   });
 }
 
+namespace {
+int VisitBytes(const TextV2Value &value, size_t first, size_t last,
+               objc3_text_v2_utf8_visitor visitor, void *context) {
+  const char *bytes = first == last ? "" :
+      reinterpret_cast<const char *>(value.bytes.data() + first);
+  return visitor(bytes, last - first, context);
+}
+}  // namespace
+
+extern "C" int objc3_runtime_stdlib_text_v2_with_utf8(
+    objc3_text_v2_t text, objc3_text_v2_utf8_visitor visitor, void *context) {
+  if (!visitor) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  return WithText(text, [&](const auto &value) {
+    return VisitBytes(value, 0, value.bytes.size(), visitor, context);
+  });
+}
+
+extern "C" int objc3_runtime_stdlib_text_v2_with_scalars_utf8(
+    objc3_text_v2_t text, uint64_t start, uint64_t count,
+    objc3_text_v2_utf8_visitor visitor, void *context) {
+  if (!visitor) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  return WithScalarRange(text, start, count, [&](const auto &value, auto first, auto last) {
+    return VisitBytes(value, first, last, visitor, context);
+  });
+}
+
 extern "C" int objc3_runtime_stdlib_text_v2_copy_scalars_utf8(
     objc3_text_v2_t text, uint64_t start, uint64_t count,
     char *destination, uint64_t capacity, uint64_t *out_count) {

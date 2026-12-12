@@ -45,6 +45,18 @@ int objc3_runtime_stdlib_text_v2_scalar_index_at_byte(
     objc3_text_v2_t text, uint64_t byte_offset, uint64_t *out_scalar_index);
 int objc3_runtime_stdlib_text_v2_scalar_at_checked(
     objc3_text_v2_t text, uint64_t index, uint32_t *out_scalar);
+// Borrow the immutable bytes synchronously, without copying. The pointer is
+// non-null even for empty ranges and is valid only during the call. Use the
+// length, since bytes may contain NUL and have no guaranteed terminator.
+// On success the visitor runs once and its status is returned unchanged.
+// Invalid arguments, handles and ranges never invoke the visitor.
+typedef int (*objc3_text_v2_utf8_visitor)(const char *bytes, uint64_t byte_count,
+                                          void *context);
+int objc3_runtime_stdlib_text_v2_with_utf8(
+    objc3_text_v2_t text, objc3_text_v2_utf8_visitor visitor, void *context);
+int objc3_runtime_stdlib_text_v2_with_scalars_utf8(
+    objc3_text_v2_t text, uint64_t start_scalar, uint64_t scalar_count,
+    objc3_text_v2_utf8_visitor visitor, void *context);
 // Copy a complete range without a terminator. Pass NULL and zero capacity to
 // query the size. An undersized buffer is untouched and returns the required
 // count with CAPACITY_EXCEEDED.
