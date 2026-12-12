@@ -22,7 +22,8 @@ typedef enum objc3_generic_collection_status {
   OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY = 7,
   OBJC3_GENERIC_COLLECTION_MUTATED_DURING_ITERATION = 8,
   OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION = 9,
-  OBJC3_GENERIC_COLLECTION_CONCURRENT_ADVANCE = 10
+  OBJC3_GENERIC_COLLECTION_CONCURRENT_ADVANCE = 10,
+  OBJC3_GENERIC_COLLECTION_NOT_FOUND = 11
 } objc3_generic_collection_status;
 
 /* Source and destination elements use descriptor stride align_up(size,
@@ -49,11 +50,109 @@ objc3_generic_collection_status objc3_generic_array_count(
  * failures leave it uninitialized. */
 objc3_generic_collection_status objc3_generic_array_get(
     objc3_generic_array_t array, uint64_t index, void *out_element);
+/* These operations pin one array version and visit elements in index order
+ * without holding locks. input_ops must match the stored layout and callbacks.
+ * Borrowed input slots and context must not escape the call. A predicate writes
+ * 0 or 1. A transform initializes one owned destination only on success.
+ * No callback may throw across the C ABI. */
+typedef objc3_service_status (*objc3_generic_predicate_fn)(
+    const void *element, uint64_t index, void *context, int *out_matches);
+typedef objc3_service_status (*objc3_generic_transform_fn)(
+    const void *element, uint64_t index, void *context, void *destination);
+
+/* Visit a pinned version in order. A failed visit stops traversal. Earlier
+ * changes made by the visitor to its own context remain visible. */
+typedef objc3_service_status (*objc3_generic_visit_fn)(
+    const void *element, uint64_t index, void *context);
+objc3_generic_collection_status objc3_generic_array_for_each(
+    objc3_generic_array_t array, const objc3_value_ops *input_ops,
+    objc3_generic_visit_fn visit, void *context);
+
+/* Filter preserves order. Map may change the element type. Release each
+ * successful output independently. Failure publishes no partial array. */
+objc3_generic_collection_status objc3_generic_array_filter(
+    objc3_generic_array_t array, const objc3_value_ops *input_ops,
+    objc3_generic_predicate_fn predicate, void *context, objc3_generic_array_t *out);
+objc3_generic_collection_status objc3_generic_array_map(
+    objc3_generic_array_t array, const objc3_value_ops *input_ops,
+    const objc3_value_ops *output_ops, objc3_generic_transform_fn transform,
+    void *context, objc3_generic_array_t *out);
+/* First index returns NOT_FOUND and UINT64_MAX on a miss. Any and all
+ * short-circuit. An empty array satisfies all and does not satisfy any. */
+objc3_generic_collection_status objc3_generic_array_first_index(
+    objc3_generic_array_t array, const objc3_value_ops *input_ops,
+    objc3_generic_predicate_fn predicate, void *context, uint64_t *out_index);
+objc3_generic_collection_status objc3_generic_array_count_if(
+    objc3_generic_array_t array, const objc3_value_ops *input_ops,
+    objc3_generic_predicate_fn predicate, void *context, uint64_t *out_count);
+objc3_generic_collection_status objc3_generic_array_any(
+    objc3_generic_array_t array, const objc3_value_ops *input_ops,
+    objc3_generic_predicate_fn predicate, void *context, int *out_any);
+objc3_generic_collection_status objc3_generic_array_all(
+    objc3_generic_array_t array, const objc3_value_ops *input_ops,
+    objc3_generic_predicate_fn predicate, void *context, int *out_all);
+
+/* Compare borrowed, initialized elements using a consistent total order.
+ * Set out_order negative, zero or positive. Context is borrowed for the call.
+ * Callbacks run outside locks and must not throw or mutate the input slots. */
+typedef objc3_service_status (*objc3_generic_compare_fn)(
+    const void *left, const void *right, void *context, int *out_order);
+
+/* Stable sorting compares one pinned version. In-place sort preserves views
+ * when already ordered and checks for competing edits before publication.
+ * Sorted and gather return independent arrays requiring release. */
+objc3_generic_collection_status objc3_generic_array_sort(
+    objc3_generic_array_t array, objc3_generic_compare_fn compare, void *context);
+objc3_generic_collection_status objc3_generic_array_sorted(
+    objc3_generic_array_t array, objc3_generic_compare_fn compare, void *context,
+    objc3_generic_array_t *out_array);
+/* Query length with NULL indices and zero capacity. On success, indices[i]
+ * names the original position of sorted element i. Short buffers and failed
+ * comparisons leave indices untouched. Gather accepts repeats and subsets. */
+objc3_generic_collection_status objc3_generic_array_sorted_indices(
+    objc3_generic_array_t array, objc3_generic_compare_fn compare, void *context,
+    uint64_t *indices, uint64_t capacity, uint64_t *out_count);
+objc3_generic_collection_status objc3_generic_array_gather(
+    objc3_generic_array_t array, const uint64_t *indices, uint64_t count,
+    objc3_generic_array_t *out_array);
+/* Binary search requires an array already sorted by compare. On a miss,
+ * start is the insertion position and count is zero. */
+objc3_generic_collection_status objc3_generic_array_equal_range(
+    objc3_generic_array_t array, const void *key, objc3_generic_compare_fn compare,
+    void *context, uint64_t *out_start, uint64_t *out_count);
+
 /* Arrays keep immutable 32-element chunks behind a persistent index. Append
  * and set copy at most 32 payloads and one three-node metadata path; readers
- * retain their original snapshot until completion. Ordered remove still shifts
- * and copies the remaining elements. Publication checks the captured generation;
- * callbacks and retired-payload destruction run outside runtime locks. */
+ * retain their original snapshot until completion. Range edits share unchanged
+ * aligned chunks and copy inserted or shifted payloads and edge chunks.
+ * Publication checks the captured generation. Callbacks and retired-payload
+ * destruction run outside runtime locks. */
+/* Snapshot creates an independently mutable handle sharing immutable storage.
+ * Release it with objc3_generic_array_release. Requires a copyable descriptor.
+ * Range edits borrow elements using the same stride as create. Empty edits
+ * preserve the generation. Failed copies never publish a partial change. */
+objc3_generic_collection_status objc3_generic_array_snapshot(
+    objc3_generic_array_t array, objc3_generic_array_t *out_snapshot);
+/* Range snapshots and concatenations return independent arrays. Two-array
+ * operations require matching layouts and callbacks. Read both inputs before
+ * editing, even for overlapping ranges of the same array. Complete aligned
+ * chunks are shared. Copy failures leave the destination unchanged. */
+objc3_generic_collection_status objc3_generic_array_snapshot_range(
+    objc3_generic_array_t array, uint64_t start, uint64_t count,
+    objc3_generic_array_t *out_snapshot);
+objc3_generic_collection_status objc3_generic_array_concat(
+    objc3_generic_array_t left, objc3_generic_array_t right,
+    objc3_generic_array_t *out_array);
+objc3_generic_collection_status objc3_generic_array_append_array(
+    objc3_generic_array_t array, objc3_generic_array_t source);
+objc3_generic_collection_status objc3_generic_array_replace_from(
+    objc3_generic_array_t array, uint64_t start, uint64_t removed,
+    objc3_generic_array_t source, uint64_t offset, uint64_t count);
+objc3_generic_collection_status objc3_generic_array_replace_range(
+    objc3_generic_array_t array, uint64_t start, uint64_t removed,
+    const void *elements, uint64_t count);
+objc3_generic_collection_status objc3_generic_array_append_many(
+    objc3_generic_array_t array, const void *elements, uint64_t count);
 objc3_generic_collection_status objc3_generic_array_set(
     objc3_generic_array_t array, uint64_t index, const void *element);
 objc3_generic_collection_status objc3_generic_array_append(

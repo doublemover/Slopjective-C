@@ -29,6 +29,8 @@ def test_partial_modules_track_release_evidence_not_undefined_extensions():
 
 @pytest.mark.parametrize('module,prefix', [
     ('objc3.core', 'OBJC3_STDLIB_VERSION'),
+    ('objc3.collections', 'OBJC3_COLLECTIONS_MODULE_SEMVER'),
+    ('objc3.text', 'OBJC3_TEXT_MODULE_SEMVER'),
     ('objc3.keypath', 'OBJC3_KEYPATH_MODULE_SEMVER'),
 ])
 def test_public_module_version_macros_match_inventory(module, prefix):
@@ -49,7 +51,7 @@ def test_failed_library_gate_replaces_success_and_reclaims_temporary_files(
     fixture = sdk / 'share/objc3c/examples/stdlib'
     fixture.mkdir(parents=True)
     (sdk / 'objc3-sdk.json').write_text(json.dumps({'seal_sha256': 'a' * 64}))
-    for name in ('provider.h', 'provider.m', 'client.m', 'factory-contract.m', 'system-contract.m'):
+    for name in qualification.STDLIB_SOURCES:
         (fixture / name).write_text('fixture')
     output = tmp_path / 'evidence'
     output.mkdir()
@@ -80,3 +82,41 @@ def test_failed_library_gate_replaces_success_and_reclaims_temporary_files(
     record = report['commands'][-1]
     assert record['log_sha256'] == qualification.packages.digest(
         output / (record['name'] + '.log'))
+
+
+def test_development_headers_use_only_one_module_map(tmp_path, monkeypatch):
+    sdk = tmp_path / 'sdk'
+    includes = tmp_path / 'development'
+    fixture = tmp_path / 'fixtures'
+    for directory in (sdk / 'include/objc', sdk / 'include/objc3', includes / 'objc3',
+                      sdk / 'bin', sdk / 'lib', fixture):
+        directory.mkdir(parents=True)
+    for path in (sdk / 'include/objc3', includes / 'objc3'):
+        (path / 'module.modulemap').write_text('module objc3 {}')
+    (sdk / 'objc3-sdk.json').write_text(json.dumps({'seal_sha256': 'a' * 64}))
+    (sdk / 'bin/clang').write_text('compiler')
+    (sdk / 'lib/libobjc3_runtime_services.a').write_text('library')
+    for name in qualification.STDLIB_SOURCES:
+        (fixture / name).write_text('fixture')
+
+    def run(argv, **kwargs):
+        paths = [Path(arg[2:]) for arg in argv if arg.startswith('-I')]
+        assert [path for path in paths if (path / 'objc3/module.modulemap').exists()] == [includes]
+        assert any((path / 'objc').resolve() == sdk / 'include/objc' for path in paths)
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(qualification.subprocess, 'run', run)
+    with pytest.raises(ValueError, match='standard library failed'):
+        qualification.qualify(sdk, tmp_path / 'results', include_root=includes, fixture=fixture)
+
+@pytest.mark.parametrize('code,stdout,stderr', [
+    (0, b'unexpected', b''), (0, b'', b'warning'), (-11, b'', b''), (1, b'', b''),
+])
+def test_frequency_example_checks_exact_process_result(tmp_path, monkeypatch, code, stdout, stderr):
+    monkeypatch.setattr(qualification.subprocess, 'run', lambda *args, **kwargs:
+                        SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr))
+    commands = []
+    with pytest.raises(ValueError, match='frequency example failed: empty'):
+        qualification.check_frequencies(tmp_path / 'program', tmp_path, {}, commands)
+    assert commands[0]['exit_code'] == code
+    assert (tmp_path / 'frequencies-empty.log').read_bytes() == stdout + stderr

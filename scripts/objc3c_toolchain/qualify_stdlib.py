@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 from pathlib import Path
@@ -19,6 +20,43 @@ else:
     import binary_packages as packages
     from diagnostic_termination import require_diagnostic_exit
     from sdk_example import environment
+
+
+STDLIB_SOURCES = ('provider.h', 'provider.m', 'client.m', 'factory-contract.m',
+                  'system-contract.m', 'frequencies.objc3')
+
+
+def check_frequencies(executable, output, env, commands):
+    # Exercise a stable tie across several storage chunks and index resizes.
+    labels = [f'item-{i}' for i in range(129)]
+    repeated = labels[::3]
+    singles = [label for i, label in enumerate(labels) if i % 3]
+    ranked = ''.join(f'2\t{x}\n' for x in repeated) + ''.join(f'1\t{x}\n' for x in singles)
+    cases = (
+        ('empty', [], b'', b''),
+        ('tie', ['茶', 'café', '🍐', 'café', '茶', '🍐', '茶'],
+         '3\t茶\n2\tcafé\n2\t🍐\n'.encode(), b''),
+        ('exact', ['é', 'e\u0301', '', 'e\u0301', ''],
+         '2\te\u0301\n2\t\n1\té\n'.encode(), b''),
+        ('chunks', labels + repeated[::-1], ranked.encode(), b''),
+        ('invalid', [b'valid', b'\xc3'], b'', b'cannot read argument 2 as UTF-8 text\n'),
+    )
+    for name, arguments, stdout, stderr in cases:
+        label = 'frequencies-' + name
+        result = subprocess.run([executable, *arguments], cwd=executable.parent, env=env,
+                                capture_output=True)
+        log = output / (label + '.log')
+        log.write_bytes(result.stdout + result.stderr)
+        expected = 1 if stderr else 0
+        commands.append({'name': label, 'exit_code': result.returncode,
+                         'expected_exit_code': expected,
+                         'expected_termination': 'input-error' if stderr else 'success',
+                         'stdout_sha256': hashlib.sha256(result.stdout).hexdigest(),
+                         'stderr_sha256': hashlib.sha256(result.stderr).hexdigest(),
+                         'log_sha256': packages.digest(log)})
+        if (result.returncode, result.stdout, result.stderr) != (expected, stdout, stderr):
+            raise ValueError(f'frequency example failed: {name}; see {log}')
+    return {'executions': len(cases), 'executable_sha256': packages.digest(executable)}
 
 
 def qualify(sdk: Path, output: Path, *, include_root: Path | None = None,
@@ -43,7 +81,7 @@ def qualify(sdk: Path, output: Path, *, include_root: Path | None = None,
             'compiler_sha256': packages.digest(compiler.resolve()),
             'runtime_library_sha256': packages.digest(runtime_library),
             'source_hashes': {name: packages.digest(fixture / name)
-                              for name in ('provider.h', 'provider.m', 'client.m', 'factory-contract.m', 'system-contract.m')},
+                              for name in STDLIB_SOURCES},
             'include_hashes': {path.relative_to(include_root).as_posix(): packages.digest(path)
                               for directory in ('objc3', 'objc3c/runtime')
                               for path in sorted((include_root / directory).rglob('*'))
@@ -71,6 +109,14 @@ def qualify(sdk: Path, output: Path, *, include_root: Path | None = None,
         initial_inputs = inputs()
         with tempfile.TemporaryDirectory(prefix="objc3 stdlib 'external ") as temporary:
             root = Path(temporary)
+            includes = ['-I' + str(include_root.resolve())]
+            if include_root.resolve() != sdk / 'include':
+                # Import only the host runtime headers. Adding the complete SDK
+                # here exposes a second objc3 module map alongside the checkout.
+                host = root / 'host'
+                host.mkdir()
+                (host / 'objc').symlink_to(sdk / 'include/objc', target_is_directory=True)
+                includes.append('-I' + str(host))
             modes = [('objective-c', 'c17'), ('objective-c++', 'c++20'),
                      ('objective-c++', 'c++23')]
             # Exercise C/C++ ABI crossings and independently selected ownership.
@@ -85,7 +131,7 @@ def qualify(sdk: Path, output: Path, *, include_root: Path | None = None,
                 common = ['--no-default-config', '-fobjc-version=3',
                           '-fobjc-runtime=gnustep-2.2', '-fblocks', '-fmodules',
                           '-fmodules-cache-path=' + str(root / 'modules'),
-                          '-I' + str(include_root), '-I' + str(sdk / 'include'),
+                          *includes,
                           '-Wall', '-Wextra', '-Werror', '-Wno-missing-field-initializers',
                           '-g', '-UNDEBUG', '-' + opt]
                 for part, mode, ownership in [('provider', provider, po), ('client', consumer, co)]:
@@ -122,6 +168,25 @@ def qualify(sdk: Path, output: Path, *, include_root: Path | None = None,
                     '-std=c17', '-O2', root / 'provider.o', runtime_library,
                     '-lstdc++', '-pthread', '-o', root / 'launcher-client'], root)
                 run('launcher-execute', [root / 'launcher-client'], root)
+            # Run the standalone example without the fixture's umbrella imports.
+            sample = root / 'frequencies.objc3'
+            shutil.copyfile(fixture / sample.name, sample)
+            frequency_cli = root / 'frequencies'
+            module_args = ['-fmodules', '-fmodules-cache-path=' + str(root / 'modules'),
+                           '-O2', '-Wall', '-Wextra', '-Werror']
+            if development:
+                obj = root / 'frequencies.o'
+                run('frequencies-compile', [compiler, '--no-default-config', '-x', 'objective-c',
+                    '-std=c17', '-fobjc-version=3', '-fobjc-runtime=gnustep-2.2', '-fobjc-arc',
+                    '-fblocks', *includes, *module_args, '-c', sample, '-o', obj], root)
+                run('frequencies-link', [sdk / 'bin/clang++', '--no-default-config', '-fuse-ld=lld',
+                    obj, runtime_library, '-pthread', '-L' + str(sdk / 'lib'), '-lobjc',
+                    '-Wl,-rpath,' + str(sdk / 'lib'), '-o', frequency_cli], root)
+            else:
+                run('frequencies-launcher', [launcher, sample, *module_args, runtime_library,
+                    '-lstdc++', '-pthread', '-o', frequency_cli], root)
+            frequency_report = check_frequencies(frequency_cli, output, env, commands)
+
             # Check Error-constrained factories in every strict profile without
             # inferring whole-profile conformance from these focused contracts.
             shutil.copyfile(fixture / 'factory-contract.m', root / 'factory-contract.m')
@@ -186,7 +251,7 @@ def qualify(sdk: Path, output: Path, *, include_root: Path | None = None,
                 root, failure='incompatible Objective-C 3.0 standard-library major version')
             run('wrong-language-mode', [compiler, '--no-default-config', '-x', 'objective-c',
                 '-fmodules', '-fobjc-runtime=gnustep-2.2', '-fblocks',
-                '-I' + str(include_root), '-I' + str(sdk / 'include'),
+                *includes,
                 '-fmodules-cache-path=' + str(root / 'wrong-mode-modules'),
                 '-fsyntax-only', invalid], root,
                 failure='requires Objective-C 3.0 language mode')
@@ -196,7 +261,8 @@ def qualify(sdk: Path, output: Path, *, include_root: Path | None = None,
             'sdk_seal': manifest['seal_sha256'],
             'runtime_binding': 'development-overlay' if development else 'sealed-sdk',
             **initial_inputs,
-            'executions': len(cases), 'strict_factory_configurations': 18,
+            'executions': len(cases), 'frequency_example': frequency_report,
+            'strict_factory_configurations': 18,
             'strict_factory_codegen_configurations': 9,
             'strict_factory_sema_configurations': 9,
             'strict_factory_rejections': 18, 'profile_conformance_claimed': False,

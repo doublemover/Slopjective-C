@@ -1,13 +1,17 @@
+#include "runtime/public/generic_associative_service.h"
 #include "runtime/public/generic_collection_service.h"
 
+#include <algorithm>
 #include <cassert>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <numeric>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 struct Item { std::string text; bool fail_copy = false; };
@@ -103,9 +107,39 @@ objc3_value_ops MakeOps(std::uint64_t size, std::uint64_t alignment,
   return {sizeof(objc3_value_ops), OBJC3_VALUE_OPS_VERSION, size, alignment,
           copy, move, destroy};
 }
+
+void CheckOrdering() {
+  for (unsigned n : {0u, 1u, 2u, 31u, 32u, 33u, 63u, 65u, 1025u, 4097u}) {
+    std::vector<int32_t> keys(n);
+    std::vector<uint64_t> expected(n), actual(n);
+    std::iota(expected.begin(), expected.end(), 0);
+    for (unsigned i = 0; i < n; ++i)
+      keys[i] = static_cast<int32_t>((i * 397u + i / 7) % 47) * 2 - 46;
+    std::stable_sort(expected.begin(), expected.end(),
+                     [&](auto a, auto b) { return keys[a] < keys[b]; });
+    objc3_generic_array_t source = nullptr;
+    assert(objc3_generic_array_create(objc3_generic_i32_value_ops(), keys.data(), n, &source) == 0);
+    uint64_t count = 0;
+    assert(objc3_generic_array_sorted_indices(source, objc3_generic_i32_compare, nullptr,
+                                              actual.data(), n, &count) == 0);
+    assert(count == n && actual == expected);
+    assert(objc3_generic_array_sort(source, objc3_generic_i32_compare, nullptr) == 0);
+    std::sort(keys.begin(), keys.end());
+    for (int32_t key = -49; key <= 49; ++key) {
+      auto [first, last] = std::equal_range(keys.begin(), keys.end(), key);
+      uint64_t start = 0;
+      assert(objc3_generic_array_equal_range(source, &key, objc3_generic_i32_compare,
+                                             nullptr, &start, &count) == 0);
+      assert(start == static_cast<uint64_t>(first - keys.begin()));
+      assert(count == static_cast<uint64_t>(last - first));
+    }
+    assert(objc3_generic_array_release(source) == 0);
+  }
+}
 }  // namespace
 
 int main() {
+  CheckOrdering();
   auto i64_ops = MakeOps(sizeof(std::int64_t), alignof(std::int64_t),
                          CopyI64, MoveI64, DestroyI64);
   const std::int64_t wide_values[] = {0, INT64_C(0x102030405060708)};
@@ -156,6 +190,8 @@ int main() {
          OBJC3_GENERIC_COLLECTION_OK);
   assert(objc3_generic_array_append(zero_array, nullptr) ==
          OBJC3_GENERIC_COLLECTION_OK);
+  assert(objc3_generic_array_append_many(zero_array, nullptr, 32) == OBJC3_GENERIC_COLLECTION_OK);
+  assert(objc3_generic_array_replace_range(zero_array, 0, 32, nullptr, 0) == OBJC3_GENERIC_COLLECTION_OK);
   objc3_generic_iterator_t zero_iterator = nullptr;
   assert(objc3_generic_array_iterator(zero_array, &zero_iterator) ==
          OBJC3_GENERIC_COLLECTION_OK);
@@ -191,6 +227,11 @@ int main() {
   assert(objc3_generic_array_get(move_only, 0, move_out) ==
          OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION);
   assert(objc3_generic_array_append(move_only, &move_source[0]) ==
+         OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION);
+  objc3_generic_array_t refused = move_only;
+  assert(objc3_generic_array_snapshot(move_only, &refused) ==
+         OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION && !refused);
+  assert(objc3_generic_array_replace_range(move_only, 0, 1, nullptr, 0) ==
          OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION);
   assert(objc3_generic_array_release(move_only) == OBJC3_GENERIC_COLLECTION_OK);
   Item initial[] = {{"first", false}, {"second", false}};

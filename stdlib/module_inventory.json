@@ -52,17 +52,22 @@
       "required_profile": "Core and above",
       "module_semver": {
         "major": 2,
-        "minor": 0,
+        "minor": 1,
         "patch": 0
       },
       "header": "include/objc3/text.h",
       "status": "implemented",
       "implemented": [
         "checked UTF-8 construction",
+        "exact Unicode scalar ordering including embedded NUL",
         "byte/scalar counts",
-        "scalar prefixes and slices",
+        "scalar prefixes, suffixes, slices and clamped drops",
+        "scalar lookup and UTF-8 byte boundary conversion",
+        "scoped zero-copy UTF-8 reads of whole strings and scalar ranges",
+        "bulk UTF-8 copy, range replacement and builder range append",
         "concatenation",
-        "search",
+        "byte and scalar search, nonoverlapping match counts and replacement",
+        "scalar match and split ranges, Unicode line boundaries and ordered range joins",
         "reusable builders",
         "explicit status and ownership"
       ],
@@ -74,17 +79,32 @@
       "required_profile": "Core and above",
       "module_semver": {
         "major": 2,
-        "minor": 0,
+        "minor": 1,
         "patch": 0
       },
       "header": "include/objc3/collections.h",
       "status": "implemented",
       "implemented": [
         "typed i32 arrays/maps/sets",
+        "runtime text ownership descriptors and content-based keys",
+        "paired map reads and construction from parallel arrays",
+        "ordered set construction and frequency counts from arrays",
+        "bulk membership, ordered key and value arrays and all-or-nothing lookup",
+        "indexed generic text, i32 and i64 keys with ordered snapshot iteration",
+        "atomic array range edits and ordered bulk snapshots",
+        "transactional map and set insertion and removal batches",
+        "ordered set union, intersection, difference and symmetric difference",
         "defaulted lookup with observable failures",
         "prefix counts",
         "mutation-aware iteration",
-        "generic value-operation collections"
+        "generic value-operation collections",
+        "ordered generic map merge and set algebra with immutable payload sharing",
+        "independent generic map and set snapshots with atomic bulk insertion and removal",
+        "typed integer Block helpers for filtering, mapping, reduction and predicate queries",
+        "snapshot visitors and checked transformations across generic element types",
+        "stable sorting, index permutations, gather and binary equal-range search",
+        "independent range snapshots, concatenation and overlapping array splices",
+        "persistent generic array snapshots and chunk-sharing range edits"
       ],
       "remaining": []
     },

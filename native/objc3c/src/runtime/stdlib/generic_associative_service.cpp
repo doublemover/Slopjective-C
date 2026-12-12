@@ -1,6 +1,7 @@
 #include "runtime/public/generic_associative_service.h"
 
 #include "runtime/services/value_storage.h"
+#include "runtime/stdlib/collection_value_ops.h"
 #include "runtime/stdlib/opaque_service_storage.h"
 
 #include <algorithm>
@@ -56,7 +57,9 @@ std::size_t Stride(const objc3_value_ops &ops) {
   return remainder == 0 ? size : size + alignment - remainder;
 }
 
-Status CopyPayload(Payload &destination, const void *source,
+using Owner = std::shared_ptr<const Payload>;
+
+Status CopyPayload(Owner &destination, const void *source,
                    const objc3_value_ops &ops) {
   if (!ops.copy_init) return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
   if (!source && ops.payload_size != 0)
@@ -64,6 +67,7 @@ Status CopyPayload(Payload &destination, const void *source,
   if (source &&
       !IsAligned(source, static_cast<std::size_t>(ops.payload_alignment)))
     return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  auto payload = std::make_shared<Payload>();
   void *empty_source = nullptr;
   if (!source) {
     empty_source = ::operator new(1, std::align_val_t(
@@ -73,9 +77,10 @@ Status CopyPayload(Payload &destination, const void *source,
     source = empty_source;
   }
   objc3_service_status result = OBJC3_SERVICE_INVALID_ARGUMENT;
-  try { result = destination.Copy(source, &ops); }
+  try { result = payload->Copy(source, &ops); }
   catch (const std::bad_alloc &) { result = OBJC3_SERVICE_OUT_OF_MEMORY; }
   catch (...) { result = OBJC3_SERVICE_INVALID_ARGUMENT; }
+  if (result == OBJC3_SERVICE_OK) destination = std::move(payload);
   if (empty_source) ::operator delete(empty_source, std::align_val_t(
       static_cast<std::size_t>(ops.payload_alignment)));
   return MapServiceStatus(result);
@@ -109,12 +114,79 @@ Status CopyOut(const objc3_value_ops &ops, const void *source, void *out) {
   return MapServiceStatus(result);
 }
 
+template <class T>
+struct IntegerOps {
+  static objc3_service_status Copy(void *out, const void *input) {
+    if (!out || !input) return OBJC3_SERVICE_INVALID_ARGUMENT;
+    *static_cast<T *>(out) = *static_cast<const T *>(input);
+    return OBJC3_SERVICE_OK;
+  }
+  static objc3_service_status Move(void *out, void *input) { return Copy(out, input); }
+  static void Destroy(void *) {}
+  static objc3_service_status Hash(const void *input, uint64_t *out) {
+    if (!out || !input) return OBJC3_SERVICE_INVALID_ARGUMENT;
+    *out = static_cast<uint64_t>(*static_cast<const T *>(input));
+    return OBJC3_SERVICE_OK;
+  }
+  static objc3_service_status Compare(const void *a, const void *b, int *out) {
+    if (!a || !b || !out) return OBJC3_SERVICE_INVALID_ARGUMENT;
+    const auto left = *static_cast<const T *>(a);
+    const auto right = *static_cast<const T *>(b);
+    *out = (left > right) - (left < right);
+    return OBJC3_SERVICE_OK;
+  }
+  static objc3_service_status Equal(const void *a, const void *b, int *out) {
+    if (!a || !b || !out) return OBJC3_SERVICE_INVALID_ARGUMENT;
+    *out = *static_cast<const T *>(a) == *static_cast<const T *>(b);
+    return OBJC3_SERVICE_OK;
+  }
+  static constexpr objc3_value_ops ops = {sizeof(objc3_value_ops), OBJC3_VALUE_OPS_VERSION,
+      sizeof(T), alignof(T), Copy, Move, Destroy};
+  static constexpr objc3_generic_map_descriptor map = {sizeof(objc3_generic_map_descriptor),
+      OBJC3_GENERIC_ASSOCIATIVE_DESCRIPTOR_VERSION, ops, ops, Hash, Equal};
+  static constexpr objc3_generic_set_descriptor set = {sizeof(objc3_generic_set_descriptor),
+      OBJC3_GENERIC_ASSOCIATIVE_DESCRIPTOR_VERSION, ops, Hash, Equal};
+};
+
+#ifdef OBJC3_GENERIC_ASSOCIATIVE_STORAGE_TESTING
+thread_local std::uint64_t key_probes = 0;
+#endif
+
 struct Entry final {
-  Payload key;
-  Payload value;
+  Owner key;
+  Owner value;
   std::uint64_t hash = 0;
 };
-struct Snapshot final { std::vector<Entry> entries; };
+// Slots store one-based positions in insertion order. A private candidate
+// only grows, so it needs no tombstones. Published versions never change.
+struct Snapshot final {
+  explicit Snapshot(bool indexed = false) : indexed(indexed) {}
+  const bool indexed;
+  std::vector<Entry> entries;
+  std::vector<std::uint32_t> slots;
+
+  std::size_t Bucket(std::uint64_t hash) const {
+    // Mix high bits into the low bits for aligned and regularly spaced keys.
+    hash = (hash ^ (hash >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    hash = (hash ^ (hash >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return (hash ^ (hash >> 31)) & (slots.size() - 1);
+  }
+
+  void Place(std::size_t index) {
+    auto slot = Bucket(entries[index].hash);
+    while (slots[slot]) slot = (slot + 1) & (slots.size() - 1);
+    slots[slot] = static_cast<std::uint32_t>(index + 1);
+  }
+
+  void Append(Entry entry) {
+    if (indexed && entries.size() >= slots.size() / 2) {
+      slots.assign(std::max<std::size_t>(8, 2 * slots.size()), 0);
+      for (std::size_t i = 0; i < entries.size(); ++i) Place(i);
+    }
+    entries.push_back(std::move(entry));
+    if (indexed) Place(entries.size() - 1);
+  }
+};
 struct AssociativeRecord final {
   std::mutex mutex;
   std::uint32_t kind = 0;
@@ -250,6 +322,28 @@ Status FindEntry(const AssociativeRecord &record,
                  const std::shared_ptr<Snapshot> &snapshot, const void *key,
                  std::uint64_t hash, std::size_t &index, bool &found) {
   found = false;
+  if (snapshot->indexed) {
+    if (snapshot->slots.empty()) return OBJC3_GENERIC_COLLECTION_OK;
+    auto slot = snapshot->Bucket(hash);
+    while (const auto position = snapshot->slots[slot]) {
+#ifdef OBJC3_GENERIC_ASSOCIATIVE_STORAGE_TESTING
+      ++key_probes;
+#endif
+      const auto &entry = snapshot->entries[position - 1];
+      if (entry.hash == hash) {
+        int equal = 0;
+        const auto status = KeysEqual(record, entry.key->data(), key, equal);
+        if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+        if (equal) {
+          found = true;
+          index = position - 1;
+          break;
+        }
+      }
+      slot = (slot + 1) & (snapshot->slots.size() - 1);
+    }
+    return OBJC3_GENERIC_COLLECTION_OK;
+  }
   const void *query = key;
   void *empty = nullptr;
   const auto &ops = KeyOps(record);
@@ -261,8 +355,11 @@ Status FindEntry(const AssociativeRecord &record,
     query = empty;
   }
   for (std::size_t i = 0; i < snapshot->entries.size(); ++i) {
+#ifdef OBJC3_GENERIC_ASSOCIATIVE_STORAGE_TESTING
+    ++key_probes;
+#endif
     int equal = 0;
-    Status status = KeysEqual(record, snapshot->entries[i].key.data(), query,
+    Status status = KeysEqual(record, snapshot->entries[i].key->data(), query,
                               equal);
     if (status != OBJC3_GENERIC_COLLECTION_OK) {
       if (empty) ::operator delete(empty, std::align_val_t(
@@ -282,17 +379,6 @@ Status FindEntry(const AssociativeRecord &record,
   if (empty) ::operator delete(empty, std::align_val_t(
       static_cast<std::size_t>(ops.payload_alignment)));
   return OBJC3_GENERIC_COLLECTION_OK;
-}
-
-Status CopyEntry(Entry &destination, const Entry &source,
-                 const AssociativeRecord &record, bool with_value,
-                 const void *replacement_value = nullptr, bool replace_value = false) {
-  Status status = CopyPayload(destination.key, source.key.data(), KeyOps(record));
-  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
-  destination.hash = source.hash;
-  if (record.is_set || !with_value) return OBJC3_GENERIC_COLLECTION_OK;
-  return CopyPayload(destination.value,
-      replace_value ? replacement_value : source.value.data(), ValueOps(record));
 }
 
 Status Commit(AssociativeRecord &record, std::uint64_t expected,
@@ -340,17 +426,15 @@ Status Insert(AssociativeRecord &record, const void *key, const void *value,
     return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
   if (!found && before->entries.size() >= kMaxEntries)
     return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
-  auto candidate = std::make_shared<Snapshot>();
+  auto candidate = std::make_shared<Snapshot>(before->indexed);
   candidate->entries.reserve(before->entries.size() + (found ? 0 : 1));
-  for (std::size_t i = 0; i < before->entries.size(); ++i) {
-    Entry entry;
-    const bool replace_value = found && i == found_index && !record.is_set;
-    status = CopyEntry(entry, before->entries[i], record, true,
-                       replace_value ? value : nullptr, replace_value);
+  for (const auto &entry : before->entries) candidate->Append(entry);
+  if (found) {
+    // The key owner and insertion position survive a replacement. Null is a
+    // valid input for a zero-sized value and still requests a fresh copy.
+    status = CopyPayload(candidate->entries[found_index].value, value, ValueOps(record));
     if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
-    candidate->entries.push_back(std::move(entry));
-  }
-  if (!found) {
+  } else {
     Entry entry;
     status = CopyPayload(entry.key, key, KeyOps(record));
     if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
@@ -359,7 +443,7 @@ Status Insert(AssociativeRecord &record, const void *key, const void *value,
       status = CopyPayload(entry.value, value, ValueOps(record));
       if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
     }
-    candidate->entries.push_back(std::move(entry));
+    candidate->Append(std::move(entry));
   }
   status = Commit(record, generation, std::move(candidate));
   if (status == OBJC3_GENERIC_COLLECTION_OK && out_inserted)
@@ -379,18 +463,10 @@ Status Remove(AssociativeRecord &record, const void *key, int *out_removed) {
   bool found = false;
   status = FindEntry(record, before, key, hash, found_index, found);
   if (status != OBJC3_GENERIC_COLLECTION_OK || !found) return status;
-  if (before->entries.size() > 1 &&
-      (!KeyOps(record).copy_init || (!record.is_set && !ValueOps(record).copy_init)))
-    return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
-  auto candidate = std::make_shared<Snapshot>();
+  auto candidate = std::make_shared<Snapshot>(before->indexed);
   candidate->entries.reserve(before->entries.size() - 1);
-  for (std::size_t i = 0; i < before->entries.size(); ++i) {
-    if (i == found_index) continue;
-    Entry entry;
-    status = CopyEntry(entry, before->entries[i], record, true);
-    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
-    candidate->entries.push_back(std::move(entry));
-  }
+  for (std::size_t i = 0; i < before->entries.size(); ++i)
+    if (i != found_index) candidate->Append(before->entries[i]);
   status = Commit(record, generation, std::move(candidate));
   if (status == OBJC3_GENERIC_COLLECTION_OK && out_removed) *out_removed = 1;
   return status;
@@ -416,7 +492,15 @@ std::unique_ptr<AssociativeRecord> MakeUnpublishedRecord(
     record->set_descriptor = descriptor;
   else
     record->map_descriptor = descriptor;
-  record->snapshot = std::make_shared<Snapshot>();
+  // Arbitrary callbacks must still diagnose equal keys with different
+  // hashes. Only the exact runtime key contracts guarantee coherence.
+  const auto matches = [&](const objc3_generic_set_descriptor &known) {
+    return descriptor.hash == known.hash && descriptor.equal == known.equal &&
+           storage::SameOperations(descriptor.key_ops, known.key_ops);
+  };
+  const bool indexed = matches(IntegerOps<int32_t>::set) || matches(IntegerOps<int64_t>::set) ||
+                       matches(*objc3_generic_text_set_descriptor());
+  record->snapshot = std::make_shared<Snapshot>(indexed);
   return record;
 }
 
@@ -426,8 +510,44 @@ Status CreateEmpty(const Descriptor &descriptor, std::uint32_t kind,
   return StoreRecord(MakeUnpublishedRecord(descriptor, kind, is_set), kind, out);
 }
 
-// No public identity exists until the complete construction succeeds. Unlike
-// live mutations, this private snapshot has no readers and needs no cloning.
+// Private candidates may accumulate counts without constructing a new
+// owned integer for every repeat. No callbacks can see a half-built map.
+Status AddEntry(AssociativeRecord &record, const void *key, const void *value,
+                std::vector<int64_t> *counts = nullptr) {
+  auto &snapshot = record.snapshot;
+  std::uint64_t hash = 0;
+  Status status = ComputeHash(record, key, hash);
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  std::size_t position = 0;
+  bool found = false;
+  status = FindEntry(record, snapshot, key, hash, position, found);
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  if (found) {
+    if (counts) ++(*counts)[position];
+    else if (!record.is_set) {
+      Owner replacement;
+      status = CopyPayload(replacement, value, ValueOps(record));
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+      snapshot->entries[position].value = std::move(replacement);
+    }
+    return OBJC3_GENERIC_COLLECTION_OK;
+  }
+  if (snapshot->entries.size() >= kMaxEntries)
+    return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
+  Entry entry;
+  status = CopyPayload(entry.key, key, KeyOps(record));
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  entry.hash = hash;
+  if (counts) counts->push_back(1);
+  else if (!record.is_set) {
+    status = CopyPayload(entry.value, value, ValueOps(record));
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  }
+  snapshot->Append(std::move(entry));
+  return OBJC3_GENERIC_COLLECTION_OK;
+}
+
+// Construction and batch insertion both operate on a private candidate.
 Status BuildUnpublished(AssociativeRecord &record, const void *keys,
                         const void *values, std::size_t count,
                         std::size_t key_stride, std::size_t value_stride) {
@@ -436,35 +556,275 @@ Status BuildUnpublished(AssociativeRecord &record, const void *keys,
   for (std::size_t i = 0; i < count; ++i) {
     const auto *key = keys ? static_cast<const std::byte *>(keys) + i * key_stride : nullptr;
     const auto *value = values ? static_cast<const std::byte *>(values) + i * value_stride : nullptr;
-    std::uint64_t hash = 0;
-    Status status = ComputeHash(record, key, hash);
+    const auto status = AddEntry(record, key, value);
     if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
-    std::size_t position = 0;
-    bool found = false;
-    // Deliberately compare every prior key: equal keys with incoherent hashes
-    // remain invalid even when their hashes would fall in separate buckets.
-    status = FindEntry(record, snapshot, key, hash, position, found);
-    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
-    if (found) {
-      if (record.is_set) continue;
-      Payload replacement;
-      status = CopyPayload(replacement, value, ValueOps(record));
-      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
-      snapshot->entries[position].value = std::move(replacement);
-      continue;
-    }
-    Entry entry;
-    status = CopyPayload(entry.key, key, KeyOps(record));
-    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
-    entry.hash = hash;
-    if (!record.is_set) {
-      status = CopyPayload(entry.value, value, ValueOps(record));
-      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
-    }
-    snapshot->entries.push_back(std::move(entry));
   }
   return OBJC3_GENERIC_COLLECTION_OK;
 }
+
+void CopyDescriptor(AssociativeRecord &target, const AssociativeRecord &source) {
+  target.kind = source.kind;
+  target.is_set = source.is_set;
+  target.map_descriptor = source.map_descriptor;
+  target.set_descriptor = source.set_descriptor;
+}
+
+template <typename Handle>
+Status ForkRecord(Handle source, std::uint32_t kind, Handle *out) try {
+  if (!IsAligned(out, alignof(Handle)))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *out = nullptr;
+  Status status = OBJC3_GENERIC_COLLECTION_STALE_HANDLE;
+  std::unique_ptr<AssociativeRecord> fork;
+  if (!AssociativeStorage().With(source, kind, [&](AssociativeRecord &record) {
+        if (!KeyOps(record).copy_init ||
+            (!record.is_set && !ValueOps(record).copy_init)) {
+          status = OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
+          return;
+        }
+        fork = std::make_unique<AssociativeRecord>();
+        CopyDescriptor(*fork, record);
+        std::uint64_t generation = 0;
+        status = SnapshotRecord(record, fork->snapshot, generation);
+      })) return Inspect(kind, source);
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  void *handle = nullptr;
+  status = StoreRecord(std::move(fork), kind, &handle);
+  if (status == OBJC3_GENERIC_COLLECTION_OK) *out = static_cast<Handle>(handle);
+  return status;
+} catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
+  catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+
+enum class Combination { Union, Intersection, Difference, SymmetricDifference, Merge };
+
+Status CombineRecords(AssociativeRecord &left, AssociativeRecord &right,
+                      Combination op, void **out) {
+  if (!storage::SameOperations(KeyOps(left), KeyOps(right)) ||
+      HashFn(left) != HashFn(right) || EqualFn(left) != EqualFn(right) ||
+      (!left.is_set && !storage::SameOperations(ValueOps(left), ValueOps(right))))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  if (!KeyOps(left).copy_init || (!left.is_set && !ValueOps(left).copy_init))
+    return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
+
+  // Pin both versions at the same instant. Equality callbacks can edit or
+  // release either handle, so all descriptor calls happen after unlocking.
+  std::shared_ptr<Snapshot> a, b;
+  if (&left == &right) {
+    std::lock_guard lock(left.mutex);
+    a = b = left.snapshot;
+  } else {
+    std::scoped_lock lock(left.mutex, right.mutex);
+    a = left.snapshot;
+    b = right.snapshot;
+  }
+
+  auto result = std::make_unique<AssociativeRecord>();
+  CopyDescriptor(*result, left);
+  if (a == b) {
+    result->snapshot = op == Combination::Difference || op == Combination::SymmetricDifference
+        ? std::make_shared<Snapshot>(a->indexed) : a;
+    return StoreRecord(std::move(result), left.kind, out);
+  }
+
+  // Preserve the first key owner and slot. A merge selects the right value
+  // for a match. Compare across hashes too to diagnose incoherent equality.
+  const auto missing = b->entries.size();
+  std::vector<std::size_t> match(a->entries.size(), missing);
+  std::vector<bool> consumed(b->entries.size());
+  std::size_t common = 0;
+  for (std::size_t i = 0; i < a->entries.size(); ++i) {
+    const auto &entry = a->entries[i];
+    bool found = false;
+    Status status = FindEntry(left, b, entry.key->data(), entry.hash, match[i], found);
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+    if (found) {
+      if (consumed[match[i]]) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+      consumed[match[i]] = true;
+      ++common;
+    }
+  }
+
+  const bool keep_shared = op == Combination::Intersection ||
+                           op == Combination::Union || op == Combination::Merge;
+  const bool keep_left = op != Combination::Intersection;
+  const bool keep_right = op != Combination::Intersection && op != Combination::Difference;
+  const auto count = (keep_shared ? common : 0) +
+                     (keep_left ? a->entries.size() - common : 0) +
+                     (keep_right ? b->entries.size() - common : 0);
+  if (count > kMaxEntries) return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
+  result->snapshot = std::make_shared<Snapshot>(a->indexed);
+  auto &entries = result->snapshot->entries;
+  entries.reserve(count);
+  for (std::size_t i = 0; i < match.size(); ++i) {
+    const bool shared = match[i] != missing;
+    if (!(shared ? keep_shared : keep_left)) continue;
+    result->snapshot->Append(a->entries[i]);
+    if (shared && op == Combination::Merge)
+      entries.back().value = b->entries[match[i]].value;
+  }
+  if (keep_right) {
+    for (std::size_t i = 0; i < consumed.size(); ++i)
+      if (!consumed[i]) result->snapshot->Append(b->entries[i]);
+  }
+  return StoreRecord(std::move(result), left.kind, out);
+}
+
+template <typename Handle>
+Status Combine(Handle left, Handle right, std::uint32_t kind,
+               Combination op, Handle *out) try {
+  if (!IsAligned(out, alignof(Handle)))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *out = nullptr;
+  void *handle = nullptr;
+  Status status = OBJC3_GENERIC_COLLECTION_STALE_HANDLE;
+  if (!AssociativeStorage().With(left, kind, [&](AssociativeRecord &a) {
+        if (!AssociativeStorage().With(right, kind, [&](AssociativeRecord &b) {
+              status = CombineRecords(a, b, op, &handle);
+            })) status = Inspect(kind, right);
+      })) return Inspect(kind, left);
+  if (status == OBJC3_GENERIC_COLLECTION_OK) *out = static_cast<Handle>(handle);
+  return status;
+} catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
+  catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+
+bool ValidSpan(const objc3_value_ops &ops, const void *data, std::size_t count) {
+  const auto stride = Stride(ops);
+  return stride && count <= std::numeric_limits<std::size_t>::max() / stride &&
+         (data ? IsAligned(data, ops.payload_alignment) : !ops.payload_size);
+}
+
+enum class ReadKind { Keys, Values, Lookup, Contains };
+
+Status ReadVersion(AssociativeRecord &record, ReadKind read, const void *keys,
+                   std::size_t count, objc3_generic_array_t *out, uint8_t *flags) {
+  std::shared_ptr<Snapshot> version;
+  std::uint64_t generation = 0;
+  Status status = SnapshotRecord(record, version, generation);
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  std::vector<const void *> sources;
+  if (read == ReadKind::Keys || read == ReadKind::Values) {
+    sources.reserve(version->entries.size());
+    for (const auto &entry : version->entries)
+      sources.push_back((read == ReadKind::Keys ? entry.key : entry.value)->data());
+  } else {
+    if (count && !ValidSpan(KeyOps(record), keys, count))
+      return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+    std::vector<uint8_t> staged;
+    if (read == ReadKind::Contains) staged.reserve(count);
+    else sources.reserve(count);
+    const auto stride = Stride(KeyOps(record));
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto *key = keys ? static_cast<const std::byte *>(keys) + i * stride : nullptr;
+      std::uint64_t hash = 0;
+      status = ComputeHash(record, key, hash);
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+      std::size_t index = 0;
+      bool found = false;
+      status = FindEntry(record, version, key, hash, index, found);
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+      if (read == ReadKind::Contains) staged.push_back(found);
+      else if (!found) return OBJC3_GENERIC_COLLECTION_NOT_FOUND;
+      else sources.push_back(version->entries[index].value->data());
+    }
+    if (read == ReadKind::Contains) {
+      if (count) std::copy(staged.begin(), staged.end(), flags);
+      return OBJC3_GENERIC_COLLECTION_OK;
+    }
+  }
+  // Resolve every key before invoking any value copy callbacks.
+  return storage::CopyToArray(read == ReadKind::Keys ? KeyOps(record) : ValueOps(record),
+                              sources, out);
+}
+
+Status BulkRead(void *handle, std::uint32_t kind, ReadKind read, const void *keys,
+                std::uint64_t count, objc3_generic_array_t *out, uint8_t *flags) try {
+  if (read == ReadKind::Contains) {
+    if (count && !flags) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  } else {
+    if (!IsAligned(out, alignof(objc3_generic_array_t)))
+      return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+    *out = nullptr;
+  }
+  if (count > kMaxEntries) return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
+  Status result = OBJC3_GENERIC_COLLECTION_STALE_HANDLE;
+  if (!AssociativeStorage().With(handle, kind, [&](AssociativeRecord &record) {
+        result = ReadVersion(record, read, keys, count, out, flags);
+      })) return Inspect(kind, handle);
+  return result;
+} catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
+  catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+
+Status EditBatch(AssociativeRecord &record, const void *keys, const void *values,
+                 std::size_t count, bool remove, std::uint64_t *changed) {
+  if (!count) return OBJC3_GENERIC_COLLECTION_OK;
+  if (!ValidSpan(KeyOps(record), keys, count) ||
+      (!remove && !record.is_set && !ValidSpan(ValueOps(record), values, count)))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  const auto stride = Stride(KeyOps(record));
+  std::shared_ptr<Snapshot> before;
+  std::uint64_t generation = 0;
+  Status status = SnapshotRecord(record, before, generation);
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  const auto size = before->entries.size();
+  std::vector<bool> excluded;
+  std::size_t removed = 0;
+  if (remove) {
+    excluded.resize(size);
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto *key = keys ? static_cast<const std::byte *>(keys) + i * stride : nullptr;
+      std::uint64_t hash = 0;
+      status = ComputeHash(record, key, hash);
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+      bool found = false;
+      std::size_t index = 0;
+      status = FindEntry(record, before, key, hash, index, found);
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+      if (found && !excluded[index]) {
+        excluded[index] = true;
+        ++removed;
+      }
+    }
+    if (!removed) return OBJC3_GENERIC_COLLECTION_OK;
+  }
+
+  // Share unchanged payloads across versions. A callback can reenter
+  // the source, so Commit checks the generation captured before any callback.
+  AssociativeRecord candidate;
+  CopyDescriptor(candidate, record);
+  candidate.snapshot = std::make_shared<Snapshot>(before->indexed);
+  auto &entries = candidate.snapshot->entries;
+  entries.reserve(remove ? size - removed : std::min<std::size_t>(kMaxEntries, size + count));
+  for (std::size_t i = 0; i < size; ++i) {
+    if (remove && excluded[i]) continue;
+    candidate.snapshot->Append(before->entries[i]);
+  }
+  if (!remove) {
+    status = BuildUnpublished(candidate, keys, values, count, stride,
+                              record.is_set ? 0 : Stride(ValueOps(record)));
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+    if (record.is_set && entries.size() == size) return OBJC3_GENERIC_COLLECTION_OK;
+  }
+  const auto delta = remove ? removed : entries.size() - size;
+  status = Commit(record, generation, std::move(candidate.snapshot));
+  if (status == OBJC3_GENERIC_COLLECTION_OK) *changed = delta;
+  return status;
+}
+
+Status Batch(void *handle, std::uint32_t kind, const void *keys,
+             const void *values, std::uint64_t count, bool remove,
+             std::uint64_t *changed) try {
+  if (!IsAligned(changed, alignof(std::uint64_t)))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *changed = 0;
+  if (count > kMaxEntries) return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
+  Status status = OBJC3_GENERIC_COLLECTION_STALE_HANDLE;
+  if (!AssociativeStorage().With(handle, kind, [&](AssociativeRecord &record) {
+        status = EditBatch(record, keys, values, static_cast<std::size_t>(count),
+                           remove, changed);
+      })) return Inspect(kind, handle);
+  return status;
+} catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
+  catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
 
 Status StoreIterator(void *owner, std::uint32_t owner_kind,
                      std::uint64_t generation,
@@ -534,12 +894,12 @@ Status IteratorNext(AssocIterator &iterator, int *out_has, void *out_key,
         if (!is_set) value_ops = ValueOps(record);
       });
   if (!owner_found) return Inspect(iterator.owner_kind, iterator.owner);
-  result = CopyOut(key_ops, snapshot->entries[position].key.data(), out_key);
+  result = CopyOut(key_ops, snapshot->entries[position].key->data(), out_key);
   if (result != OBJC3_GENERIC_COLLECTION_OK) return result;
   bool key_owned_by_caller = out_key != nullptr;
   bool value_owned_by_caller = false;
   if (!is_set) {
-    result = CopyOut(value_ops, snapshot->entries[position].value.data(), out_value);
+    result = CopyOut(value_ops, snapshot->entries[position].value->data(), out_value);
     if (result != OBJC3_GENERIC_COLLECTION_OK) {
       if (key_owned_by_caller) { try { key_ops.destroy(out_key); } catch (...) {} }
       return result;
@@ -604,6 +964,7 @@ Status RetainRecord(std::uint32_t kind, Handle handle, Handle *out) {
 }  // namespace
 
 #ifdef OBJC3_GENERIC_ASSOCIATIVE_STORAGE_TESTING
+extern "C" std::uint64_t objc3_test_associative_probes() { return key_probes; }
 extern "C" std::size_t objc3_test_associative_token_count() {
   return AssociativeStorage().TokenCount();
 }
@@ -611,6 +972,176 @@ extern "C" std::size_t objc3_test_associative_live_count() {
   return AssociativeStorage().LiveCount();
 }
 #endif
+
+extern "C" objc3_service_status objc3_generic_i32_compare(
+    const void *a, const void *b, void *, int *out) {
+  return IntegerOps<int32_t>::Compare(a, b, out);
+}
+extern "C" objc3_service_status objc3_generic_i64_compare(
+    const void *a, const void *b, void *, int *out) {
+  return IntegerOps<int64_t>::Compare(a, b, out);
+}
+
+extern "C" const objc3_value_ops *objc3_generic_i32_value_ops() {
+  return &IntegerOps<int32_t>::ops;
+}
+extern "C" const objc3_generic_map_descriptor *objc3_generic_i32_map_descriptor() {
+  return &IntegerOps<int32_t>::map;
+}
+extern "C" const objc3_generic_set_descriptor *objc3_generic_i32_set_descriptor() {
+  return &IntegerOps<int32_t>::set;
+}
+extern "C" const objc3_value_ops *objc3_generic_i64_value_ops() {
+  return &IntegerOps<int64_t>::ops;
+}
+extern "C" const objc3_generic_map_descriptor *objc3_generic_i64_map_descriptor() {
+  return &IntegerOps<int64_t>::map;
+}
+extern "C" const objc3_generic_set_descriptor *objc3_generic_i64_set_descriptor() {
+  return &IntegerOps<int64_t>::set;
+}
+namespace {
+template <typename Handle>
+Status FromArrays(std::unique_ptr<AssociativeRecord> record, objc3_generic_array_t keys,
+                  objc3_generic_array_t values, bool frequencies, Handle *out) {
+  struct Builder {
+    AssociativeRecord &record;
+    std::vector<int64_t> *counts;
+  };
+  std::vector<int64_t> counts;
+  Builder builder{*record, frequencies ? &counts : nullptr};
+  auto visit = [](const void *key, const void *value, void *context) {
+    auto &state = *static_cast<Builder *>(context);
+    return AddEntry(state.record, key, value, state.counts);
+  };
+  const auto &value_ops = frequencies || record->is_set ? KeyOps(*record) : ValueOps(*record);
+  auto status = storage::VisitArrayPairs(keys, KeyOps(*record), values, value_ops, visit, &builder);
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  for (std::size_t i = 0; i < counts.size(); ++i) {
+    status = CopyPayload(record->snapshot->entries[i].value, &counts[i], ValueOps(*record));
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  }
+  const auto kind = record->kind;
+  void *stored = nullptr;
+  status = StoreRecord(std::move(record), kind, &stored);
+  if (status == OBJC3_GENERIC_COLLECTION_OK) *out = static_cast<Handle>(stored);
+  return status;
+}
+}  // namespace
+
+extern "C" Status objc3_generic_map_from_arrays(const objc3_generic_map_descriptor *descriptor,
+    objc3_generic_array_t keys, objc3_generic_array_t values, objc3_generic_map_t *out) try {
+  if (!IsAligned(out, alignof(objc3_generic_map_t))) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *out = nullptr;
+  const auto status = ValidateMapDescriptor(descriptor);
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  return FromArrays(MakeUnpublishedRecord(*descriptor, kMapKind, false), keys, values, false, out);
+} catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
+  catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+
+extern "C" Status objc3_generic_set_from_array(const objc3_generic_set_descriptor *descriptor,
+    objc3_generic_array_t array, objc3_generic_set_t *out) try {
+  if (!IsAligned(out, alignof(objc3_generic_set_t))) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *out = nullptr;
+  const auto status = ValidateSetDescriptor(descriptor);
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  return FromArrays(MakeUnpublishedRecord(*descriptor, kSetKind, true), array, array, false, out);
+} catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
+  catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+
+extern "C" Status objc3_generic_array_frequencies(const objc3_generic_set_descriptor *descriptor,
+    objc3_generic_array_t array, objc3_generic_map_t *out) try {
+  if (!IsAligned(out, alignof(objc3_generic_map_t))) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *out = nullptr;
+  const auto status = ValidateSetDescriptor(descriptor);
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  const objc3_generic_map_descriptor map = {sizeof(objc3_generic_map_descriptor),
+      OBJC3_GENERIC_ASSOCIATIVE_DESCRIPTOR_VERSION, descriptor->key_ops,
+      IntegerOps<int64_t>::ops, descriptor->hash, descriptor->equal};
+  return FromArrays(MakeUnpublishedRecord(map, kMapKind, false), array, array, true, out);
+} catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
+  catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+
+extern "C" Status objc3_generic_map_entries(objc3_generic_map_t map,
+    objc3_generic_array_t *keys, objc3_generic_array_t *values) try {
+  if (!IsAligned(keys, alignof(objc3_generic_array_t)) ||
+      !IsAligned(values, alignof(objc3_generic_array_t)) || keys == values)
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *keys = *values = nullptr;
+  Status status = OBJC3_GENERIC_COLLECTION_STALE_HANDLE;
+  if (!AssociativeStorage().With(map, kMapKind, [&](AssociativeRecord &record) {
+    std::shared_ptr<Snapshot> version;
+    std::uint64_t generation = 0;
+    status = SnapshotRecord(record, version, generation);
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return;
+    std::vector<const void *> sources;
+    sources.reserve(version->entries.size());
+    for (const auto &entry : version->entries) sources.push_back(entry.key->data());
+    objc3_generic_array_t first = nullptr;
+    status = storage::CopyToArray(KeyOps(record), sources, &first);
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return;
+    std::unique_ptr<objc3_generic_array_opaque, decltype(&objc3_generic_array_release)>
+        cleanup(first, objc3_generic_array_release);
+    sources.clear();
+    for (const auto &entry : version->entries) sources.push_back(entry.value->data());
+    status = storage::CopyToArray(ValueOps(record), sources, values);
+    if (status == OBJC3_GENERIC_COLLECTION_OK) *keys = cleanup.release();
+  })) return Inspect(kMapKind, map);
+  return status;
+} catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
+  catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+
+extern "C" Status objc3_generic_map_keys(objc3_generic_map_t map, objc3_generic_array_t *out) {
+  return BulkRead(map, kMapKind, ReadKind::Keys, nullptr, 0, out, nullptr);
+}
+extern "C" Status objc3_generic_map_values(objc3_generic_map_t map, objc3_generic_array_t *out) {
+  return BulkRead(map, kMapKind, ReadKind::Values, nullptr, 0, out, nullptr);
+}
+extern "C" Status objc3_generic_set_elements(objc3_generic_set_t set, objc3_generic_array_t *out) {
+  return BulkRead(set, kSetKind, ReadKind::Keys, nullptr, 0, out, nullptr);
+}
+extern "C" Status objc3_generic_map_lookup_many(objc3_generic_map_t map,
+    const void *keys, uint64_t count, objc3_generic_array_t *out) {
+  return BulkRead(map, kMapKind, ReadKind::Lookup, keys, count, out, nullptr);
+}
+extern "C" Status objc3_generic_map_contains_many(objc3_generic_map_t map,
+    const void *keys, uint64_t count, uint8_t *flags) {
+  return BulkRead(map, kMapKind, ReadKind::Contains, keys, count, nullptr, flags);
+}
+extern "C" Status objc3_generic_set_contains_many(objc3_generic_set_t set,
+    const void *keys, uint64_t count, uint8_t *flags) {
+  return BulkRead(set, kSetKind, ReadKind::Contains, keys, count, nullptr, flags);
+}
+
+extern "C" Status objc3_generic_set_union(
+    objc3_generic_set_t left, objc3_generic_set_t right,
+    objc3_generic_set_t *out) {
+  return Combine(left, right, kSetKind, Combination::Union, out);
+}
+
+extern "C" Status objc3_generic_set_intersection(
+    objc3_generic_set_t left, objc3_generic_set_t right,
+    objc3_generic_set_t *out) {
+  return Combine(left, right, kSetKind, Combination::Intersection, out);
+}
+
+extern "C" Status objc3_generic_set_difference(
+    objc3_generic_set_t left, objc3_generic_set_t right,
+    objc3_generic_set_t *out) {
+  return Combine(left, right, kSetKind, Combination::Difference, out);
+}
+
+extern "C" Status objc3_generic_set_symmetric_difference(
+    objc3_generic_set_t left, objc3_generic_set_t right,
+    objc3_generic_set_t *out) {
+  return Combine(left, right, kSetKind, Combination::SymmetricDifference, out);
+}
+
+extern "C" Status objc3_generic_map_merge(
+    objc3_generic_map_t left, objc3_generic_map_t right,
+    objc3_generic_map_t *out) {
+  return Combine(left, right, kMapKind, Combination::Merge, out);
+}
 
 extern "C" Status objc3_generic_map_create_empty(
     const objc3_generic_map_descriptor *descriptor,
@@ -660,6 +1191,23 @@ extern "C" Status objc3_generic_map_create(
 } catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
   catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
 
+extern "C" Status objc3_generic_map_snapshot(
+    objc3_generic_map_t source, objc3_generic_map_t *out) {
+  return ForkRecord(source, kMapKind, out);
+}
+
+extern "C" Status objc3_generic_map_insert_many(
+    objc3_generic_map_t handle, const void *keys, const void *values,
+    std::uint64_t count, std::uint64_t *out_inserted) {
+  return Batch(handle, kMapKind, keys, values, count, false, out_inserted);
+}
+
+extern "C" Status objc3_generic_map_remove_many(
+    objc3_generic_map_t handle, const void *keys,
+    std::uint64_t count, std::uint64_t *out_removed) {
+  return Batch(handle, kMapKind, keys, nullptr, count, true, out_removed);
+}
+
 extern "C" Status objc3_generic_map_retain(objc3_generic_map_t map,
     objc3_generic_map_t *out) try {
   return RetainRecord(kMapKind, map, out);
@@ -704,7 +1252,7 @@ extern "C" Status objc3_generic_map_lookup(objc3_generic_map_t map,
         result = FindEntry(record, snapshot, key, hash, index, present);
         if (result != OBJC3_GENERIC_COLLECTION_OK || !present) return;
         *out_has = 1;
-        result = CopyOut(ValueOps(record), snapshot->entries[index].value.data(),
+        result = CopyOut(ValueOps(record), snapshot->entries[index].value->data(),
                          out_value);
       });
   return found ? result : Inspect(kMapKind, map);
@@ -778,6 +1326,23 @@ extern "C" Status objc3_generic_set_create(const objc3_generic_set_descriptor *d
   return OBJC3_GENERIC_COLLECTION_OK;
 } catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
   catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+extern "C" Status objc3_generic_set_snapshot(
+    objc3_generic_set_t source, objc3_generic_set_t *out) {
+  return ForkRecord(source, kSetKind, out);
+}
+
+extern "C" Status objc3_generic_set_insert_many(
+    objc3_generic_set_t handle, const void *keys,
+    std::uint64_t count, std::uint64_t *out_inserted) {
+  return Batch(handle, kSetKind, keys, nullptr, count, false, out_inserted);
+}
+
+extern "C" Status objc3_generic_set_remove_many(
+    objc3_generic_set_t handle, const void *keys,
+    std::uint64_t count, std::uint64_t *out_removed) {
+  return Batch(handle, kSetKind, keys, nullptr, count, true, out_removed);
+}
+
 extern "C" Status objc3_generic_set_retain(objc3_generic_set_t set,
     objc3_generic_set_t *out) try {
   return RetainRecord(kSetKind, set, out);

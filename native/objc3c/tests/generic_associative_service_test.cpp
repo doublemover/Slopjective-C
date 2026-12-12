@@ -5,6 +5,7 @@
 #include <cstring>
 #include <string>
 #include <new>
+#include <thread>
 
 namespace {
 using Status = objc3_generic_collection_status;
@@ -18,7 +19,7 @@ objc3_generic_map_t destroy_reentry_map = nullptr;
 int destroy_reentry_status = -1;
 int item_destroyed = 0;
 int item_copied = 0;
-unsigned payload_callbacks = 0;
+thread_local unsigned payload_callbacks = 0;
 
 objc3_service_status CopyI64(void *dst, const void *src) {
   ++payload_callbacks;
@@ -109,6 +110,27 @@ objc3_generic_set_descriptor SetDescriptor() {
 }  // namespace
 
 int main() {
+  {
+    const auto ops = SetDescriptor();
+    const std::int64_t keys[] = {1, 2, 3, 4};
+    objc3_generic_set_t a = nullptr, b = nullptr;
+    assert(objc3_generic_set_create(&ops, keys, 3, &a) == OBJC3_GENERIC_COLLECTION_OK);
+    assert(objc3_generic_set_create(&ops, keys + 1, 3, &b) == OBJC3_GENERIC_COLLECTION_OK);
+    auto combine = [](objc3_generic_set_t left, objc3_generic_set_t right) {
+      for (int i = 0; i < 128; ++i) {
+        objc3_generic_set_t result = nullptr;
+        std::uint64_t count = 0;
+        assert(objc3_generic_set_union(left, right, &result) == OBJC3_GENERIC_COLLECTION_OK);
+        assert(objc3_generic_set_count(result, &count) == OBJC3_GENERIC_COLLECTION_OK && count == 4);
+        assert(objc3_generic_set_release(result) == OBJC3_GENERIC_COLLECTION_OK);
+      }
+    };
+    std::thread reverse(combine, b, a);
+    combine(a, b);
+    reverse.join();
+    assert(objc3_generic_set_release(a) == OBJC3_GENERIC_COLLECTION_OK);
+    assert(objc3_generic_set_release(b) == OBJC3_GENERIC_COLLECTION_OK);
+  }
   auto descriptor = MapDescriptor();
   objc3_generic_map_t map = nullptr;
   assert(objc3_generic_map_create_empty(&descriptor, &map) ==

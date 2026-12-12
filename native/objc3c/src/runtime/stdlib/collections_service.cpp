@@ -15,7 +15,7 @@
 namespace storage = objc3c::runtime::stdlib_runtime;
 
 namespace {
-struct MapEntryV2 { std::int32_t key = 0; std::int32_t value = 0; };
+using MapEntryV2 = objc3_map_entry_i32_i32_v2_t;
 #ifdef OBJC3_RUNTIME_I32_INDEX_TESTING
 std::atomic<uint64_t> index_hash_calls{0}, index_equal_calls{0};
 #endif
@@ -188,7 +188,277 @@ int ReleaseCollectionV2(void *handle, std::uint32_t kind) {
   return OBJC3_STDLIB_V2_OK;
 }
 
+template <class Operation>
+int WithCollection(void *handle, uint32_t kind, Operation operation) {
+  try {
+    int status = OBJC3_STDLIB_V2_OK;
+    if (!CollectionV2Storage().With(handle, kind, [&](CollectionV2Value &value) {
+          status = operation(value);
+        }))
+      return CollectionV2RegistryStatus(CollectionV2Storage().Inspect(handle, kind));
+    return status;
+  } catch (const std::bad_alloc &) {
+    return OBJC3_STDLIB_V2_OUT_OF_MEMORY;
+  }
+}
+
+template <class T>
+int CopyValues(void *handle, uint32_t kind, std::vector<T> CollectionV2Value::*member,
+               T *destination, uint64_t capacity, uint64_t *out_count) {
+  if (!out_count) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *out_count = 0;
+  if (!destination && capacity) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  return WithCollection(handle, kind, [&](CollectionV2Value &record) {
+    std::lock_guard lock(record.mutex);
+    const auto &values = record.*member;
+    *out_count = values.size();
+    if (!destination) return OBJC3_STDLIB_V2_OK;
+    if (capacity < values.size()) return OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
+    std::copy(values.begin(), values.end(), destination);
+    return OBJC3_STDLIB_V2_OK;
+  });
+}
+
+int ReplaceArrayRange(objc3_array_i32_v2_t array, bool append, uint64_t start,
+                      uint64_t removed, const int32_t *items, uint64_t count,
+                      uint64_t *out_count) {
+  if (!out_count) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *out_count = 0;
+  if (count && !items) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  return WithCollection(array, kArrayI32V2Kind, [&](CollectionV2Value &record) {
+    std::lock_guard lock(record.mutex);
+    auto &values = record.values;
+    const auto size = values.size();
+    if (append) start = size;
+    if (start > size || removed > size - start)
+      return OBJC3_STDLIB_V2_OUT_OF_BOUNDS;
+    if (count > kCollectionV2MaxElements - (size - removed))
+      return OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
+    const auto next = size - removed + count;
+    if (count != removed || (count && !std::equal(items, items + count, values.begin() + start))) {
+      // Growing the vector is the only throwing operation. Do it before
+      // moving the suffix, which can overlap its destination in either direction.
+      if (next > size) {
+        values.resize(next);
+        std::move_backward(values.begin() + start + removed, values.begin() + size, values.end());
+      } else if (next < size) {
+        std::move(values.begin() + start + removed, values.end(), values.begin() + start + count);
+        values.resize(next);
+      }
+      if (count) std::copy_n(items, count, values.begin() + start);
+      ++record.mutation_generation;
+    }
+    *out_count = next;
+    return OBJC3_STDLIB_V2_OK;
+  });
+}
+
+int32_t EntryKey(int32_t value) { return value; }
+int32_t EntryKey(MapEntryV2 entry) { return entry.key; }
+bool SameEntry(int32_t a, int32_t b) { return a == b; }
+bool SameEntry(MapEntryV2 a, MapEntryV2 b) { return a.key == b.key && a.value == b.value; }
+
+// Deduplicate the batch before touching the collection. Stage new keys in
+// insertion order and defer replacements until the last allocation succeeds.
+template <class T>
+int InsertBatch(std::vector<T> &values, I32Index &index, const T *items,
+                std::size_t count, uint64_t &generation) {
+  I32Index last;
+  last.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) last[EntryKey(items[i])] = i;
+  const auto original = values.size();
+  const auto rollback = [&] {
+    while (values.size() > original) {
+      index.erase(EntryKey(values.back()));
+      values.pop_back();
+    }
+  };
+  try {
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto key = EntryKey(items[i]);
+      if (index.find(key) != index.end()) continue;
+      if (values.size() == kCollectionV2MaxElements) {
+        rollback();
+        return OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
+      }
+      AppendIndexed(values, index, key, items[i]);
+    }
+  } catch (...) {
+    rollback();
+    throw;
+  }
+  bool changed = original != values.size();
+  for (const auto &[key, position] : last) {
+    auto &stored = values[index.find(key)->second];
+    if (!SameEntry(stored, items[position])) {
+      stored = items[position];
+      changed = true;
+    }
+  }
+  if (changed) ++generation;
+  return OBJC3_STDLIB_V2_OK;
+}
+
+// Allocate the removal mask before compaction. Repair each shifted index
+// once, regardless of the number of removed keys or duplicates in the batch.
+template <class T>
+void RemoveBatch(std::vector<T> &values, I32Index &index, const int32_t *keys,
+                 std::size_t count, uint64_t &generation) {
+  std::vector<bool> erased(values.size());
+  auto first = values.size();
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto it = index.find(keys[i]);
+    if (it == index.end()) continue;
+    erased[it->second] = true;
+    first = std::min(first, it->second);
+  }
+  if (first == values.size()) return;
+  auto dst = first;
+  for (auto i = first; i < values.size(); ++i) {
+    auto it = index.find(EntryKey(values[i]));
+    if (erased[i]) {
+      index.erase(it);
+    } else {
+      it->second = dst;
+      values[dst++] = values[i];
+    }
+  }
+  values.resize(dst);
+  ++generation;
+}
+
+template <class T>
+int EditIndexed(void *handle, uint32_t kind, std::vector<T> CollectionV2Value::*member,
+                const T *insert, const int32_t *remove, uint64_t count, uint64_t *out_count) {
+  if (!out_count) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *out_count = 0;
+  if (count && !insert && !remove) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  if (count > kCollectionV2MaxElements) return OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
+  return WithCollection(handle, kind, [&](CollectionV2Value &record) -> int {
+    std::lock_guard lock(record.mutex);
+    auto &values = record.*member;
+    if (count && insert) {
+      const int status = InsertBatch(values, *record.key_index, insert, count, record.mutation_generation);
+      if (status) return status;
+    } else if (count) {
+      RemoveBatch(values, *record.key_index, remove, count, record.mutation_generation);
+    }
+    *out_count = values.size();
+    return OBJC3_STDLIB_V2_OK;
+  });
+}
+
+enum class SetOperation { Union, Intersection, Difference, SymmetricDifference };
+
+int CombineSets(objc3_set_i32_v2_t left, objc3_set_i32_v2_t right,
+                SetOperation op, objc3_set_i32_v2_t *out) {
+  if (!out) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *out = nullptr;
+  return WithCollection(left, kSetI32V2Kind, [&](CollectionV2Value &a) {
+    return WithCollection(right, kSetI32V2Kind, [&](CollectionV2Value &b) -> int {
+      auto result = std::make_unique<CollectionV2Value>();
+      result->key_index = std::make_unique<I32Index>();
+      auto combine = [&]() {
+        for (auto key : a.values) {
+          const bool shared = b.key_index->find(key) != b.key_index->end();
+          if (op == SetOperation::Union || (op == SetOperation::Intersection ? shared : !shared))
+            AppendIndexed(result->values, *result->key_index, key, key);
+        }
+        if (op == SetOperation::Union || op == SetOperation::SymmetricDifference) {
+          for (auto key : b.values) {
+            if (a.key_index->find(key) != a.key_index->end()) continue;
+            if (result->values.size() == kCollectionV2MaxElements) return false;
+            AppendIndexed(result->values, *result->key_index, key, key);
+          }
+        }
+        return true;
+      };
+      if (&a == &b) {
+        std::lock_guard lock(a.mutex);
+        if (!combine()) return OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
+      } else {
+        std::scoped_lock lock(a.mutex, b.mutex);
+        if (!combine()) return OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
+      }
+      void *handle = nullptr;
+      const int status = StoreCollectionV2(std::move(result), kSetI32V2Kind, &handle);
+      if (!status) *out = static_cast<objc3_set_i32_v2_t>(handle);
+      return status;
+    });
+  });
+}
+
 }  // namespace
+
+extern "C" int objc3_runtime_stdlib_array_i32_v2_replace_range(
+    objc3_array_i32_v2_t array, uint64_t start, uint64_t removed,
+    const int32_t *values, uint64_t count, uint64_t *out_count) {
+  return ReplaceArrayRange(array, false, start, removed, values, count, out_count);
+}
+
+extern "C" int objc3_runtime_stdlib_array_i32_v2_append_many(
+    objc3_array_i32_v2_t array, const int32_t *values, uint64_t count, uint64_t *out_count) {
+  return ReplaceArrayRange(array, true, 0, 0, values, count, out_count);
+}
+
+extern "C" int objc3_runtime_stdlib_array_i32_v2_copy(
+    objc3_array_i32_v2_t handle, int32_t *values, uint64_t capacity, uint64_t *out_count) {
+  return CopyValues(handle, kArrayI32V2Kind, &CollectionV2Value::values, values, capacity, out_count);
+}
+
+extern "C" int objc3_runtime_stdlib_map_i32_i32_v2_copy(
+    objc3_map_i32_i32_v2_t handle, MapEntryV2 *values, uint64_t capacity, uint64_t *out_count) {
+  return CopyValues(handle, kMapI32I32V2Kind, &CollectionV2Value::entries, values, capacity, out_count);
+}
+
+extern "C" int objc3_runtime_stdlib_map_i32_i32_v2_insert_many(
+    objc3_map_i32_i32_v2_t handle, const MapEntryV2 *values, uint64_t count, uint64_t *out_count) {
+  return EditIndexed<MapEntryV2>(handle, kMapI32I32V2Kind, &CollectionV2Value::entries,
+      values, nullptr, count, out_count);
+}
+
+extern "C" int objc3_runtime_stdlib_map_i32_i32_v2_remove_many(
+    objc3_map_i32_i32_v2_t handle, const int32_t *values, uint64_t count, uint64_t *out_count) {
+  return EditIndexed<MapEntryV2>(handle, kMapI32I32V2Kind, &CollectionV2Value::entries,
+      nullptr, values, count, out_count);
+}
+
+extern "C" int objc3_runtime_stdlib_set_i32_v2_copy(
+    objc3_set_i32_v2_t handle, int32_t *values, uint64_t capacity, uint64_t *out_count) {
+  return CopyValues(handle, kSetI32V2Kind, &CollectionV2Value::values, values, capacity, out_count);
+}
+
+extern "C" int objc3_runtime_stdlib_set_i32_v2_insert_many(
+    objc3_set_i32_v2_t handle, const int32_t *values, uint64_t count, uint64_t *out_count) {
+  return EditIndexed<int32_t>(handle, kSetI32V2Kind, &CollectionV2Value::values,
+      values, nullptr, count, out_count);
+}
+
+extern "C" int objc3_runtime_stdlib_set_i32_v2_remove_many(
+    objc3_set_i32_v2_t handle, const int32_t *values, uint64_t count, uint64_t *out_count) {
+  return EditIndexed<int32_t>(handle, kSetI32V2Kind, &CollectionV2Value::values,
+      nullptr, values, count, out_count);
+}
+
+extern "C" int objc3_runtime_stdlib_set_i32_v2_union(
+    objc3_set_i32_v2_t left, objc3_set_i32_v2_t right, objc3_set_i32_v2_t *out) {
+  return CombineSets(left, right, SetOperation::Union, out);
+}
+
+extern "C" int objc3_runtime_stdlib_set_i32_v2_intersection(
+    objc3_set_i32_v2_t left, objc3_set_i32_v2_t right, objc3_set_i32_v2_t *out) {
+  return CombineSets(left, right, SetOperation::Intersection, out);
+}
+
+extern "C" int objc3_runtime_stdlib_set_i32_v2_difference(
+    objc3_set_i32_v2_t left, objc3_set_i32_v2_t right, objc3_set_i32_v2_t *out) {
+  return CombineSets(left, right, SetOperation::Difference, out);
+}
+
+extern "C" int objc3_runtime_stdlib_set_i32_v2_symmetric_difference(
+    objc3_set_i32_v2_t left, objc3_set_i32_v2_t right, objc3_set_i32_v2_t *out) {
+  return CombineSets(left, right, SetOperation::SymmetricDifference, out);
+}
 
 extern "C" objc3_collection_v2_t
 objc3_runtime_stdlib_collections_v2_create_i32(const int32_t *values,

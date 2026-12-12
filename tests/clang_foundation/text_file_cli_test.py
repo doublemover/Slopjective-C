@@ -14,6 +14,8 @@ with tempfile.TemporaryDirectory(prefix="objc3-text-application-") as work:
         ("no-final-newline.txt", "\u96ea:-7".encode(), 0, "records=1 sum=-7\n", ""),
         ("nul-label.txt", b"a\0b:3\n", 0, "records=1 sum=3\n", ""),
         ("many-records.txt", b"a:1\n" * 4096, 0, "records=4096 sum=4096\n", ""),
+        ("dense.txt", b"a:1\n" * (1 << 18), 0, "records=262144 sum=262144\n", ""),
+        ("mixed.txt", "é:1\n雪:-5\r\n🙂:8".encode(), 0, "records=3 sum=4\n", ""),
         ("capacity.txt", b"a" * ((1 << 20) - 3) + b":0\n", 0, "records=1 sum=0\n", ""),
         ("too-large.txt", b"a" * (1 << 20) + b"a", 8, "", "kind=input_too_large service_status=8"),
         ("malformed.txt", b"\xff", 5, "", "kind=invalid_utf8 service_status=5"),

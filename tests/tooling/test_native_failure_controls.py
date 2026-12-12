@@ -247,25 +247,51 @@ def test_collection_ownership_ledger_rejects_cleanup_mutants(tmp_path, owner, mu
 
 
 @pytest.mark.parametrize('mutant', [
-    'whole-array-copy', 'partial-associative-clone',
-    'associative-prepublication', 'null-replacement-sentinel',
+    'whole-array-copy', 'lost-range-sharing', 'unstable-merge', 'lost-transform-owner', 'partial-associative-clone',
+    'associative-prepublication', 'null-replacement-sentinel', 'lost-key-index',
 ])
 def test_collection_oracle_rejects_construction_mutants(tmp_path, mutant):
     runtime = ROOT / 'native/objc3c/src/runtime'
-    source = runtime / 'stdlib' / ('generic_collection_service.cpp' if mutant == 'whole-array-copy'
-                                 else 'generic_associative_service.cpp')
+    arrays = ('whole-array-copy', 'lost-range-sharing', 'unstable-merge', 'lost-transform-owner')
+    source = runtime / 'stdlib' / ('generic_collection_service.cpp' if mutant in arrays
+                                   else 'generic_associative_service.cpp')
     original = source.read_text()
     if mutant == 'whole-array-copy':
-        before = '  if (remove) {\n    // Ordered erase'
+        before = '  const auto changed_index = append ? source->count : replacement_index;'
         assert before in original
-        changed = original.replace(before, '  if (true) {\n    // Ordered erase', 1)
-        before = 'const auto *from = source->At(target >= replacement_index ? target + 1 : target);'
-        assert before in changed
-        changed = changed.replace(before,
-            'const auto *from = remove ? source->At(target >= replacement_index ? target + 1 : target) '
-            ': ((append && target == source->count) || (!append && target == replacement_index)) '
-            '? replacement : source->At(target);', 1)
+        changed = original.replace(before, '''
+  if (append) {
+    candidate = AllocateBuffer(ops, new_count);
+    if (!candidate) return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY;
+    for (std::size_t i = 0; i < new_count; ++i) {
+      auto status = CopyElement(ops, candidate->At(i), i == source->count ? replacement : source->At(i));
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+      candidate->MarkInitialized(i);
+    }
+    return OBJC3_GENERIC_COLLECTION_OK;
+  }
+''' + before, 1)
         expected = 'append_copies <= 32 * count'
+    elif mutant == 'lost-range-sharing':
+        before = 'if (chunk->initialized == end - begin)'
+        assert before in original
+        changed = original.replace(before, 'if (false)', 1)
+        expected = 'ledger.copies.load() == copies'
+    elif mutant == 'lost-transform-owner':
+        before = '      buffer->MarkInitialized(i);'
+        assert original.count(before) == 1
+        changed = original.replace(before, '      if (i != 0) buffer->MarkInitialized(i);')
+        expected = 'initialized payload was not destroyed exactly once'
+    elif mutant == 'unstable-merge':
+        before = 'right == end || cmp <= 0'
+        assert before in original
+        changed = original.replace(before, 'right == end || cmp < 0', 1)
+        expected = 'indices == expected'
+    elif mutant == 'lost-key-index':
+        before = 'std::make_shared<Snapshot>(indexed)'
+        assert before in original
+        changed = original.replace(before, 'std::make_shared<Snapshot>(false)', 1)
+        expected = 'probes < 32 * n'
     elif mutant == 'partial-associative-clone':
         before = '  snapshot->entries.reserve(count);\n  for (std::size_t i = 0; i < count; ++i) {'
         assert before in original
@@ -273,7 +299,10 @@ def test_collection_oracle_rejects_construction_mutants(tmp_path, mutant):
     auto clone = std::make_shared<Snapshot>();
     for (const auto &old : snapshot->entries) {
       Entry copied;
-      auto result = CopyEntry(copied, old, record, true);
+      auto result = CopyPayload(copied.key, old.key->data(), KeyOps(record));
+      copied.hash = old.hash;
+      if (!record.is_set && result == OBJC3_GENERIC_COLLECTION_OK)
+        result = CopyPayload(copied.value, old.value->data(), ValueOps(record));
       if (result != OBJC3_GENERIC_COLLECTION_OK) return result;
       clone->entries.push_back(std::move(copied));
     }
@@ -296,9 +325,9 @@ def test_collection_oracle_rejects_construction_mutants(tmp_path, mutant):
   status = StoreRecord(std::move(record), kMapKind, &handle);''', 1)
         expected = 'objc3_test_associative_token_count() == initial_tokens + 1'
     else:
-        before = 'replace_value ? replacement_value : source.value.data()'
+        before = 'candidate->entries[found_index].value, value, ValueOps(record)'
         assert before in original
-        changed = original.replace(before, 'replacement_value ? replacement_value : source.value.data()', 1)
+        changed = original.replace(before, 'candidate->entries[found_index].value, value ? value : before->entries[found_index].value->data(), ValueOps(record)', 1)
         expected = 'source != previous_zero_value'
     broken = tmp_path / source.name
     broken.write_text(changed)

@@ -14,6 +14,57 @@ typedef struct objc3_iterator_i32_v2_opaque *objc3_iterator_i32_v2_t;
 typedef struct objc3_map_i32_i32_v2_opaque *objc3_map_i32_i32_v2_t;
 typedef struct objc3_set_i32_v2_opaque *objc3_set_i32_v2_t;
 
+typedef struct objc3_map_entry_i32_i32_v2 {
+  int32_t key;
+  int32_t value;
+} objc3_map_entry_i32_i32_v2_t;
+
+// Bulk reads copy a single locked snapshot in iteration order. Pass NULL and
+// zero capacity to query its size. Short buffers remain untouched and return
+// CAPACITY_EXCEEDED with the required element count.
+int objc3_runtime_stdlib_array_i32_v2_copy(
+    objc3_array_i32_v2_t array, int32_t *values, uint64_t capacity,
+    uint64_t *out_count);
+int objc3_runtime_stdlib_set_i32_v2_copy(
+    objc3_set_i32_v2_t set, int32_t *values, uint64_t capacity,
+    uint64_t *out_count);
+int objc3_runtime_stdlib_map_i32_i32_v2_copy(
+    objc3_map_i32_i32_v2_t map, objc3_map_entry_i32_i32_v2_t *entries,
+    uint64_t capacity, uint64_t *out_count);
+
+// Bulk edits commit once. A failure clears out_count and leaves all views
+// valid. Success reports the final size. Equivalent contents preserve views.
+int objc3_runtime_stdlib_array_i32_v2_replace_range(
+    objc3_array_i32_v2_t array, uint64_t start, uint64_t removed,
+    const int32_t *values, uint64_t count, uint64_t *out_count);
+int objc3_runtime_stdlib_array_i32_v2_append_many(
+    objc3_array_i32_v2_t array, const int32_t *values, uint64_t count,
+    uint64_t *out_count);
+// Duplicate keys use their first position and last value.
+int objc3_runtime_stdlib_map_i32_i32_v2_insert_many(
+    objc3_map_i32_i32_v2_t map, const objc3_map_entry_i32_i32_v2_t *entries,
+    uint64_t count, uint64_t *out_count);
+int objc3_runtime_stdlib_set_i32_v2_insert_many(
+    objc3_set_i32_v2_t set, const int32_t *values, uint64_t count,
+    uint64_t *out_count);
+int objc3_runtime_stdlib_map_i32_i32_v2_remove_many(
+    objc3_map_i32_i32_v2_t map, const int32_t *keys, uint64_t count,
+    uint64_t *out_count);
+int objc3_runtime_stdlib_set_i32_v2_remove_many(
+    objc3_set_i32_v2_t set, const int32_t *values, uint64_t count,
+    uint64_t *out_count);
+
+// Set results are separately owned. Keep surviving left elements in order,
+// then append any right-only elements in their original order.
+int objc3_runtime_stdlib_set_i32_v2_union(
+    objc3_set_i32_v2_t left, objc3_set_i32_v2_t right, objc3_set_i32_v2_t *out_set);
+int objc3_runtime_stdlib_set_i32_v2_intersection(
+    objc3_set_i32_v2_t left, objc3_set_i32_v2_t right, objc3_set_i32_v2_t *out_set);
+int objc3_runtime_stdlib_set_i32_v2_difference(
+    objc3_set_i32_v2_t left, objc3_set_i32_v2_t right, objc3_set_i32_v2_t *out_set);
+int objc3_runtime_stdlib_set_i32_v2_symmetric_difference(
+    objc3_set_i32_v2_t left, objc3_set_i32_v2_t right, objc3_set_i32_v2_t *out_set);
+
 // Concrete i32 collections. Map iteration is insertion ordered; replacing a
 // key preserves its position. All bounds and mutation failures are explicit.
 int objc3_runtime_stdlib_array_i32_v2_create(
