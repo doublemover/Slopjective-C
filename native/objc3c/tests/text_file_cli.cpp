@@ -9,7 +9,7 @@
 #include <limits>
 #include <memory>
 #include <new>
-#include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -72,7 +72,8 @@ bool read_file(const char *path, std::vector<char> &bytes, Failure &failure) {
     return false;
   }
   // Allocation failures during input growth must also close the file.
-  std::unique_ptr<std::FILE, decltype(&std::fclose)> owner(file, &std::fclose);
+  auto close_file = [](std::FILE *stream) { std::fclose(stream); };
+  std::unique_ptr<std::FILE, decltype(close_file)> owner(file, close_file);
   char chunk[4096];
   while (true) {
     const std::size_t count = std::fread(chunk, 1, sizeof(chunk), file);
@@ -119,58 +120,15 @@ int append_number(objc3_text_builder_v2_t builder, std::int64_t number) {
                       static_cast<std::uint64_t>(result.ptr - buffer));
 }
 
-bool parse_value(objc3_text_v2_t line, std::uint64_t scalar_count,
-                 std::int64_t &out_value, Failure &failure) {
-  const char colon[] = {':' };
-  int found = 0;
-  std::uint64_t colon_index = 0;
-  int status = objc3_runtime_stdlib_text_v2_find_scalars(
-      line, colon, sizeof(colon), 0, &found, &colon_index);
-  if (status != OBJC3_STDLIB_V2_OK) {
-    failure = {AppStatus::InvalidRecord, status, 0, "text_service"};
+bool parse_value(std::string_view line, std::int64_t &out_value, Failure &failure) {
+  const auto colon = line.find(':');
+  if (colon == std::string_view::npos || colon == 0 || colon + 1 == line.size() ||
+      line.find(':', colon + 1) != std::string_view::npos) {
+    failure = {AppStatus::InvalidRecord, OBJC3_STDLIB_V2_OK, 0, "invalid_record"};
     return false;
   }
-  if (!found || colon_index == 0 || colon_index + 1 >= scalar_count) {
-    failure = {AppStatus::InvalidRecord, OBJC3_STDLIB_V2_OK, 0,
-               "invalid_record"};
-    return false;
-  }
-  std::uint64_t second_colon = 0;
-  status = objc3_runtime_stdlib_text_v2_find_scalars(
-      line, colon, sizeof(colon), colon_index + 1, &found, &second_colon);
-  if (status != OBJC3_STDLIB_V2_OK || found) {
-    failure = {AppStatus::InvalidRecord, status, 0, "invalid_record"};
-    return false;
-  }
-
-  TextOwner number;
-  status = objc3_runtime_stdlib_text_v2_slice_scalars(
-      line, colon_index + 1, scalar_count - colon_index - 1, &number.value);
-  if (status != OBJC3_STDLIB_V2_OK) {
-    failure = {AppStatus::InvalidRecord, status, 0, "text_service"};
-    return false;
-  }
-  std::uint64_t byte_count = 0;
-  status = objc3_runtime_stdlib_text_v2_byte_count_checked(number.value,
-                                                           &byte_count);
-  if (status != OBJC3_STDLIB_V2_OK) {
-    failure = {AppStatus::InvalidRecord, status, 0, "text_service"};
-    return false;
-  }
-  std::string digits;
-  digits.resize(static_cast<std::size_t>(byte_count));
-  for (std::uint64_t index = 0; index < byte_count; ++index) {
-    std::uint8_t byte = 0;
-    status = objc3_runtime_stdlib_text_v2_byte_at_checked(number.value, index,
-                                                          &byte);
-    if (status != OBJC3_STDLIB_V2_OK) {
-      failure = {AppStatus::InvalidRecord, status, 0, "text_service"};
-      return false;
-    }
-    digits[static_cast<std::size_t>(index)] = static_cast<char>(byte);
-  }
-  if (!digits.empty() && digits.back() == '\r')
-    digits.pop_back();
+  auto digits = line.substr(colon + 1);
+  if (digits.back() == '\r') digits.remove_suffix(1);
   if (digits.empty()) {
     failure = {AppStatus::InvalidRecord, OBJC3_STDLIB_V2_OK, 0,
                "invalid_integer"};
@@ -187,21 +145,20 @@ bool parse_value(objc3_text_v2_t line, std::uint64_t scalar_count,
 }
 
 bool write_text(objc3_text_v2_t text, Failure &failure) {
-  std::uint64_t byte_count = 0;
-  const int status = objc3_runtime_stdlib_text_v2_byte_count_checked(
-      text, &byte_count);
+  // Two decimal 64-bit values and the fixed labels fit in 64 bytes.
+  char buffer[64];
+  std::uint64_t scalars = 0, bytes = 0;
+  int status = objc3_runtime_stdlib_text_v2_scalar_count_checked(text, &scalars);
+  if (status == OBJC3_STDLIB_V2_OK)
+    status = objc3_runtime_stdlib_text_v2_copy_scalars_utf8(
+        text, 0, scalars, buffer, sizeof(buffer), &bytes);
   if (status != OBJC3_STDLIB_V2_OK) {
     failure = {AppStatus::OutputError, status, 0, "text_service"};
     return false;
   }
-  for (std::uint64_t index = 0; index < byte_count; ++index) {
-    std::uint8_t byte = 0;
-    const int byte_status = objc3_runtime_stdlib_text_v2_byte_at_checked(
-        text, index, &byte);
-    if (byte_status != OBJC3_STDLIB_V2_OK || std::fputc(byte, stdout) == EOF) {
-      failure = {AppStatus::OutputError, byte_status, errno, "output_io"};
-      return false;
-    }
+  if (std::fwrite(buffer, 1, bytes, stdout) != bytes) {
+    failure = {AppStatus::OutputError, status, errno, "output_io"};
+    return false;
   }
   if (std::fflush(stdout) != 0) {
     failure = {AppStatus::OutputError, OBJC3_STDLIB_V2_OK, errno, "output_io"};
@@ -247,14 +204,14 @@ int run(const char *path) {
                      "empty_record"});
     }
 
-    TextOwner line;
-    status = objc3_runtime_stdlib_text_v2_slice_scalars(
-        text.value, cursor, line_end - cursor, &line.value);
+    // The input buffer stays immutable after constructing its UTF-8 index.
+    std::uint64_t first = 0, length = 0;
+    status = objc3_runtime_stdlib_text_v2_scalar_range_bytes(
+        text.value, cursor, line_end - cursor, &first, &length);
     if (status != OBJC3_STDLIB_V2_OK)
       return status_failure(status, "text_service");
-    const std::uint64_t line_scalar_count = line_end - cursor;
     std::int64_t value = 0;
-    if (!parse_value(line.value, line_scalar_count, value, failure))
+    if (!parse_value({input.data() + first, length}, value, failure))
       return report(failure);
     if ((value > 0 && sum > std::numeric_limits<std::int64_t>::max() - value) ||
         (value < 0 && sum < std::numeric_limits<std::int64_t>::min() - value))

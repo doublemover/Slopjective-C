@@ -1,5 +1,6 @@
 #include "runtime/stdlib/stdlib_service_contract.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <vector>
@@ -194,7 +195,7 @@ void ConstructionTransactions() {
   }
   assert(saw_success && saw_failure);
   // Fail byte, boundary and publication allocations for every trusted route.
-  for (unsigned operation = 0; operation != 4; ++operation) {
+  for (unsigned operation = 0; operation != 6; ++operation) {
     bool passed = false, failed = false;
     for (long fail_at = 0; fail_at != 16; ++fail_at) {
       objc3_text_builder_v2_t scratch = nullptr;
@@ -207,15 +208,19 @@ void ConstructionTransactions() {
       const int status = operation == 0 ? objc3_runtime_stdlib_text_v2_concat(source, source, &out) :
           operation == 1 ? objc3_runtime_stdlib_text_v2_slice_scalars(source, 1, 3, &out) :
           operation == 2 ? objc3_runtime_stdlib_text_builder_v2_finish(scratch, &out) :
-                           objc3_runtime_stdlib_text_builder_v2_append_text(scratch, source);
+          operation == 3 ? objc3_runtime_stdlib_text_builder_v2_append_text(scratch, source) :
+          operation == 4 ? objc3_runtime_stdlib_text_v2_replace_scalars(source, 1, 2, source, &out) :
+                           objc3_runtime_stdlib_text_builder_v2_append_scalars(scratch, source, 1, 3);
       fail_text_allocation = -1;
       if (status == 0) { passed = true; if (out) assert(objc3_runtime_stdlib_text_v2_release_checked(out) == 0); }
       else { failed = true; assert(status == OBJC3_STDLIB_V2_OUT_OF_MEMORY && !out); }
-      assert(objc3_test_text_token_count() == before_tokens + (status == 0 && operation < 3));
+      assert(objc3_test_text_token_count() == before_tokens + (status == 0 && (operation < 3 || operation == 4)));
       assert(objc3_test_text_live_count() == before_live);
       objc3_text_v2_t snapshot = nullptr;
       assert(objc3_runtime_stdlib_text_builder_v2_finish(scratch, &snapshot) == 0);
-      assert(Bytes(snapshot).size() == (operation == 2 || (operation == 3 && status == 0) ? sample.size() : 0));
+      const auto expected_size = operation == 2 || (operation == 3 && status == 0) ? sample.size() :
+                                 operation == 5 && status == 0 ? 9u : 0u;
+      assert(Bytes(snapshot).size() == expected_size);
       assert(objc3_runtime_stdlib_text_v2_release_checked(snapshot) == 0);
       assert(objc3_runtime_stdlib_text_builder_v2_release(scratch) == 0);
     }
@@ -243,9 +248,85 @@ void ConcurrentSourceRelease() {
   assert(objc3_runtime_stdlib_text_v2_release_checked(result) == 0);
 }
 #endif
+
+void ScalarRanges() {
+  const char bytes[] = "A\xc2\xa2\xe2\x82\xac\xf0\x9f\x99\x82\0\xf4\x8f\xbf\xbf";
+  constexpr uint32_t scalars[] = {'A', 0xa2, 0x20ac, 0x1f642, 0, 0x10ffff};
+  constexpr uint64_t offsets[] = {0, 1, 3, 6, 10, 11, 15};
+  objc3_text_v2_t source = nullptr, empty = nullptr;
+  assert(objc3_runtime_stdlib_text_v2_create_utf8_checked(bytes, 15, &source) == 0);
+  assert(objc3_runtime_stdlib_text_v2_create_utf8_checked(nullptr, 0, &empty) == 0);
+  for (uint64_t byte = 0; byte <= 15; ++byte) {
+    uint64_t index = UINT64_MAX;
+    const auto status = objc3_runtime_stdlib_text_v2_scalar_index_at_byte(source, byte, &index);
+    const auto *boundary = std::find(offsets, offsets + 7, byte);
+    if (boundary == offsets + 7)
+      assert(status == OBJC3_STDLIB_V2_INVALID_ARGUMENT && index == 0);
+    else
+      assert(status == 0 && offsets[index] == byte);
+  }
+  for (uint64_t begin = 0; begin <= 6; ++begin) {
+    uint32_t scalar = UINT32_MAX;
+    const auto read = objc3_runtime_stdlib_text_v2_scalar_at_checked(source, begin, &scalar);
+    if (begin == 6) assert(read == OBJC3_STDLIB_V2_OUT_OF_BOUNDS && scalar == 0);
+    else assert(read == 0 && scalar == scalars[begin]);
+    for (uint64_t end = begin; end <= 6; ++end) {
+      const auto count = end - begin;
+      const auto size = offsets[end] - offsets[begin];
+      uint64_t first = 0, length = 0;
+      assert(objc3_runtime_stdlib_text_v2_scalar_range_bytes(source, begin, count, &first, &length) == 0);
+      assert(first == offsets[begin] && length == size);
+      char buffer[16] = {};
+      std::fill_n(buffer, 16, '!');
+      assert(objc3_runtime_stdlib_text_v2_copy_scalars_utf8(source, begin, count, nullptr, 0, &length) == 0);
+      assert(length == size);
+      if (size) {
+        assert(objc3_runtime_stdlib_text_v2_copy_scalars_utf8(source, begin, count, buffer, size - 1, &length)
+               == OBJC3_STDLIB_V2_CAPACITY_EXCEEDED);
+        assert(length == size && std::all_of(buffer, buffer + 16, [](char c) { return c == '!'; }));
+      }
+      assert(objc3_runtime_stdlib_text_v2_copy_scalars_utf8(source, begin, count, buffer, size, &length) == 0);
+      assert(std::equal(buffer, buffer + length, bytes + first) && buffer[size] == '!');
+      objc3_text_builder_v2_t builder = nullptr;
+      assert(objc3_runtime_stdlib_text_builder_v2_create(&builder) == 0);
+      assert(objc3_runtime_stdlib_text_builder_v2_append_scalar(builder, 'X') == 0);
+      assert(objc3_runtime_stdlib_text_builder_v2_append_scalars(builder, source, begin, count) == 0);
+      assert(objc3_runtime_stdlib_text_builder_v2_append_scalars(builder, source, begin, UINT64_MAX)
+             == OBJC3_STDLIB_V2_OUT_OF_BOUNDS);
+      objc3_text_v2_t built = nullptr;
+      assert(objc3_runtime_stdlib_text_builder_v2_finish(builder, &built) == 0);
+      assert(objc3_runtime_stdlib_text_builder_v2_release(builder) == 0);
+      std::vector<uint8_t> expected{'X'};
+      expected.insert(expected.end(), bytes + first, bytes + first + size);
+      assert(Bytes(built) == expected);
+      assert(objc3_runtime_stdlib_text_v2_scalar_range_bytes(built, 1, count, &first, &length) == 0);
+      assert(first == 1 && length == size);
+      assert(objc3_runtime_stdlib_text_v2_release_checked(built) == 0);
+      for (auto replacement : {empty, source}) {
+        objc3_text_v2_t edited = nullptr;
+        assert(objc3_runtime_stdlib_text_v2_replace_scalars(source, begin, count, replacement, &edited) == 0);
+        expected.assign(bytes, bytes + offsets[begin]);
+        if (replacement == source) expected.insert(expected.end(), bytes, bytes + 15);
+        expected.insert(expected.end(), bytes + offsets[end], bytes + 15);
+        assert(Bytes(edited) == expected);
+        assert(objc3_runtime_stdlib_text_v2_scalar_count_checked(edited, &length) == 0);
+        assert(length == 6 - count + (replacement == source ? 6 : 0));
+        assert(objc3_runtime_stdlib_text_v2_release_checked(edited) == 0);
+      }
+    }
+  }
+  objc3_text_v2_t out = source;
+  assert(objc3_runtime_stdlib_text_v2_replace_scalars(source, UINT64_MAX, 1, empty, &out)
+         == OBJC3_STDLIB_V2_OUT_OF_BOUNDS && !out);
+  assert(objc3_runtime_stdlib_text_v2_release_checked(empty) == 0);
+  assert(objc3_runtime_stdlib_text_v2_replace_scalars(source, 0, 0, empty, &out)
+         == OBJC3_STDLIB_V2_STALE_HANDLE && !out);
+  assert(objc3_runtime_stdlib_text_v2_release_checked(source) == 0);
+}
 }  // namespace
 
 int main() {
+  ScalarRanges();
 #ifdef OBJC3_TEXT_CONSTRUCTION_TESTING
   RawInputRejection();
   ConstructionTransactions();

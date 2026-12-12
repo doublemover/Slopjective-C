@@ -71,6 +71,14 @@ def qualify(sdk: Path, output: Path, *, include_root: Path | None = None,
         initial_inputs = inputs()
         with tempfile.TemporaryDirectory(prefix="objc3 stdlib 'external ") as temporary:
             root = Path(temporary)
+            includes = ['-I' + str(include_root.resolve())]
+            if include_root.resolve() != sdk / 'include':
+                # Import only the host runtime headers. Adding the complete SDK
+                # here exposes a second objc3 module map alongside the checkout.
+                host = root / 'host'
+                host.mkdir()
+                (host / 'objc').symlink_to(sdk / 'include/objc', target_is_directory=True)
+                includes.append('-I' + str(host))
             modes = [('objective-c', 'c17'), ('objective-c++', 'c++20'),
                      ('objective-c++', 'c++23')]
             # Exercise C/C++ ABI crossings and independently selected ownership.
@@ -85,7 +93,7 @@ def qualify(sdk: Path, output: Path, *, include_root: Path | None = None,
                 common = ['--no-default-config', '-fobjc-version=3',
                           '-fobjc-runtime=gnustep-2.2', '-fblocks', '-fmodules',
                           '-fmodules-cache-path=' + str(root / 'modules'),
-                          '-I' + str(include_root), '-I' + str(sdk / 'include'),
+                          *includes,
                           '-Wall', '-Wextra', '-Werror', '-Wno-missing-field-initializers',
                           '-g', '-UNDEBUG', '-' + opt]
                 for part, mode, ownership in [('provider', provider, po), ('client', consumer, co)]:
@@ -186,7 +194,7 @@ def qualify(sdk: Path, output: Path, *, include_root: Path | None = None,
                 root, failure='incompatible Objective-C 3.0 standard-library major version')
             run('wrong-language-mode', [compiler, '--no-default-config', '-x', 'objective-c',
                 '-fmodules', '-fobjc-runtime=gnustep-2.2', '-fblocks',
-                '-I' + str(include_root), '-I' + str(sdk / 'include'),
+                *includes,
                 '-fmodules-cache-path=' + str(root / 'wrong-mode-modules'),
                 '-fsyntax-only', invalid], root,
                 failure='requires Objective-C 3.0 language mode')

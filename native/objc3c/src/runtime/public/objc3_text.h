@@ -31,6 +31,27 @@ int objc3_runtime_stdlib_text_v2_byte_at_checked(objc3_text_v2_t text,
                                                   uint8_t *out_byte);
 int objc3_runtime_stdlib_text_v2_scalar_count_checked(objc3_text_v2_t text,
                                                        uint64_t *out_count);
+// A scalar range may be empty at the end. Byte offsets refer to the original
+// UTF-8 bytes, including embedded NUL. Both outputs are zero on range errors.
+int objc3_runtime_stdlib_text_v2_scalar_range_bytes(
+    objc3_text_v2_t text, uint64_t start_scalar, uint64_t scalar_count,
+    uint64_t *out_start_byte, uint64_t *out_byte_count);
+// The byte offset must be a scalar boundary. The end maps to the scalar count.
+int objc3_runtime_stdlib_text_v2_scalar_index_at_byte(
+    objc3_text_v2_t text, uint64_t byte_offset, uint64_t *out_scalar_index);
+int objc3_runtime_stdlib_text_v2_scalar_at_checked(
+    objc3_text_v2_t text, uint64_t index, uint32_t *out_scalar);
+// Copy a complete range without a terminator. Pass NULL and zero capacity to
+// query the size. An undersized buffer is untouched and returns the required
+// count with CAPACITY_EXCEEDED.
+int objc3_runtime_stdlib_text_v2_copy_scalars_utf8(
+    objc3_text_v2_t text, uint64_t start_scalar, uint64_t scalar_count,
+    char *destination, uint64_t capacity, uint64_t *out_byte_count);
+// Insert with scalar_count == 0, erase with an empty replacement. The result
+// owns a new snapshot. The source and replacement may be the same handle.
+int objc3_runtime_stdlib_text_v2_replace_scalars(
+    objc3_text_v2_t text, uint64_t start_scalar, uint64_t scalar_count,
+    objc3_text_v2_t replacement, objc3_text_v2_t *out_text);
 int objc3_runtime_stdlib_text_v2_slice_scalars(
     objc3_text_v2_t text, uint64_t start_scalar, uint64_t scalar_count,
     objc3_text_v2_t *out_text);
@@ -56,6 +77,10 @@ int objc3_runtime_stdlib_text_builder_v2_append_utf8(
 // code points return INVALID_ARGUMENT without changing the builder.
 int objc3_runtime_stdlib_text_builder_v2_append_scalar(
     objc3_text_builder_v2_t builder, uint32_t scalar);
+// Append an existing range atomically without creating an intermediate slice.
+int objc3_runtime_stdlib_text_builder_v2_append_scalars(
+    objc3_text_builder_v2_t builder, objc3_text_v2_t text,
+    uint64_t start_scalar, uint64_t scalar_count);
 int objc3_runtime_stdlib_text_builder_v2_append_text(
     objc3_text_builder_v2_t builder, objc3_text_v2_t text);
 // Finish produces an independent text snapshot and preserves builder contents.

@@ -31,11 +31,47 @@ helpers. The partial native `objc3.keypath` module supplies typed paths and
 immutable metadata; its development version is 2.14.0. Module presence does not claim a
 complete Core or Strict profile.
 
-Text uses validated UTF-8 and explicit byte/scalar lengths; embedded NUL is data.
-Prefixes count Unicode scalars. Concrete and generic collections use opaque
-runtime identities, explicit ownership and status-returning mutation/iteration.
-Public declarations live in `native/objc3c/src/runtime/public`; the higher-level
-module headers live in `stdlib/include/objc3`.
+Concrete and generic collections use opaque runtime identities, explicit
+ownership and status-returning mutation and iteration. Public declarations live
+in `native/objc3c/src/runtime/public`. Module headers live in `stdlib/include/objc3`.
+
+### Unicode text ranges
+
+The development `objc3.text` module is version 2.1.0. It indexes immutable UTF-8
+by Unicode scalar. Embedded NUL is data. A grapheme such as a letter followed
+by a combining accent can span multiple scalars. `objc3_text_prefix`,
+`objc3_text_suffix`, `objc3_text_drop_first` and `objc3_text_drop_last` clamp
+the requested count. Release each successful snapshot with
+`objc3_runtime_stdlib_text_v2_release_checked`.
+
+For example, copy a single scalar into a four-byte buffer. The returned byte
+count includes all bytes of the scalar. The function adds no terminator.
+
+```objective-c
+@import objc3.text;
+
+int copy_scalar(objc3_text_v2_t text, uint64_t index,
+                char bytes[4], uint64_t *length) {
+  return objc3_runtime_stdlib_text_v2_copy_scalars_utf8(
+      text, index, 1, bytes, 4, length);
+}
+```
+
+For longer ranges, pass a null destination and zero capacity to query the
+required size. An undersized buffer remains untouched. Use
+`objc3_runtime_stdlib_text_v2_scalar_at_checked` for a code point,
+`objc3_runtime_stdlib_text_v2_scalar_range_bytes` for a byte span, and
+`objc3_runtime_stdlib_text_v2_scalar_index_at_byte` for the reverse lookup.
+The end offset is valid. An offset inside a scalar returns
+`OBJC3_STDLIB_V2_INVALID_ARGUMENT`.
+
+`objc3_runtime_stdlib_text_v2_replace_scalars` returns an independent snapshot.
+An empty range inserts text and an empty replacement deletes the range.
+`objc3_runtime_stdlib_text_builder_v2_append_scalars` appends directly from
+a source range. Both operations require an in-bounds range, including for
+empty slices, and reuse validated scalar boundaries.
+
+### Optional and error operations
 
 `okOr(value, factory)` and `orThrow(value, factory)` infer the Optional payload,
 evaluate the input once, and evaluate the factory expression only for None.

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -17,7 +18,6 @@ using objc3c::runtime::text_utf8::TryDecodeUtf8Scalars;
 struct TextV2Value {
   // Published text bytes and boundaries are immutable. Registry With leases
   // keep the complete value alive while trusted operations read either table.
-  std::mutex mutex;
   std::vector<unsigned char> bytes;
   std::vector<std::uint32_t> scalar_offsets;
 };
@@ -111,12 +111,40 @@ int AppendValidatedText(objc3_text_builder_v2_t builder,
         if (byte_count) value.bytes.insert(value.bytes.end(), bytes, bytes + byte_count);
         RecordByteCopy(byte_count);
         for (std::size_t i = 1; i < offset_count; ++i)
-          value.scalar_offsets.push_back(static_cast<std::uint32_t>(old_size + offsets[i]));
+          value.scalar_offsets.push_back(static_cast<std::uint32_t>(old_size + offsets[i] - offsets[0]));
       });
   return found ? status : TextBuilderV2RegistryStatus(
       TextBuilderV2Storage().Inspect(builder, kTextBuilderV2Kind));
 }
 
+
+// The registry lease keeps both immutable tables alive throughout the callback.
+template <class Operation>
+int WithScalarRange(objc3_text_v2_t text, uint64_t start, uint64_t count,
+                    Operation operation) {
+  int status = OBJC3_STDLIB_V2_OUT_OF_BOUNDS;
+  if (!TextV2Storage().With(text, kTextV2Kind, [&](const TextV2Value &value) {
+        const auto available = value.scalar_offsets.size() - 1;
+        if (start <= available && count <= available - start)
+          status = operation(value, value.scalar_offsets[start],
+                             value.scalar_offsets[start + count]);
+      }))
+    return TextV2RegistryStatus(TextV2Storage().Inspect(text, kTextV2Kind));
+  return status;
+}
+
+void CopyScalarRange(TextV2Value &result, const TextV2Value &source,
+                     std::size_t begin, std::size_t end) {
+  const auto first = source.scalar_offsets[begin];
+  const auto last = source.scalar_offsets[end];
+  const auto base = result.bytes.size();
+  result.bytes.insert(result.bytes.end(), source.bytes.begin() + first,
+                      source.bytes.begin() + last);
+  RecordByteCopy(last - first);
+  for (auto i = begin + 1; i <= end; ++i)
+    result.scalar_offsets.push_back(static_cast<uint32_t>(
+        base + source.scalar_offsets[i] - first));
+}
 
 }  // namespace
 
@@ -142,8 +170,7 @@ extern "C" void objc3_runtime_stdlib_text_v2_release(objc3_text_v2_t text) {
 extern "C" int objc3_runtime_stdlib_text_v2_byte_count(
     objc3_text_v2_t text, uint64_t *out_count) {
   if (out_count == nullptr) return 0;
-  return TextV2Storage().With(text, kTextV2Kind, [&](TextV2Value &value) {
-    std::lock_guard<std::mutex> lock(value.mutex);
+  return TextV2Storage().With(text, kTextV2Kind, [&](const TextV2Value &value) {
     *out_count = static_cast<uint64_t>(value.bytes.size());
   });
 }
@@ -153,8 +180,7 @@ extern "C" int objc3_runtime_stdlib_text_v2_byte_at(
   if (out_byte == nullptr) return 0;
   bool found = false;
   const bool valid = TextV2Storage().With(text, kTextV2Kind,
-      [&](TextV2Value &value) {
-        std::lock_guard<std::mutex> lock(value.mutex);
+      [&](const TextV2Value &value) {
         if (index < value.bytes.size()) {
           *out_byte = value.bytes[static_cast<std::size_t>(index)];
           found = true;
@@ -224,8 +250,7 @@ extern "C" int objc3_runtime_stdlib_text_v2_byte_count_checked(
   if (out_count == nullptr) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
   *out_count = 0;
   const bool found = TextV2Storage().With(text, kTextV2Kind,
-      [&](TextV2Value &value) {
-        std::lock_guard<std::mutex> lock(value.mutex);
+      [&](const TextV2Value &value) {
         *out_count = value.bytes.size();
       });
   return found ? OBJC3_STDLIB_V2_OK :
@@ -238,8 +263,7 @@ extern "C" int objc3_runtime_stdlib_text_v2_byte_at_checked(
   *out_byte = 0;
   bool in_bounds = false;
   const bool found = TextV2Storage().With(text, kTextV2Kind,
-      [&](TextV2Value &value) {
-        std::lock_guard<std::mutex> lock(value.mutex);
+      [&](const TextV2Value &value) {
         if (index < value.bytes.size()) {
           *out_byte = value.bytes[static_cast<std::size_t>(index)];
           in_bounds = true;
@@ -255,37 +279,121 @@ extern "C" int objc3_runtime_stdlib_text_v2_scalar_count_checked(
   if (out_count == nullptr) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
   *out_count = 0;
   const bool found = TextV2Storage().With(text, kTextV2Kind,
-      [&](TextV2Value &value) {
-        std::lock_guard<std::mutex> lock(value.mutex);
+      [&](const TextV2Value &value) {
         *out_count = static_cast<uint64_t>(value.scalar_offsets.size() - 1);
       });
   return found ? OBJC3_STDLIB_V2_OK :
       TextV2RegistryStatus(TextV2Storage().Inspect(text, kTextV2Kind));
 }
 
+extern "C" int objc3_runtime_stdlib_text_v2_scalar_range_bytes(
+    objc3_text_v2_t text, uint64_t start, uint64_t count,
+    uint64_t *out_start, uint64_t *out_count) {
+  if (!out_start || !out_count || out_start == out_count)
+    return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *out_start = *out_count = 0;
+  return WithScalarRange(text, start, count, [&](const auto &, auto first, auto last) {
+    *out_start = first;
+    *out_count = last - first;
+    return OBJC3_STDLIB_V2_OK;
+  });
+}
+
+extern "C" int objc3_runtime_stdlib_text_v2_scalar_index_at_byte(
+    objc3_text_v2_t text, uint64_t byte, uint64_t *out_index) {
+  if (!out_index) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *out_index = 0;
+  int status = OBJC3_STDLIB_V2_OUT_OF_BOUNDS;
+  if (!TextV2Storage().With(text, kTextV2Kind, [&](const TextV2Value &value) {
+        if (byte > value.bytes.size()) return;
+        const auto &offsets = value.scalar_offsets;
+        const auto it = std::lower_bound(offsets.begin(), offsets.end(), byte);
+        if (*it != byte) {
+          status = OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+          return;
+        }
+        *out_index = static_cast<uint64_t>(it - offsets.begin());
+        status = OBJC3_STDLIB_V2_OK;
+      }))
+    return TextV2RegistryStatus(TextV2Storage().Inspect(text, kTextV2Kind));
+  return status;
+}
+
+extern "C" int objc3_runtime_stdlib_text_v2_scalar_at_checked(
+    objc3_text_v2_t text, uint64_t index, uint32_t *out_scalar) {
+  if (!out_scalar) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *out_scalar = 0;
+  return WithScalarRange(text, index, 1, [&](const auto &value, auto first, auto last) {
+    // Width and continuation bytes were checked at construction.
+    constexpr unsigned masks[] = {0, 0x7f, 0x1f, 0x0f, 0x07};
+    uint32_t scalar = value.bytes[first] & masks[last - first];
+    while (++first < last)
+      scalar = (scalar << 6) | (value.bytes[first] & 0x3f);
+    *out_scalar = scalar;
+    return OBJC3_STDLIB_V2_OK;
+  });
+}
+
+extern "C" int objc3_runtime_stdlib_text_v2_copy_scalars_utf8(
+    objc3_text_v2_t text, uint64_t start, uint64_t count,
+    char *destination, uint64_t capacity, uint64_t *out_count) {
+  if (!out_count) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *out_count = 0;
+  if (!destination && capacity) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  return WithScalarRange(text, start, count, [&](const auto &value, auto first, auto last) {
+    *out_count = last - first;
+    if (!destination) return OBJC3_STDLIB_V2_OK;
+    if (capacity < last - first) return OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
+    if (last != first) std::memcpy(destination, value.bytes.data() + first, last - first);
+    RecordByteCopy(last - first);
+    return OBJC3_STDLIB_V2_OK;
+  });
+}
+
 extern "C" int objc3_runtime_stdlib_text_v2_slice_scalars(
-    objc3_text_v2_t text, uint64_t start_scalar, uint64_t scalar_count,
-    objc3_text_v2_t *out_text) {
+    objc3_text_v2_t text, uint64_t start, uint64_t count, objc3_text_v2_t *out_text) {
   if (!out_text) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
   *out_text = nullptr;
   try {
     std::unique_ptr<TextV2Value> result;
-    int status = OBJC3_STDLIB_V2_OK;
-    if (!TextV2Storage().With(text, kTextV2Kind, [&](TextV2Value &value) {
-      const auto available = value.scalar_offsets.size() - 1;
-      if (start_scalar > available || scalar_count > available - start_scalar) {
-        status = OBJC3_STDLIB_V2_OUT_OF_BOUNDS;
-        return;
-      }
-      const auto first = value.scalar_offsets[start_scalar];
-      const auto last = value.scalar_offsets[start_scalar + scalar_count];
-      result = std::make_unique<TextV2Value>();
-      result->bytes.assign(value.bytes.begin() + first, value.bytes.begin() + last);
-      RecordByteCopy(last - first);
-      result->scalar_offsets.reserve(scalar_count + 1);
-      for (uint64_t i = 0; i <= scalar_count; ++i)
-        result->scalar_offsets.push_back(value.scalar_offsets[start_scalar + i] - first);
-    })) return TextV2RegistryStatus(TextV2Storage().Inspect(text, kTextV2Kind));
+    const int status = WithScalarRange(text, start, count,
+        [&](const auto &value, auto first, auto last) {
+          result = std::make_unique<TextV2Value>();
+          result->bytes.reserve(last - first);
+          result->scalar_offsets.reserve(count + 1);
+          result->scalar_offsets.push_back(0);
+          CopyScalarRange(*result, value, start, start + count);
+          return OBJC3_STDLIB_V2_OK;
+        });
+    if (status != OBJC3_STDLIB_V2_OK) return status;
+    return PublishValidatedText(std::move(result), out_text);
+  } catch (const std::bad_alloc &) { return OBJC3_STDLIB_V2_OUT_OF_MEMORY; }
+}
+
+extern "C" int objc3_runtime_stdlib_text_v2_replace_scalars(
+    objc3_text_v2_t text, uint64_t start, uint64_t count,
+    objc3_text_v2_t replacement, objc3_text_v2_t *out_text) {
+  if (!out_text) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *out_text = nullptr;
+  try {
+    std::unique_ptr<TextV2Value> result;
+    const int status = WithScalarRange(text, start, count,
+        [&](const auto &source, auto first, auto last) -> int {
+          const auto kept = source.bytes.size() - (last - first);
+          if (!TextV2Storage().With(replacement, kTextV2Kind, [&](const TextV2Value &insert) {
+                if (insert.bytes.size() > kTextV2MaxBytes - kept) return;
+                result = std::make_unique<TextV2Value>();
+                result->bytes.reserve(kept + insert.bytes.size());
+                result->scalar_offsets.reserve(source.scalar_offsets.size() - count +
+                                               insert.scalar_offsets.size() - 1);
+                result->scalar_offsets.push_back(0);
+                CopyScalarRange(*result, source, 0, start);
+                CopyScalarRange(*result, insert, 0, insert.scalar_offsets.size() - 1);
+                CopyScalarRange(*result, source, start + count, source.scalar_offsets.size() - 1);
+              }))
+            return TextV2RegistryStatus(TextV2Storage().Inspect(replacement, kTextV2Kind));
+          return result ? OBJC3_STDLIB_V2_OK : OBJC3_STDLIB_V2_CAPACITY_EXCEEDED;
+        });
     if (status != OBJC3_STDLIB_V2_OK) return status;
     return PublishValidatedText(std::move(result), out_text);
   } catch (const std::bad_alloc &) { return OBJC3_STDLIB_V2_OUT_OF_MEMORY; }
@@ -309,8 +417,7 @@ extern "C" int objc3_runtime_stdlib_text_v2_find_bytes(
   bool result_found = false;
   int status = OBJC3_STDLIB_V2_OK;
   const bool found_handle = TextV2Storage().With(text, kTextV2Kind,
-      [&](TextV2Value &value) {
-        std::lock_guard<std::mutex> lock(value.mutex);
+      [&](const TextV2Value &value) {
         if (start_byte > value.bytes.size()) {
           status = OBJC3_STDLIB_V2_OUT_OF_BOUNDS;
           return;
@@ -358,8 +465,7 @@ extern "C" int objc3_runtime_stdlib_text_v2_find_scalars(
 
   int status = OBJC3_STDLIB_V2_OK;
   const bool found_handle = TextV2Storage().With(text, kTextV2Kind,
-      [&](TextV2Value &value) {
-        std::lock_guard<std::mutex> lock(value.mutex);
+      [&](const TextV2Value &value) {
         const auto &haystack = value.bytes;
         const auto &scalar_offsets = value.scalar_offsets;
         const uint64_t scalar_count = scalar_offsets.size() - 1;
@@ -375,31 +481,17 @@ extern "C" int objc3_runtime_stdlib_text_v2_find_scalars(
 
         const auto *needle_bytes =
             reinterpret_cast<const unsigned char *>(needle);
-        auto search_begin = haystack.begin() + scalar_offsets[start_scalar];
-        while (search_begin != haystack.end()) {
-          const auto match = std::search(
-              search_begin, haystack.end(), needle_bytes,
-              needle_bytes + static_cast<std::size_t>(needle_byte_count));
-          if (match == haystack.end())
-            break;
-          const std::size_t first_byte =
-              static_cast<std::size_t>(std::distance(haystack.begin(), match));
-          const std::size_t last_byte = first_byte +
-              static_cast<std::size_t>(needle_byte_count);
-          const auto first_scalar = std::lower_bound(
-              scalar_offsets.begin() + static_cast<std::ptrdiff_t>(start_scalar),
-              scalar_offsets.end(), first_byte);
-          const auto last_scalar = std::lower_bound(
-              scalar_offsets.begin(), scalar_offsets.end(), last_byte);
-          if (first_scalar != scalar_offsets.end() && *first_scalar == first_byte &&
-              last_scalar != scalar_offsets.end() && *last_scalar == last_byte) {
-            *out_found = 1;
-            *out_scalar_index = static_cast<uint64_t>(
-                std::distance(scalar_offsets.begin(), first_scalar));
-            return;
-          }
-          search_begin = match + 1;
-        }
+        // A valid nonempty UTF-8 needle starts with a lead byte and ends
+        // after a complete scalar. A byte match therefore spans whole scalars.
+        const auto begin = haystack.begin() + scalar_offsets[start_scalar];
+        const auto match = std::search(begin, haystack.end(), needle_bytes,
+                                       needle_bytes + needle_byte_count);
+        if (match == haystack.end()) return;
+        const auto byte = static_cast<uint32_t>(match - haystack.begin());
+        const auto scalar = std::lower_bound(scalar_offsets.begin() + start_scalar,
+                                              scalar_offsets.end(), byte);
+        *out_found = 1;
+        *out_scalar_index = static_cast<uint64_t>(scalar - scalar_offsets.begin());
       });
   return found_handle ? status :
       TextV2RegistryStatus(TextV2Storage().Inspect(text, kTextV2Kind));
@@ -500,6 +592,16 @@ extern "C" int objc3_runtime_stdlib_text_builder_v2_append_scalar(
   try {
     return AppendValidatedText(builder, reinterpret_cast<const unsigned char *>(bytes),
                                byte_count, offsets, 2);
+  } catch (const std::bad_alloc &) { return OBJC3_STDLIB_V2_OUT_OF_MEMORY; }
+}
+
+extern "C" int objc3_runtime_stdlib_text_builder_v2_append_scalars(
+    objc3_text_builder_v2_t builder, objc3_text_v2_t text, uint64_t start, uint64_t count) {
+  try {
+    return WithScalarRange(text, start, count, [&](const auto &value, auto first, auto last) {
+      return AppendValidatedText(builder, first == last ? nullptr : value.bytes.data() + first,
+                                 last - first, value.scalar_offsets.data() + start, count + 1);
+    });
   } catch (const std::bad_alloc &) { return OBJC3_STDLIB_V2_OUT_OF_MEMORY; }
 }
 

@@ -52,7 +52,7 @@
       "required_profile": "Core and above",
       "module_semver": {
         "major": 2,
-        "minor": 0,
+        "minor": 1,
         "patch": 0
       },
       "header": "include/objc3/text.h",
@@ -60,7 +60,9 @@
       "implemented": [
         "checked UTF-8 construction",
         "byte/scalar counts",
-        "scalar prefixes and slices",
+        "scalar prefixes, suffixes, slices and clamped drops",
+        "scalar lookup and UTF-8 byte boundary conversion",
+        "bulk UTF-8 copy, range replacement and builder range append",
         "concatenation",
         "search",
         "reusable builders",
