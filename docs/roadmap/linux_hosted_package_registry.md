@@ -88,3 +88,48 @@ records the lock digest, package cache hits, selected module owners and executab
 digest. A shared provider contributes one object to the link. The installed
 qualification exercises two independent publishers with a common dependency,
 removes the registry, moves the store and runs the application offline.
+
+## Restore dependencies for a source library
+
+A local library can import installed providers and publish its own interface.
+Use `--library` to read the library's source package manifest. The lock covers
+all direct dependencies of that library. For example, the SDK's `fixture.Top`
+library imports `fixture.Left` and `fixture.Right`. With both packages published
+in the same snapshot, run these commands from a copy of the example workspace.
+
+```sh
+objc3c-package lock --library top/package.json --resolve \
+  --index-url https://packages.example.org/index-INDEX_SHA256.json \
+  --index-sha256 INDEX_SHA256 > top.lock.json
+objc3c-package restore --lock-file top.lock.json --store installed
+```
+
+Save this workspace as `libraries.json` beside `top.lock.json`.
+
+```json
+{
+  "schema": "objc3c.source-workspace.v4",
+  "packages": ["top/package.json"],
+  "binary_packages": [
+    {"consumer": "fixture.Top", "lock_file": "top.lock.json", "store": "installed"}
+  ],
+  "libraries": [{"name": "fixture.Top", "package": "top-v1"}]
+}
+```
+
+```sh
+objc3c-build --workspace libraries.json --plan
+objc3c-build --workspace libraries.json --output-dir build --optimization O2
+objc3c-package publish --build-dir build --store published
+```
+
+Both planning and building operate offline. They read the restored directories,
+check the module identities against the lock and require the same consumer mode,
+visibility and SPI grants. The workspace plan includes the lock file digest.
+The published result includes Top and its installed dependencies. Use the same
+optimization as the providers.
+
+Use `"consumer": "@application"` for a matching application lock. Each consumer
+can have one lock. When a single library imports both local and installed direct
+dependencies, use [explicit installed directories](linux_source_packages.md#import-installed-packages-into-local-libraries)
+for its binary dependencies.

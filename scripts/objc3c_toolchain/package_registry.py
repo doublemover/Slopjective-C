@@ -14,10 +14,10 @@ from urllib.request import urlopen
 
 if __package__:
     from . import binary_packages as packages
-    from .source_graph import validate_language_mode
+    from .source_graph import source_package, validate_language_mode
 else:
     import binary_packages as packages
-    from build import validate_language_mode
+    from build import source_package, validate_language_mode
 
 LOCK_SCHEMA = 'objc3c.registry-lock.v1'
 SCHEMA = 'objc3c.package-registry.v1'
@@ -271,8 +271,13 @@ def validate_lock(value: dict) -> dict:
     return value
 
 
-def make_lock(application: Path, url: str, pin: str, providers: list, *, resolve: bool = False) -> dict:
-    config, _, direct = packages.read_consumer(application.resolve(strict=True))
+def make_lock(application: Path, url: str, pin: str, providers: list, *, resolve: bool = False,
+              library: bool = False) -> dict:
+    if library:
+        config, _ = source_package(application.resolve(strict=True))
+        direct = config['dependencies']
+    else:
+        config, _, direct = packages.read_consumer(application.resolve(strict=True))
     selected = dict(providers)
     if len(selected) != len(providers):
         raise ValueError('duplicate registry provider')
@@ -296,11 +301,15 @@ def make_lock(application: Path, url: str, pin: str, providers: list, *, resolve
                           'contract': packages.consumer_contract(config, direct), 'providers': selected})
 
 
+def read_lock(path: Path) -> tuple[dict, str]:
+    data = path.read_bytes()
+    return validate_lock(json.loads(data, object_pairs_hook=unique_fields)), hashlib.sha256(data).hexdigest()
+
+
 def restore(sdk: Path, lock_file: Path, store: Path, *, offline: bool = False,
             application: Path | None = None) -> dict:
     packages.disjoint(store.resolve(), lock_file.resolve(strict=True))
-    data = lock_file.read_bytes()
-    value = validate_lock(json.loads(data, object_pairs_hook=unique_fields))
+    value, signature_lock = read_lock(lock_file)
     contract = value['contract']
     if application is not None:
         config, _, direct = packages.read_consumer(application)
@@ -312,9 +321,9 @@ def restore(sdk: Path, lock_file: Path, store: Path, *, offline: bool = False,
         requests.setdefault(signature, []).append((edge['name'], edge['package']))
     results = fetch_many(sdk, value['index_url'], value['index_sha256'], requests, store, offline=offline,
                          contract=contract)
-    if lock_file.read_bytes() != data:
+    if packages.digest(lock_file) != signature_lock:
         raise ValueError('registry lock changed during restore')
-    return {'status': 'PASS', 'lock_sha256': hashlib.sha256(data).hexdigest(), 'contract': contract,
+    return {'status': 'PASS', 'lock_sha256': signature_lock, 'contract': contract,
             'index_sha256': value['index_sha256'], 'providers': value['providers'], 'packages': results}
 
 

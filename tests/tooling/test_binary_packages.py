@@ -1058,3 +1058,91 @@ def test_selective_publication_checks_the_entire_build_before_filtering(publisha
     with pytest.raises(ValueError, match='artifact hash'):
         packages.publish(*publishable_graph, selections=[('fixture.Leaf', 'leaf-v1')])
     assert not store.exists()
+
+
+@pytest.fixture
+def restored_library(mixed_workspace, bundle):
+    source, _, signature = bundle
+    root = mixed_workspace.parent
+    store = root / 'restored'
+    packages.install(source, signature, store)
+    manifest = root / 'local/package.json'
+    result, _ = package_cli(root, 'default', ['lock', '--library', manifest, '--provider', 'fixture.Top', signature,
+                                              '--index-url', 'https://example.org/index.json',
+                                              '--index-sha256', 'c' * 64])
+    assert result.returncode == 0, result.stderr
+    lock = root / 'library.lock.json'
+    lock.write_text(result.stdout)
+    data = json.loads(mixed_workspace.read_text())
+    data['binary_packages'] = [{'consumer': 'Local', 'store': store.name, 'lock_file': lock.name}]
+    mixed_workspace.write_text(json.dumps(data))
+    return mixed_workspace, lock
+
+
+def test_restored_library_plan_tracks_lock_and_runs_without_network(restored_library, monkeypatch):
+    workspace, lock = restored_library
+    monkeypatch.setattr(registry, 'urlopen', lambda *a, **kw: pytest.fail('network access'))
+    plan = graph.workspace_plan(workspace)
+    assert plan['manifests'][lock.name] == packages.digest(lock)
+    assert plan['selected'] == ['fixture.Leaf', 'fixture.Top', 'Local']
+    assert plan['packages']['fixture.Top']['binary_sha256'] == json.loads(lock.read_text())['providers']['fixture.Top']
+    lock.write_text(lock.read_text() + '\n')
+    assert graph.workspace_plan(workspace)['plan_sha256'] != plan['plan_sha256']
+
+
+@pytest.mark.parametrize('case, message', [
+    ('duplicate', 'duplicate workspace registry consumer'), ('foreign', 'requires a local consumer'),
+    ('installed', 'requires a local consumer'), ('visibility', 'contract differs'),
+    ('spi', 'contract differs'), ('ownership', 'contract differs'), ('schema', 'unsupported registry lock'),
+    ('invalid', 'duplicate package registry'), ('missing', 'requires a regular manifest|No such file'),
+])
+def test_workspace_registry_contract_rejections(restored_library, case, message):
+    workspace, path = restored_library
+    data = json.loads(workspace.read_text())
+    item = data['binary_packages'][0]
+    lock = json.loads(path.read_text())
+    if case == 'duplicate':
+        data['binary_packages'].append(item)
+    elif case == 'foreign':
+        item['consumer'] = 'unknown'
+    elif case == 'installed':
+        item['consumer'] = 'fixture.Top'
+    elif case == 'visibility':
+        lock['contract']['dependencies'][0]['visibility'] = 'public'
+    elif case == 'spi':
+        lock['contract']['dependencies'][0]['spi'] = ['Internal']
+    elif case == 'ownership':
+        lock['contract']['ownership'] = 'mrc'
+    elif case == 'schema':
+        lock['schema'] = 'obsolete'
+    elif case == 'missing':
+        lock['providers']['fixture.Top'] = 'a' * 64
+    workspace.write_text(json.dumps(data))
+    path.write_text(('{"providers":{},' + json.dumps(lock)[1:]) if case == 'invalid' else json.dumps(lock))
+    with pytest.raises((FileNotFoundError, ValueError), match=message):
+        graph.workspace_plan(workspace)
+
+
+def test_standalone_workspace_builder_reads_restored_application_lock(bundle, locked_client, tmp_path):
+    source, _, signature = bundle
+    application, config, pins = locked_client
+    packages.install(source, signature, tmp_path / 'cache')
+    lock = registry.make_lock(application, 'https://example.org/index.json', 'c' * 64, pins)
+    packages.write_json(tmp_path / 'app.lock.json', lock)
+    del config['schema']
+    workspace = tmp_path / 'workspace.json'
+    packages.write_json(workspace, {
+        'schema': graph.WORKSPACE, 'packages': [], 'application': {**config, 'root': 'client'},
+        'binary_packages': [{'consumer': graph.APP, 'store': 'cache', 'lock_file': 'app.lock.json'}]})
+    helpers = tmp_path / 'installed helpers'
+    helpers.mkdir()
+    for module, name in ((graph, 'build.py'), (registry, 'package_registry.py'), (packages, 'binary_packages.py')):
+        shutil.copyfile(module.__file__, helpers / name)
+    shutil.copyfile(Path(graph.__file__).with_name('sdk_example.py'), helpers / 'sdk_example.py')
+    result = subprocess.run([sys.executable, '-B', str(helpers / 'build.py'), '--workspace', str(workspace),
+                             '--plan'], cwd=tmp_path, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    plan = json.loads(result.stdout)
+    assert plan == graph.workspace_plan(workspace)
+    assert plan['selected'] == ['fixture.Leaf', 'fixture.Top']
+    assert plan['application']['visible_imports'] == ['fixture.Leaf', 'fixture.Top']

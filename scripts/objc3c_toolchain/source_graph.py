@@ -138,8 +138,6 @@ def validate_exports(values) -> list[str]:
 
 def binary_inventory(root: Path, entries: list) -> tuple[dict, dict]:
     """Verify complete installed closures before combining them with local declarations."""
-    if not isinstance(entries, list):
-        raise ValueError('binary_packages must be an array of installed package locks')
     if not entries:
         return {}, {}
     # The standalone package verifier also imports the workspace mode validators.
@@ -148,7 +146,7 @@ def binary_inventory(root: Path, entries: list) -> tuple[dict, dict]:
     else:
         from binary_packages import merge_modules, package_rows, verify_package
 
-    rows, owners, manifests = {}, {}, {}
+    rows, owners, signatures, manifests = {}, {}, {}, {}
     for entry in entries:
         fields(entry, {'directory', 'content_sha256'}, 'installed package lock')
         directory = within(root, entry['directory'], 'installed package', directory=True)
@@ -161,10 +159,11 @@ def binary_inventory(root: Path, entries: list) -> tuple[dict, dict]:
         merge_modules(rows, incoming)
         for name in incoming:
             owners.setdefault(name, (directory, signature, manifest))
+            signatures.setdefault(name, set()).add(signature)
     providers = {}
     for name, row in rows.items():
         directory, signature, manifest = owners[name]
-        providers[name] = {**row, 'name': name, 'root': directory,
+        providers[name] = {**row, 'name': name, 'root': directory, 'binary_owners': signatures[name],
                            'manifest': directory / 'package.json',
                            'input': directory / 'modules' / name / (name + '.objc3i'),
                            'package': row['module']['package_identity'], 'binary_sha256': signature,
@@ -195,6 +194,62 @@ def stage_binary(config: dict, output: Path, saved: dict) -> dict:
             'dependencies': dependencies, 'elapsed_seconds': round(time.monotonic() - tick, 6)}
 
 
+def source_package(path: Path) -> tuple[dict, str]:
+    config, manifest_hash = _read_manifest(path)
+    optional = {'metaprogramming', 'provider_language'} & config.keys() if isinstance(config, dict) else set()
+    fields(config, {'schema', 'name', 'package', 'source', 'ownership', 'provider_ownership', 'exports', 'language', 'standard', 'dependencies'} | optional, str(path))
+    config['exports'] = validate_exports(config['exports'])
+    module = config['name']
+    if (config['schema'] != PACKAGE or not isinstance(module, str) or not NAME.fullmatch(module) or
+            not isinstance(config['package'], str) or not config['package'].strip()):
+        raise ValueError('invalid or duplicate source package identity')
+    directory = path.parent
+    source = within(directory, config['source'], 'package source')
+    if 'provider_language' in config:
+        validate_mode(config, Path('consumer.mm'))
+        validate_mode({**config, 'language': config['provider_language'],
+                       'ownership': config['provider_ownership']}, source)
+        if 'metaprogramming' in config:
+            raise ValueError('a plain C++ ABI projection cannot invoke Objective-C metaprogramming')
+    else:
+        validate_mode(config, source)
+    config['dependencies'] = locks(config['dependencies'], module)
+    validate_provider(config)
+    metaprogramming_inputs(config, directory)
+    return {**config, 'root': directory, 'input': source, 'manifest': path}, manifest_hash
+
+
+def workspace_installs(root: Path, entries: list, manifests: dict) -> tuple[list, dict]:
+    """Expand checked-in registry locks into exact local directories without contacting the host."""
+    if not isinstance(entries, list):
+        raise ValueError('binary_packages must be an array of installed package locks')
+    directories, contracts = [], {}
+    restored = set()
+    for item in entries:
+        if not isinstance(item, dict) or 'lock_file' not in item:
+            directories.append(item)
+            continue
+        if __package__:
+            from .package_registry import read_lock
+        else:
+            from package_registry import read_lock
+        fields(item, {'consumer', 'lock_file', 'store'}, 'workspace registry lock')
+        name = item['consumer']
+        if not isinstance(name, str) or name in contracts:
+            raise ValueError('invalid or duplicate workspace registry consumer')
+        path = within(root, item['lock_file'], 'registry lock')
+        store = within(root, item['store'], 'registry store', directory=True)
+        lock, signature = read_lock(path)
+        manifests[path] = signature
+        contracts[name] = lock
+        for digest_value in sorted(set(lock['providers'].values())):
+            directory = (store / digest_value).relative_to(root).as_posix()
+            if directory not in restored:
+                directories.append({'directory': directory, 'content_sha256': digest_value})
+                restored.add(directory)
+    return directories, contracts
+
+
 def load_graph(workspace: Path) -> dict:
     workspace = workspace.resolve(strict=True)
     data, workspace_hash = _read_manifest(workspace)
@@ -204,40 +259,24 @@ def load_graph(workspace: Path) -> dict:
     if data['schema'] != WORKSPACE or not isinstance(data['packages'], list):
         raise ValueError('unsupported source workspace schema')
     root = workspace.parent
-    packages, installed = binary_inventory(root, data.get('binary_packages', []))
-    source_roots = list(installed)
     manifests = {workspace: workspace_hash}
+    entries, contracts = workspace_installs(root, data.get('binary_packages', []), manifests)
+    packages, installed = binary_inventory(root, entries)
+    source_roots = list(installed)
     for directory in installed:
         manifest_path = directory / 'package.json'
         manifests[manifest_path] = digest(manifest_path)
     for name in data['packages']:
         path = within(root, name, 'package manifest')
-        config, manifest_hash = _read_manifest(path)
-        optional = {'metaprogramming', 'provider_language'} & config.keys() if isinstance(config, dict) else set()
-        fields(config, {'schema', 'name', 'package', 'source', 'ownership', 'provider_ownership', 'exports', 'language', 'standard', 'dependencies'} | optional, str(path))
-        config['exports'] = validate_exports(config['exports'])
+        config, manifest_hash = source_package(path)
         module = config['name']
-        if (config['schema'] != PACKAGE or not isinstance(module, str) or not NAME.fullmatch(module) or
-                module in packages or
-                not isinstance(config['package'], str) or not config['package'].strip()):
+        if module in packages:
             raise ValueError('invalid or duplicate source package identity')
         directory = path.parent
         if any(directory.is_relative_to(other) or other.is_relative_to(directory) for other in source_roots):
             raise ValueError('package source roots must be separate')
         source_roots.append(directory)
-        source = within(directory, config['source'], 'package source')
-        if 'provider_language' in config:
-            validate_mode(config, Path('consumer.mm'))
-            validate_mode({**config, 'language': config['provider_language'],
-                           'ownership': config['provider_ownership']}, source)
-            if 'metaprogramming' in config:
-                raise ValueError('a plain C++ ABI projection cannot invoke Objective-C metaprogramming')
-        else:
-            validate_mode(config, source)
-        config['dependencies'] = locks(config['dependencies'], module)
-        validate_provider(config)
-        metaprogramming_inputs(config, directory)
-        packages[module] = {**config, 'root': directory, 'input': source, 'manifest': path}
+        packages[module] = config
         manifests[path] = manifest_hash
     libraries = {}
     app = None
@@ -262,6 +301,15 @@ def load_graph(workspace: Path) -> dict:
                'dependencies': locks(app['dependencies'], 'application')}
         validate_mode(app, app['input'])
         metaprogramming_inputs(app, app_root)
+    for name, lock in contracts.items():
+        consumer = app if name == APP else packages.get(name)
+        if consumer is None or 'binary_sha256' in consumer:
+            raise ValueError('registry lock requires a local consumer: ' + name)
+        if any(consumer[key] != value for key, value in lock['contract'].items()):
+            raise ValueError('registry contract differs from workspace consumer: ' + name)
+        for module, signature in lock['providers'].items():
+            if signature not in packages.get(module, {}).get('binary_owners', set()):
+                raise ValueError('registry provider does not contain the locked module: ' + module)
     ordered, active, visited = [], {}, set()
 
     def visit_edges(owner, config):

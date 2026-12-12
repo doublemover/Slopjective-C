@@ -261,6 +261,10 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
         lock = registry_command(sdk, root, 'lock', '--application', str(application), '--index-url', url,
                                 '--index-sha256', publication['index_sha256'], '--resolve')
         packages.write_json(lock_file, lock)
+        provider_manifest = sdk / 'share/objc3c/examples/packages/top/package.json'
+        library_lock = registry_command(sdk, root, 'lock', '--library', str(provider_manifest), '--index-url', url,
+                                        '--index-sha256', publication['index_sha256'], '--resolve')
+        packages.write_json(root / 'library.lock.json', library_lock)
         restored = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(store))
         if len(restored['packages']) != 2 or any(row['cache_hit'] for row in restored['packages']):
             raise ValueError('cold registry restore did not fetch both independent providers')
@@ -307,6 +311,8 @@ def qualify_mixed_workspace(sdk: Path, root: Path, providers: list) -> dict:
             cold['executable_sha256'] != warm['executable_sha256']):
         raise ValueError('mixed package build did not reuse its verified providers and local compilation')
     library = {key: value for key, value in config.items() if key != 'application'}
+    library['binary_packages'] = [{'consumer': 'fixture.Top', 'store': 'moved providers',
+                                   'lock_file': 'library.lock.json'}]
     library['libraries'] = [{'name': 'fixture.Top', 'package': 'top-v1'}]
     packages.write_json(workspace, library)
     shutil.rmtree(output)
@@ -387,8 +393,8 @@ def qualify_composition(sdk: Path, output: Path) -> dict:
                 result['module_package_content_sha256'] != expected or len(objects) != len(expected)):
             raise ValueError('composed consumer did not link the expected unique provider objects')
 
-        mixed = qualify_mixed_workspace(sdk, root, [primary, additional])
         locked = qualify_locked_build(sdk, root, application, [primary, additional], expected)
+        mixed = qualify_mixed_workspace(sdk, root, [primary, additional])
         # The presence of the left closure cannot expose its public path when
         # the client imports only the right closure's private dependency.
         config['dependencies'] = direct[1:]

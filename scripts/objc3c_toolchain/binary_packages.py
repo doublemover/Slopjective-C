@@ -641,7 +641,9 @@ def main(argv=None):
     registry_publish = commands.add_parser('registry-publish', help='prepare a static registry index and archive')
     fetch = commands.add_parser('fetch', help='resolve and install an exact package from a pinned registry')
     pin = commands.add_parser('lock', help='print a portable registry lock for an application')
-    pin.add_argument('--application', type=Path, required=True)
+    consumer_input = pin.add_mutually_exclusive_group(required=True)
+    consumer_input.add_argument('--application', type=Path)
+    consumer_input.add_argument('--library', type=Path, help='source package manifest importing installed modules')
     pin.add_argument('--provider', nargs=2, metavar=('MODULE', 'CONTENT_SHA256'), action='append', default=[])
     pin.add_argument('--resolve', action='store_true', help='select unique providers from the pinned index')
     restore = commands.add_parser('restore', help='install all providers from one registry lock')
@@ -679,8 +681,9 @@ def main(argv=None):
             import package_registry
     try:
         if args.command == 'lock':
-            result = package_registry.make_lock(args.application, args.index_url, args.index_sha256, args.provider,
-                                                resolve=args.resolve)
+            result = package_registry.make_lock(args.application or args.library, args.index_url,
+                                                args.index_sha256, args.provider, resolve=args.resolve,
+                                                library=args.library is not None)
         elif args.command == 'install':
             result = install(args.package, args.content_sha256, args.store)
         elif args.command == 'export':
