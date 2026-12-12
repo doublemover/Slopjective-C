@@ -124,3 +124,132 @@ def test_conflicts_block_combined_edit_but_keep_alternatives(files, first, secon
     result = preview(workspace, record)
     assert len(result['actions']) == 2 and not result['skipped']
     assert result['combined'] is None and result['conflicts'] == [source.as_uri()]
+
+
+def compilation(workspace, source):
+    fix = edit(source, 8, 8, ';')
+    result = report(workspace, [fix])
+    result.update(compile_success=False, sdk_seal='a' * 64, without_diagnostics=['Blocked'])
+    row = result['units']['Module']
+    row.update(source=str(source), reused=False, location_sha256={str(source): fix['source_sha256']})
+    row['native'].update(success=False, interface_diagnostics=[])
+    row['native']['diagnostics'][0].update(id=17, severity=4,
+        expansion={'file': str(source), 'line': 2, 'column': 5},
+        spelling={'file': str(source), 'line': 1, 'column': 1})
+    return result
+
+
+def test_editor_and_sarif_use_correct_origins_and_macro_locations(files):
+    from scripts.objc3c_toolchain.workspace_diagnostics import export
+    workspace, source = files
+    data = compilation(workspace, source)
+    editor = export(workspace, data, sarif=False)
+    publication, = editor['publishDiagnostics']
+    diagnostic, = publication['diagnostics']
+    assert publication['uri'] == source.as_uri()
+    assert diagnostic['range']['start'] == {'line': 1, 'character': 2}
+    assert diagnostic['relatedInformation'][0]['location']['range']['start'] == {'line': 0, 'character': 0}
+    action, = editor['codeActions']
+    assert action['diagnostics'] == [diagnostic]
+    assert action['data']['source_sha256'] == editor['source_sha256']
+    assert action['edit'] == preview(workspace, data)['actions'][0]['edit']
+    run, = export(workspace, data, sarif=True)['runs']
+    assert run['properties']['without_diagnostics'] == ['Blocked']
+    assert run['columnKind'] == 'utf16CodeUnits'
+    assert run['artifacts'] == [{'location': {'uri': 't%C3%A9st.m'},
+                                 'hashes': {'sha-256': editor['source_sha256'][source.as_uri()]}}]
+    result, = run['results']
+    assert result['ruleId'] == 'clang-17' and result['level'] == 'error'
+    assert result['relatedLocations'][0]['physicalLocation']['region']['startLine'] == 1
+    change, = result['fixes'][0]['artifactChanges']
+    region = result['locations'][0]['physicalLocation']['region']
+    assert region == {'startLine': 2, 'startColumn': 3, 'endLine': 2, 'endColumn': 3}
+    assert change['replacements'] == [{'deletedRegion': region, 'insertedContent': {'text': ';'}}]
+
+
+@pytest.mark.parametrize('damage', ['edit', 'removed', 'line', 'utf8', 'column', 'crlf', 'logical'])
+def test_unmappable_locations_never_get_guessed_editor_coordinates(files, damage):
+    from scripts.objc3c_toolchain.workspace_diagnostics import export
+    workspace, source = files
+    data = compilation(workspace, source)
+    diagnostic = data['units']['Module']['native']['diagnostics'][0]
+    if damage == 'edit':
+        source.write_text('updated')
+    elif damage == 'removed':
+        source.unlink()
+    else:
+        diagnostic['expansion'].update({'line': {'line': 900}, 'utf8': {'column': 2},
+            'column': {'column': 100}, 'crlf': {'line': 1, 'column': 4},
+            'logical': {'file': 'virtual.m'}}[damage])
+    editor = export(workspace, data, sarif=False)
+    assert not editor['codeActions'] and editor['unlocated'][0]['code'] == 'clang-17'
+    result, = export(workspace, data, sarif=True)['runs'][0]['results']
+    assert 'locations' not in result
+    if damage in ('edit', 'removed'):
+        assert 'fixes' not in result and not editor['publishDiagnostics']
+    else:
+        assert result['fixes']  # Physical edits are independent of presumed locations.
+
+
+def test_interface_diagnostics_failure_fallback_and_clean_reuse(files):
+    from scripts.objc3c_toolchain.workspace_diagnostics import export
+    workspace, source = files
+    data = compilation(workspace, source)
+    row = data['units']['Module']
+    native = row['native']
+    native['diagnostics'] = []
+    native['interface_diagnostics'] = [{'stage': stage, 'code': 'O3IFC138', 'subject': 'fixture.Module',
+                                        'message': 'identity mismatch'} for stage in ('import', 'publication')]
+    editor = export(workspace, data, sarif=False)
+    assert [item['code'] for item in editor['unlocated']] == ['objc3-import-O3IFC138', 'objc3-publication-O3IFC138']
+    native.update(interface_diagnostics=[], failure='invalid invocation')
+    result, = export(workspace, data, sarif=True)['runs'][0]['results']
+    assert result['message']['text'] == 'invalid invocation'
+    native.update(success=True, failure='')
+    row['reused'] = True
+    data.update(compile_success=True, without_diagnostics=[])
+    assert export(workspace, data, sarif=False)['publishDiagnostics'] == [
+        {'uri': source.as_uri(), 'diagnostics': []}]
+    assert not export(workspace, data, sarif=True)['runs'][0]['results']
+
+
+@pytest.mark.parametrize('field', ['sdk_seal', 'compile_success', 'without_diagnostics', 'severity', 'id', 'reused'])
+def test_diagnostic_exports_reject_incomplete_reports(files, field):
+    from scripts.objc3c_toolchain.workspace_diagnostics import export
+    data = compilation(*files)
+    row = data['units']['Module']
+    target = data if field in data else row if field in row else row['native']['diagnostics'][0]
+    del target[field]
+    with pytest.raises(ValueError):
+        export(files[0], data, sarif=True)
+
+
+def test_standalone_exports_warm_warning_and_header_repair_without_sdk(files, tmp_path):
+    workspace, source = files
+    data = compilation(workspace, source)
+    header = source.with_name('a #1.h')
+    header.write_bytes(b'int x;')
+    row = data['units']['Module']
+    row.update(reused=True)
+    row['location_sha256'][str(header)] = hashlib.sha256(header.read_bytes()).hexdigest()
+    data.update(compile_success=True, without_diagnostics=[])
+    row['native']['success'] = True
+    diagnostic = row['native']['diagnostics'][0]
+    diagnostic.update(severity=3, spelling={'file': str(header), 'line': 1, 'column': 5})
+    diagnostic['edits'].append(edit(header, 4, 5, 'value'))
+    (tmp_path / 'build-diagnostics.json').write_text(json.dumps(data))
+    tools = Path(__file__).resolve().parents[2] / 'scripts/objc3c_toolchain'
+    for name in ['source_graph.py', 'sdk_example.py', 'workspace_diagnostics.py']:
+        shutil.copyfile(tools / name, tmp_path / name)
+    command = [sys.executable, tmp_path / 'source_graph.py', '--workspace', workspace]
+    sarif = json.loads(subprocess.check_output([*command, '--sarif', tmp_path], cwd=tmp_path))
+    result, = sarif['runs'][0]['results']
+    assert result['level'] == 'warning' and result['properties']['reused']
+    changes = result['fixes'][0]['artifactChanges']
+    assert {row['artifactLocation']['uri'] for row in changes} == {'a%20%231.h', 't%C3%A9st.m'}
+    header.write_bytes(b'int y;')
+    editor = json.loads(subprocess.check_output([*command, '--editor-diagnostics', tmp_path], cwd=tmp_path))
+    warning, = editor['publishDiagnostics'][0]['diagnostics']
+    assert warning['severity'] == 2 and 'relatedInformation' not in warning
+    assert 'source changed' in warning['data']['fixUnavailable'] and not editor['codeActions']
+    assert not (tmp_path / '__pycache__').exists()

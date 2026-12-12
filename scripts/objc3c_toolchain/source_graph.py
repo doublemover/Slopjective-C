@@ -1321,8 +1321,21 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
                 or payload.get('success') is not success or not isinstance(payload.get('diagnostics'), list)
                 or not isinstance(payload.get('interface_diagnostics'), list)):
             raise ValueError('invalid native diagnostic record for ' + name)
+        # Keep only referenced source hashes, including headers. A presumed
+        # filename from #line is not permission to read an arbitrary file.
+        primary = str(configs[name]['input'])
+        locations = {primary: inputs[name][primary]}
+        for diagnostic in payload['diagnostics']:
+            if not isinstance(diagnostic, dict):
+                raise ValueError('invalid native diagnostic for ' + name)
+            for kind in ('expansion', 'spelling'):
+                location = diagnostic.get(kind)
+                path = location.get('file') if isinstance(location, dict) else None
+                if isinstance(path, str) and path in inputs[name]:
+                    locations[path] = inputs[name][path]
         with diagnostics_lock:
-            diagnostics[name] = {'source': str(configs[name]['input']), 'reused': reused, 'native': payload}
+            diagnostics[name] = {'source': primary, 'reused': reused, 'native': payload,
+                                 'location_sha256': locations}
 
     def compile_node(name, config, imported_identities):
         tick = time.monotonic()
@@ -1586,6 +1599,10 @@ def add_build_arguments(parser):
     action.add_argument('--output-dir', type=Path)
     action.add_argument('--impact', nargs='+', metavar='PATH', help='show products affected by workspace-relative paths')
     action.add_argument('--why-module', nargs='+', metavar='NAME', help='trace reverse imports to application and library roots')
+    action.add_argument('--sarif', type=Path, metavar='BUILD_DIR',
+                        help='export the recorded compiler diagnostics and checked fixes as SARIF 2.1.0')
+    action.add_argument('--editor-diagnostics', type=Path, metavar='BUILD_DIR',
+                        help='export UTF-16 LSP diagnostics and quick fixes for workspace files')
     action.add_argument('--preview-fixes', type=Path, metavar='BUILD_DIR',
                         help='show source-checked compiler edits without modifying files')
     action.add_argument('--test-plan', action='store_true', help='list tests and uncovered applications offline')
@@ -1617,18 +1634,21 @@ def add_build_arguments(parser):
 def run_workspace(args):
     affected = args.changed or args.changed_module or args.changed_since is not None
     plan = None
-    if args.from_plan and (affected or args.failed_from or args.case or args.preview_fixes or args.test_plan):
+    recorded = args.preview_fixes or args.sarif or args.editor_diagnostics
+    if args.from_plan and (affected or args.failed_from or args.case or recorded or args.test_plan):
         raise ValueError('--from-plan replaces test selectors and requires a matrix, worker or report check')
-    if args.preview_fixes:
+    if recorded:
         if (affected or args.failed_from or args.test_suite or args.case or args.test_shard or
                 args.explain or args.build_only or args.product):
-            raise ValueError('--preview-fixes reads an existing compilation without selecting products or tests')
+            raise ValueError('diagnostic export reads an existing compilation without selecting products or tests')
         if __package__:
-            from .workspace_diagnostics import preview
+            from . import workspace_diagnostics
         else:
-            from workspace_diagnostics import preview
-        report, _ = _read_manifest(args.preview_fixes / 'build-diagnostics.json')
-        return preview(args.workspace, report)
+            import workspace_diagnostics
+        report, _ = _read_manifest(recorded / 'build-diagnostics.json')
+        if args.preview_fixes:
+            return workspace_diagnostics.preview(args.workspace, report)
+        return workspace_diagnostics.export(args.workspace, report, sarif=bool(args.sarif))
     if args.failed_from:
         if not args.test_suite or args.case or affected:
             raise ValueError('--failed-from requires a suite and cannot be combined with another selector')

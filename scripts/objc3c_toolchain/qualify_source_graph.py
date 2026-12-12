@@ -574,6 +574,22 @@ def qualify_parallel(sdk: Path, output: Path) -> dict:
                 or actions[0]['edit']['changes'] != {right.as_uri(): [
                     {'range': {'start': expected, 'end': expected}, 'newText': ';'}]}):
             raise ValueError('failed workspace compiler did not retain the exact physical repair')
+        def export(option):
+            return json.loads(subprocess.check_output([*preview[:-2], option, str(build)], cwd=root))
+
+        editor = export('--editor-diagnostics')
+        sarif = export('--sarif')
+        repairs = [row for row in sarif['runs'][0]['results'] if row.get('fixes')]
+        if (len(editor['codeActions']) != 1 or editor['codeActions'][0]['edit'] != actions[0]['edit']
+                or len(repairs) != 1 or repairs[0]['level'] != 'error'):
+            raise ValueError('workspace diagnostic exports lost the compiler repair')
+        change = repairs[0]['fixes'][0]['artifactChanges'][0]
+        replacement = change['replacements'][0]
+        if (change['artifactLocation']['uri'] != right.relative_to(sources).as_posix()
+                or replacement['insertedContent']['text'] != ';'
+                or replacement['deletedRegion']['startColumn'] != expected['character'] + 1):
+            raise ValueError('SARIF repair does not match the provider and UTF-16 insertion point')
+        write_json(output / 'parallel-failure.sarif', sarif)
         write_json(output / 'parallel-repair.json', actions)
         if report_path.exists() or installation_path.exists() or any(path.stat().st_mtime_ns for path in blocked_paths):
             raise ValueError('a failed ready provider allowed dependent work, linking or a successful build record')
@@ -587,7 +603,13 @@ def qualify_parallel(sdk: Path, output: Path) -> dict:
         stale = fixes()
         if stale['actions'] or not any(item['unit'] == 'fixture.Right' for item in stale['skipped']):
             raise ValueError('stale compiler edit survived a source change')
+        if export('--editor-diagnostics')['codeActions'] or any(
+                row.get('fixes') for row in export('--sarif')['runs'][0]['results']):
+            raise ValueError('diagnostic export retained a stale repair')
         retry = run('parallel-retry')
+        cleared = export('--editor-diagnostics')
+        if not any(row['uri'] == right.as_uri() and not row['diagnostics'] for row in cleared['publishDiagnostics']):
+            raise ValueError('successful retry did not clear the corrected provider diagnostics')
         if any(node['reused'] for node in retry['nodes'].values()) or products(retry) != products(edited):
             raise ValueError('retry after provider failure did not reproduce the verified products')
         return {'status': 'PASS', 'jobs': 2, 'serial_parallel_parity': True,

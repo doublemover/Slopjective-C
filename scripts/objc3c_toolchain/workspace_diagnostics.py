@@ -1,4 +1,4 @@
-"""Read-only workspace previews for complete, source-bound native fix-it sets."""
+"""Source-checked workspace diagnostic snapshots, editor actions and SARIF reports."""
 from __future__ import annotations
 
 from bisect import bisect_right
@@ -6,6 +6,7 @@ from collections import defaultdict, deque
 import hashlib
 from pathlib import Path
 import re
+from urllib.parse import quote
 
 
 class Source:
@@ -101,11 +102,15 @@ def combine(actions):
 
 
 def preview(workspace: Path, report: dict) -> dict:
+    return _preview(workspace, report, {})
+
+
+def _preview(workspace, report, sources):
     workspace = workspace.resolve(strict=True)
     if (not isinstance(report, dict) or report.get('schema') != 'objc3c.workspace-diagnostics.v1'
             or report.get('workspace') != str(workspace) or not isinstance(report.get('units'), dict)):
         raise ValueError('expected compiler diagnostics from this workspace')
-    actions, skipped, sources = [], [], {}
+    actions, skipped = [], []
     for unit, row in sorted(report['units'].items()):
         native = row.get('native') if isinstance(row, dict) else None
         if (not isinstance(native, dict) or native.get('contract_id') != 'objc3c.native-diagnostics.v1'
@@ -144,3 +149,157 @@ def preview(workspace: Path, report: dict) -> dict:
     combined, conflicts = combine(actions)
     return {'schema': 'objc3c.workspace-fixes.v1', 'position_encoding': 'utf-16',
             'actions': actions, 'skipped': skipped, 'combined': combined, 'conflicts': conflicts}
+
+
+def checked_location(root, hashes, location, sources):
+    """Translate a presumed Clang byte column only against matching build inputs."""
+    if not isinstance(location, dict):
+        return None
+    name, line, column = (location.get(key) for key in ('file', 'line', 'column'))
+    if (not isinstance(name, str) or name not in hashes or type(line) is not int or line < 1
+            or type(column) is not int or column < 1):
+        return None
+    path = Path(name)
+    try:
+        if not path.is_relative_to(root) or path.resolve(strict=True) != path or not path.is_file():
+            return None
+        if path not in sources:
+            sources[path] = Source(path)
+        source = sources[path]
+        if source.sha256 != hashes[name] or line > len(source.starts):
+            return None
+        offset = source.starts[line - 1] + column - 1
+        if offset > len(source.data) or (line < len(source.starts) and offset >= source.starts[line]):
+            return None
+        point = source.position(offset)
+        return {'uri': path.as_uri(), 'range': {'start': point, 'end': point}}
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def records(report, root, sources, fixes):
+    actions = {(row['unit'], row['index']): row for row in fixes['actions']}
+    skipped = {(row['unit'], row['index']): row['reason'] for row in fixes['skipped']}
+    for unit, row in sorted(report['units'].items()):
+        native = row['native']
+        hashes = row.get('location_sha256', {})
+        interfaces = native.get('interface_diagnostics')
+        if (not isinstance(hashes, dict) or not isinstance(interfaces, list)
+                or type(row.get('reused')) is not bool or type(native.get('success')) is not bool
+                or not isinstance(row.get('source'), str) or not isinstance(native.get('failure', ''), str)):
+            raise ValueError('invalid diagnostic inventory for ' + unit)
+        for index, item in enumerate(native['diagnostics']):
+            level = item.get('severity')
+            if (type(level) is not int or level not in range(1, 6) or type(item.get('id')) is not int
+                    or not isinstance(item.get('message'), str)):
+                raise ValueError('invalid compiler diagnostic for ' + unit)
+            data = {'unit': unit, 'index': index, 'reused': row['reused'], 'nativeSeverity': level}
+            if (unit, index) in skipped:
+                data['fixUnavailable'] = skipped[unit, index]
+            primary = checked_location(root, hashes, item.get('expansion'), sources)
+            spelling = checked_location(root, hashes, item.get('spelling'), sources)
+            if not primary:
+                data['expansion'] = item.get('expansion')
+            yield {'code': 'clang-' + str(item['id']), 'message': item['message'],
+                   'severity': 1 if level >= 4 else 2 if level == 3 else 3,
+                   'location': primary, 'related': spelling if spelling != primary else None,
+                   'action': actions.get((unit, index)), 'data': data}
+        for item in interfaces:
+            if (not isinstance(item, dict) or item.get('stage') not in ('import', 'publication')
+                    or not isinstance(item.get('message'), str) or type(item.get('code')) not in (str, int)):
+                raise ValueError('invalid interface diagnostic for ' + unit)
+            yield {'code': 'objc3-' + item['stage'] + '-' + str(item['code']), 'message': item['message'],
+                   'severity': 1 if not native['success'] else 2, 'location': None, 'related': None,
+                   'action': None, 'data': {'unit': unit, 'subject': item.get('subject'), 'reused': row['reused']}}
+        if not native['success'] and not interfaces and not any(d['severity'] >= 4 for d in native['diagnostics']):
+            yield {'code': 'objc3-compile', 'message': native.get('failure') or 'Compilation failed',
+                   'severity': 1, 'location': None, 'related': None, 'action': None, 'data': {'unit': unit}}
+
+
+def editor_report(items, metadata, guards, primary):
+    documents = {uri: [] for uri in primary}
+    unlocated, actions = [], []
+    for item in items:
+        location = item['location']
+        diagnostic = {'source': 'objc3c', 'code': item['code'], 'message': item['message'],
+                      'severity': item['severity'], 'data': item['data']}
+        if not location:
+            unlocated.append(diagnostic)
+            continue
+        diagnostic['range'] = location['range']
+        if item['related']:
+            diagnostic['relatedInformation'] = [{'location': item['related'], 'message': 'Spelled here'}]
+        documents.setdefault(location['uri'], []).append(diagnostic)
+        action = item['action']
+        if action:
+            actions.append({'title': 'Fix: ' + item['message'], 'kind': 'quickfix',
+                            'diagnostics': [diagnostic], 'edit': action['edit'],
+                            'data': {'uri': location['uri'], 'source_sha256': action['source_sha256']}})
+    return {'schema': 'objc3c.workspace-editor-diagnostics.v1', 'position_encoding': 'utf-16',
+            **metadata, 'source_sha256': guards, 'unlocated': unlocated, 'codeActions': actions,
+            'publishDiagnostics': [{'uri': uri, 'diagnostics': rows} for uri, rows in sorted(documents.items())]}
+
+
+def sarif_region(span):
+    return {end + suffix: span[end][key] + 1 for end in ('start', 'end')
+            for suffix, key in [('Line', 'line'), ('Column', 'character')]}
+
+
+def sarif_report(items, metadata, guards, paths):
+    def artifact(uri):
+        return {'uri': paths[uri]}
+
+    def physical(location):
+        return {'artifactLocation': artifact(location['uri']), 'region': sarif_region(location['range'])}
+
+    results = []
+    for item in items:
+        result = {'ruleId': item['code'], 'level': {1: 'error', 2: 'warning', 3: 'note'}[item['severity']],
+                  'message': {'text': item['message']}, 'properties': item['data']}
+        if item['location']:
+            result['locations'] = [{'physicalLocation': physical(item['location'])}]
+        if item['related']:
+            result['relatedLocations'] = [{'id': 1, 'physicalLocation': physical(item['related']),
+                                           'message': {'text': 'Spelled here'}}]
+        if item['action']:
+            changes = []
+            for uri, edits in sorted(item['action']['edit']['changes'].items()):
+                replacements = [{'deletedRegion': sarif_region(edit['range']),
+                                 'insertedContent': {'text': edit['newText']}} for edit in edits]
+                changes.append({'artifactLocation': artifact(uri), 'replacements': replacements})
+            result['fixes'] = [{'description': {'text': item['message']}, 'artifactChanges': changes}]
+        results.append(result)
+    driver = {'name': 'objc3c', 'rules': [{'id': code} for code in sorted({r['ruleId'] for r in results})]}
+    return {'version': '2.1.0', '$schema': 'https://json.schemastore.org/sarif-2.1.0.json',
+            'runs': [{'tool': {'driver': driver}, 'columnKind': 'utf16CodeUnits', 'properties': metadata,
+                      'artifacts': [{'location': artifact(uri), 'hashes': {'sha-256': digest}}
+                                    for uri, digest in sorted(guards.items())], 'results': results}]}
+
+
+def export(workspace: Path, report: dict, *, sarif: bool) -> dict:
+    sources = {}
+    fixes = _preview(workspace, report, sources)
+    root = workspace.resolve(strict=True).parent
+    if (type(report.get('compile_success')) is not bool or not isinstance(report.get('sdk_seal'), str)
+            or not isinstance(report.get('without_diagnostics'), list)
+            or any(not isinstance(unit, str) for unit in report['without_diagnostics'])):
+        raise ValueError('missing or invalid workspace compilation metadata')
+    metadata = {key: report[key] for key in ('sdk_seal', 'compile_success', 'without_diagnostics')}
+    items = list(records(report, root, sources, fixes))
+    used = {loc['uri'] for item in items for loc in (item['location'], item['related']) if loc}
+    for action in fixes['actions']:
+        used.update(action['source_sha256'])
+    primary = set()
+    if not sarif:
+        # Explicitly clear old diagnostics on unchanged, now clean primary files.
+        for row in report['units'].values():
+            location = checked_location(root, row.get('location_sha256', {}),
+                                        {'file': row['source'], 'line': 1, 'column': 1}, sources)
+            if location:
+                primary.add(location['uri'])
+        used.update(primary)
+    guards = {path.as_uri(): source.sha256 for path, source in sources.items() if path.as_uri() in used}
+    if not sarif:
+        return editor_report(items, metadata, guards, primary)
+    paths = {path.as_uri(): quote(path.relative_to(root).as_posix()) for path in sources}
+    return sarif_report(items, metadata, guards, paths)

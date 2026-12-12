@@ -413,6 +413,46 @@ and `combined` is null. Individual actions remain available. Before applying
 any operation, compare every buffer's exact bytes against its `source_sha256`
 entry. Rebuild after editing to refresh the suggestions.
 
+## Export compiler diagnostics to editors and CI
+
+Read the same compilation record offline after a successful or failed build.
+Both commands write JSON to standard output and leave source files alone.
+
+```sh
+objc3c-build --workspace showcase/parcel-quotes/workspace.json \
+  --editor-diagnostics out/quotes > editor.json
+objc3c-build --workspace showcase/parcel-quotes/workspace.json \
+  --sarif out/quotes > compiler.sarif
+```
+
+Use `--editor-diagnostics` for a snapshot of Language Server Protocol
+payloads. Each `publishDiagnostics` entry contains a document URI and its
+diagnostics. Send empty lists too, so a successful rebuild clears old errors
+on unchanged primary files. Entries in `codeActions` contain a quick fix,
+its diagnostic and a workspace edit. Match `data.uri` to the document and
+check the source hashes against editor buffers before publishing diagnostics
+or applying edits. Positions are zero-based UTF-16. Macro diagnostics point to
+the expansion and include the spelling site when available.
+
+Use `--sarif` for a SARIF 2.1.0 log with workspace-relative artifact URIs,
+SHA-256 hashes, one-based UTF-16 positions and checked replacements. Resolve
+the URIs against the directory containing the workspace manifest. Compiler
+diagnostic IDs identify rules within the recorded SDK. Each result retains
+the unit name and reuse status. Import and publication errors preserve their
+interface codes, stages and subjects.
+
+Locations require a matching build input and a valid byte column. Stale,
+external or unmapped locations stay in the editor's `unlocated` list and
+appear without a primary location in SARIF. A physical fix can remain valid
+even when a `#line` directive remaps the display location. Use
+`--preview-fixes` to inspect those edits separately.
+
+A successful export means the record could be read. Keep the original build
+exit status in CI. Inspect `compile_success` and `without_diagnostics` at the
+top level of the editor snapshot or in the SARIF run's `properties`. An
+empty result list cannot establish that all units compiled or that the
+linker and tests succeeded.
+
 ## Inspect incremental builds
 
 Pass `--explain` when building to include an `actions` object in the JSON
