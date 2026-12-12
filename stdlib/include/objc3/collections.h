@@ -4,6 +4,9 @@
 #include "core.h"
 #include <objc3c/runtime/objc3_collections.h>
 
+#define OBJC3_COLLECTIONS_MODULE_SEMVER_MAJOR 2u
+#define OBJC3_COLLECTIONS_MODULE_SEMVER_MINOR 1u
+#define OBJC3_COLLECTIONS_MODULE_SEMVER_PATCH 0u
 #define OBJC3_COLLECTIONS_CAPABILITY_ID "objc3.cap.collections"
 #include <objc3c/runtime/generic_collection_service.h>
 #include <objc3c/runtime/generic_associative_service.h>

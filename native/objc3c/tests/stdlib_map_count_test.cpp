@@ -277,9 +277,135 @@ static void ordered_index_oracle() {
   check(objc3_runtime_stdlib_set_i32_v2_release(set) == 0);
 }
 
+using Entry = objc3_map_entry_i32_i32_v2_t;
+
+static void bulk_arrays() {
+  objc3_array_i32_v2_t array = nullptr;
+  const int32_t initial[] = {1, 2, 3, 4};
+  check(objc3_runtime_stdlib_array_i32_v2_create(initial, 4, &array) == 0);
+  objc3_slice_i32_v2_t slice = nullptr;
+  check(objc3_runtime_stdlib_array_i32_v2_slice(array, 1, 2, &slice) == 0);
+  uint64_t count = 99;
+  check(objc3_runtime_stdlib_array_i32_v2_replace_range(array, 1, 2, initial + 1, 2, &count) == 0 && count == 4);
+  check(objc3_runtime_stdlib_array_i32_v2_replace_range(array, 1, UINT64_MAX, nullptr, 0, &count) ==
+        OBJC3_STDLIB_V2_OUT_OF_BOUNDS && !count);
+  check(objc3_runtime_stdlib_array_i32_v2_append_many(array, initial, UINT64_MAX, &count) ==
+        OBJC3_STDLIB_V2_CAPACITY_EXCEEDED && !count);
+  check(objc3_runtime_stdlib_slice_i32_v2_count(slice, &count) == 0 && count == 2);
+  check(objc3_runtime_stdlib_array_i32_v2_replace_range(array, 1, 1, initial, 3, &count) == 0 && count == 6);
+  check(objc3_runtime_stdlib_slice_i32_v2_count(slice, &count) == OBJC3_STDLIB_V2_MUTATED_DURING_ITERATION);
+  check(objc3_runtime_stdlib_slice_i32_v2_release(slice) == 0);
+  check(objc3_runtime_stdlib_array_i32_v2_replace_range(array, 2, 3, nullptr, 0, &count) == 0 && count == 3);
+  check(objc3_runtime_stdlib_array_i32_v2_append_many(array, initial, 2, &count) == 0 && count == 5);
+  std::array<int32_t, 5> copy{};
+  check(objc3_runtime_stdlib_array_i32_v2_copy(array, nullptr, 0, &count) == 0 && count == 5);
+  check(objc3_runtime_stdlib_array_i32_v2_copy(array, copy.data(), 4, &count) ==
+        OBJC3_STDLIB_V2_CAPACITY_EXCEEDED && count == 5 && copy == std::array<int32_t, 5>{});
+  check(objc3_runtime_stdlib_array_i32_v2_copy(array, copy.data(), 5, &count) == 0);
+  check(copy == std::array<int32_t, 5>{1, 1, 4, 1, 2});
+  check(objc3_runtime_stdlib_array_i32_v2_release(array) == 0);
+  check(objc3_runtime_stdlib_array_i32_v2_copy(array, copy.data(), 5, &count) ==
+        OBJC3_STDLIB_V2_STALE_HANDLE && !count);
+}
+
+static void bulk_maps() {
+  objc3_map_i32_i32_v2_t map = nullptr;
+  check(objc3_runtime_stdlib_map_i32_i32_v2_create(&map) == 0);
+  const Entry initial[] = {{5, 10}, {7, 9}, {5, 12}, {-1, 50}, {9, 23}};
+  uint64_t count = 0;
+  check(objc3_runtime_stdlib_map_i32_i32_v2_insert_many(map, initial, 5, &count) == 0 && count == 4);
+  objc3_iterator_i32_v2_t iterator = nullptr;
+  check(objc3_runtime_stdlib_map_i32_i32_v2_iterator(map, &iterator) == 0);
+  check(objc3_runtime_stdlib_map_i32_i32_v2_insert_many(map, initial, 5, &count) == 0);
+  int has = 0;
+  int32_t key = 0, value = 0;
+  check(objc3_runtime_stdlib_map_i32_i32_v2_iterator_next(iterator, &has, &key, &value) == 0);
+  check(has && key == 5 && value == 12);
+  const int32_t keys[] = {5, 5, -1, 99};
+  check(objc3_runtime_stdlib_map_i32_i32_v2_remove_many(map, keys, 4, &count) == 0 && count == 2);
+  check(objc3_runtime_stdlib_map_i32_i32_v2_iterator_next(iterator, &has, &key, &value) ==
+        OBJC3_STDLIB_V2_MUTATED_DURING_ITERATION);
+  check(objc3_runtime_stdlib_iterator_i32_v2_release(iterator) == 0);
+  Entry copy[2]{};
+  check(objc3_runtime_stdlib_map_i32_i32_v2_copy(map, copy, 2, &count) == 0 && count == 2);
+  check(copy[0].key == 7 && copy[1].key == 9);
+  check(objc3_runtime_stdlib_map_i32_i32_v2_get(map, 9, &has, &value) == 0 && has && value == 23);
+  check(objc3_runtime_stdlib_map_i32_i32_v2_release(map) == 0);
+}
+
+static void ordered_sets() {
+  objc3_set_i32_v2_t a = nullptr, b = nullptr;
+  check(objc3_runtime_stdlib_set_i32_v2_create(&a) == 0);
+  check(objc3_runtime_stdlib_set_i32_v2_create(&b) == 0);
+  const int32_t left[] = {4, 2, 4, 1, 3}, right[] = {3, 5, 2, -9};
+  uint64_t count = 0;
+  check(objc3_runtime_stdlib_set_i32_v2_insert_many(a, left, 5, &count) == 0 && count == 4);
+  check(objc3_runtime_stdlib_set_i32_v2_insert_many(b, right, 4, &count) == 0 && count == 4);
+  auto verify = [](auto op, auto first, auto second, std::vector<int32_t> expected) {
+    objc3_set_i32_v2_t result = nullptr;
+    check(op(first, second, &result) == 0 && result != first && result != second);
+    std::vector<int32_t> copy(expected.size());
+    uint64_t size = 0;
+    check(objc3_runtime_stdlib_set_i32_v2_copy(result, copy.data(), copy.size(), &size) == 0);
+    check(size == expected.size() && copy == expected);
+    check(objc3_runtime_stdlib_set_i32_v2_release(result) == 0);
+  };
+  verify(objc3_runtime_stdlib_set_i32_v2_union, a, b, {4, 2, 1, 3, 5, -9});
+  verify(objc3_runtime_stdlib_set_i32_v2_intersection, a, b, {2, 3});
+  verify(objc3_runtime_stdlib_set_i32_v2_difference, a, b, {4, 1});
+  verify(objc3_runtime_stdlib_set_i32_v2_symmetric_difference, a, b, {4, 1, 5, -9});
+  verify(objc3_runtime_stdlib_set_i32_v2_intersection, a, a, {4, 2, 1, 3});
+  verify(objc3_runtime_stdlib_set_i32_v2_difference, b, b, {});
+  std::thread reverse([&] {
+    for (int i = 0; i < 128; ++i)
+      verify(objc3_runtime_stdlib_set_i32_v2_intersection, b, a, {3, 2});
+  });
+  for (int i = 0; i < 128; ++i)
+    verify(objc3_runtime_stdlib_set_i32_v2_difference, a, b, {4, 1});
+  reverse.join();
+  check(objc3_runtime_stdlib_set_i32_v2_remove_many(a, right, 4, &count) == 0 && count == 2);
+  verify(objc3_runtime_stdlib_set_i32_v2_union, a, a, {4, 1});
+  check(objc3_runtime_stdlib_set_i32_v2_release(a) == 0);
+  check(objc3_runtime_stdlib_set_i32_v2_release(b) == 0);
+}
+
+#ifdef OBJC3_RUNTIME_I32_INDEX_TESTING
+static void bulk_rollback() {
+  for (long failure = 0; failure < 64; ++failure) {
+    objc3_map_i32_i32_v2_t map = nullptr;
+    check(objc3_runtime_stdlib_map_i32_i32_v2_create(&map) == 0);
+    check(objc3_runtime_stdlib_map_i32_i32_v2_insert(map, 5, 10) == 0);
+    objc3_iterator_i32_v2_t iterator = nullptr;
+    check(objc3_runtime_stdlib_map_i32_i32_v2_iterator(map, &iterator) == 0);
+    const Entry batch[] = {{5, 12}, {7, 10}, {9, 11}, {7, 14}};
+    uint64_t count = 99;
+    fail_allocation_after = failure;
+    const auto status = objc3_runtime_stdlib_map_i32_i32_v2_insert_many(map, batch, 4, &count);
+    fail_allocation_after = -1;
+    if (status) {
+      check(status == OBJC3_STDLIB_V2_OUT_OF_MEMORY && count == 0);
+      int has = 0;
+      int32_t key = 0, value = 0;
+      check(objc3_runtime_stdlib_map_i32_i32_v2_iterator_next(iterator, &has, &key, &value) == 0);
+      check(has && key == 5 && value == 10);
+      check(objc3_runtime_stdlib_map_i32_i32_v2_contains(map, 7, &has) == 0 && !has);
+      check(objc3_runtime_stdlib_map_i32_i32_v2_count(map, &count) == 0 && count == 1);
+    }
+    check(objc3_runtime_stdlib_iterator_i32_v2_release(iterator) == 0);
+    check(objc3_runtime_stdlib_map_i32_i32_v2_release(map) == 0);
+    if (!status) { check(failure > 0 && count == 3); return; }
+  }
+  check(false);
+}
+#endif
+
 int main() {
+  bulk_arrays();
+  bulk_maps();
+  ordered_sets();
   ordered_index_oracle();
 #ifdef OBJC3_RUNTIME_I32_INDEX_TESTING
+  bulk_rollback();
   index_allocation_rollback();
   indexed_work();
   index_capacity();

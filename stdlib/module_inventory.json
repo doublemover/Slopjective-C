@@ -76,13 +76,16 @@
       "required_profile": "Core and above",
       "module_semver": {
         "major": 2,
-        "minor": 0,
+        "minor": 1,
         "patch": 0
       },
       "header": "include/objc3/collections.h",
       "status": "implemented",
       "implemented": [
         "typed i32 arrays/maps/sets",
+        "atomic array range edits and ordered bulk snapshots",
+        "transactional map and set insertion and removal batches",
+        "ordered set union, intersection, difference and symmetric difference",
         "defaulted lookup with observable failures",
         "prefix counts",
         "mutation-aware iteration",

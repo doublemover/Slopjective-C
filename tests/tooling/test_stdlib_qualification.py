@@ -29,6 +29,7 @@ def test_partial_modules_track_release_evidence_not_undefined_extensions():
 
 @pytest.mark.parametrize('module,prefix', [
     ('objc3.core', 'OBJC3_STDLIB_VERSION'),
+    ('objc3.collections', 'OBJC3_COLLECTIONS_MODULE_SEMVER'),
     ('objc3.text', 'OBJC3_TEXT_MODULE_SEMVER'),
     ('objc3.keypath', 'OBJC3_KEYPATH_MODULE_SEMVER'),
 ])
