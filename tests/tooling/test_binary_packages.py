@@ -1444,3 +1444,159 @@ def test_workspace_restore_plan_counts_transfers_and_reuses_later_cache(hosted_w
     (first_path / 'package.json').write_text('{}')
     with pytest.raises(ValueError):
         registry.restore_workspace(sdk, workspace, plan_only=True, offline=True)
+
+
+@pytest.fixture
+def shared_workspace(hosted_workspace):
+    sdk, workspace, calls = hosted_workspace
+    root = workspace.parent
+    old = json.loads((root / 'Local.json').read_text())
+    data = json.loads(workspace.read_text())
+    data['binary_packages'] = [{'workspace_lock': 'shared.json', 'store': 'store'}]
+    edge = next(row for row in data['applications']['Viewer']['dependencies'] if row['name'] == 'fixture.Top')
+    edge.update(spi=['Tools', 'Admin'])
+    workspace.write_text(json.dumps(data))
+    args = ['lock', '--workspace', workspace, '--resolve', '--index-url', old['index_url'],
+            '--index-sha256', old['index_sha256'], '--index-file', root / 'hosted/index.json']
+    result, _ = package_cli(root, 'default', args)
+    assert result.returncode == 0, result.stderr
+    lock = root / 'shared.json'
+    lock.write_text(result.stdout)
+    return sdk, workspace, calls, lock, args
+
+
+def test_shared_lock_offline_check_restore_relocation_and_source_order(shared_workspace, tmp_path):
+    sdk, workspace, calls, lock, args = shared_workspace
+    root = workspace.parent
+    value = json.loads(lock.read_text())
+    assert set(value['consumers']) == {'Local', '@application.Viewer'}
+    assert list(value['providers']) == ['fixture.Top']
+    assert value['consumers']['@application.Viewer']['dependencies'][0]['spi'] == ['Admin', 'Tools']
+    assert 'spi' not in value['consumers']['Local']['dependencies'][0]
+    assert str(root) not in lock.read_text()
+    data = json.loads(workspace.read_text())
+    data['applications']['Viewer']['dependencies'].reverse()
+    workspace.write_text(json.dumps(data))
+    (root / 'client/main.mm').write_text('int main() { return 1; }')
+    result, _ = package_cli(root, 'default', args)
+    assert result.returncode == 0 and result.stdout == lock.read_text()
+    check, _ = package_cli(root, 'default', ['check-lock', '--workspace', workspace])
+    assert check.returncode == 0, check.stderr
+    receipt = json.loads(check.stdout)
+    assert receipt['lock_sha256'] == packages.digest(lock)
+    assert receipt['modules'] == ['fixture.Top'] and not calls and not (root / 'store').exists()
+    result = registry.restore_workspace(sdk, workspace, jobs=2)
+    assert len(result['packages']) == 1 and len(calls) == 2
+    assert graph.load_graph(workspace)['manifests'][lock] == receipt['lock_sha256']
+    moved = tmp_path / 'relocated'
+    moved.mkdir()
+    for name in ('client', 'local', 'store', workspace.name, lock.name):
+        (root / name).rename(moved / name)
+    assert registry.check_workspace_lock(moved / workspace.name) == receipt
+    assert registry.restore_workspace(sdk, moved / workspace.name, offline=True)['packages'][0]['cache_hit']
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize('damage', ['missing-consumer', 'extra-consumer', 'spi', 'visibility',
+                                    'missing-provider', 'extra-provider', 'invalid-provider', 'schema'])
+def test_shared_lock_rejects_drift_before_io(shared_workspace, damage):
+    sdk, workspace, calls, lock, _ = shared_workspace
+    value = json.loads(lock.read_text())
+    consumers = value['consumers']
+    providers = value['providers']
+    if damage == 'missing-consumer':
+        del consumers['Local']
+    elif damage == 'extra-consumer':
+        consumers['Ghost'] = consumers['Local']
+    elif damage == 'spi':
+        del consumers['@application.Viewer']['dependencies'][0]['spi']
+    elif damage == 'visibility':
+        consumers['Local']['dependencies'][0]['visibility'] = 'public'
+    elif damage == 'missing-provider':
+        providers.clear()
+    elif damage == 'extra-provider':
+        providers['fixture.Leaf'] = 'a' * 64
+    elif damage == 'invalid-provider':
+        providers['fixture.Top'] = 'invalid'
+    else:
+        value['schema'] = registry.LOCK_SCHEMA
+    lock.write_text(json.dumps(value))
+    for operation in [lambda: registry.check_workspace_lock(workspace),
+                      lambda: registry.restore_workspace(sdk, workspace, plan_only=True),
+                      lambda: graph.load_graph(workspace)]:
+        with pytest.raises(ValueError):
+            operation()
+    assert not calls and not (workspace.parent / 'store').exists()
+
+
+@pytest.mark.parametrize('field,value', [('package', 'stale'), ('ownership', 'mrc')])
+def test_shared_lock_rejects_conflicting_builds_before_resolution(shared_workspace, field, value):
+    _, workspace, calls, lock, _ = shared_workspace
+    data = json.loads(workspace.read_text())
+    viewer = data['applications']['Viewer']
+    if field == 'package':
+        next(row for row in viewer['dependencies'] if row['name'] == 'fixture.Top')[field] = value
+    else:
+        viewer[field] = value
+    workspace.write_text(json.dumps(data))
+    old = json.loads(lock.read_text())
+    with pytest.raises(ValueError, match='conflicting workspace'):
+        registry.make_lock(workspace, old['index_url'], old['index_sha256'], [], resolve=True, workspace=True)
+    assert not calls
+
+
+def test_shared_index_check_reports_verified_build_and_distinct_bytes(shared_workspace):
+    _, workspace, calls, lock, _ = shared_workspace
+    root = workspace.parent
+    snapshot = root / 'hosted/index.json'
+    check, _ = package_cli(root, 'default', ['check-lock', '--workspace', workspace, '--index-file', snapshot])
+    assert check.returncode == 0, check.stderr
+    result = json.loads(check.stdout)
+    entry, = json.loads(snapshot.read_text())['packages'].values()
+    assert result['index_checked'] and result['index_sha256'] == packages.digest(snapshot)
+    assert result['archive_bytes'] == entry['archive_bytes']
+    assert result['inventory'] == entry['modules']
+    for field in ('target', 'optimization', 'sdk_seal'):
+        assert result[field] == entry[field]
+    assert not calls and not (root / 'store').exists()
+    changed = json.loads(lock.read_text())
+    changed['providers']['fixture.Top'] = 'e' * 64
+    lock.write_text(json.dumps(changed))
+    assert not registry.check_workspace_lock(workspace)['index_checked']
+    with pytest.raises(ValueError, match='no matching registry provider'):
+        registry.check_workspace_lock(workspace, snapshot)
+    snapshot.write_bytes(snapshot.read_bytes() + b' ')
+    with pytest.raises(ValueError, match='differs from the requested lock'):
+        registry.check_workspace_lock(workspace, snapshot)
+
+
+def test_shared_lock_rejects_local_overlap_and_transitive_disagreement(shared_workspace):
+    _, workspace, calls, lock, _ = shared_workspace
+    snapshot = workspace.parent / 'hosted/index.json'
+    index = json.loads(snapshot.read_text())
+    entry, = index['packages'].values()
+    entry['modules']['Local'] = 'local-v1'
+    snapshot.write_text(json.dumps(index))
+    data = json.loads(lock.read_text())
+    data['index_sha256'] = packages.digest(snapshot)
+    lock.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match='overlaps local module: Local'):
+        registry.check_workspace_lock(workspace, snapshot)
+    with pytest.raises(ValueError, match='disagree on package identity: fixture.Leaf'):
+        registry.check_module_inventory([entry, {'modules': {'fixture.Leaf': 'v2'}}], {})
+    assert not calls
+
+
+def test_shared_lock_store_constraints_checked_before_download(shared_workspace):
+    _, workspace, calls, _, _ = shared_workspace
+    config = json.loads(workspace.read_text())
+    for store, message in [('local', 'disjoint'), ('../store', 'relative workspace path')]:
+        config['binary_packages'][0]['store'] = store
+        workspace.write_text(json.dumps(config))
+        with pytest.raises(ValueError, match=message):
+            registry.check_workspace_lock(workspace)
+    config['binary_packages'].append({'consumer': 'Local', 'store': 'store', 'lock_file': 'Local.json'})
+    workspace.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match='only binary_packages'):
+        graph.load_graph(workspace)
+    assert not calls

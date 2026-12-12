@@ -367,6 +367,29 @@ def qualify_mixed_workspace(sdk: Path, root: Path, providers: list) -> dict:
             not all(node['reused'] for node in warm['nodes'].values()) or
             cold['executable_sha256'] != warm['executable_sha256']):
         raise ValueError('mixed package build did not reuse its verified providers and local compilation')
+    # Resolve two consumers against the relocated cache after the host is gone.
+    # The application and library see different visibility for the same module.
+    shared = {**config, 'application': {**config['application'], 'dependencies': [
+        *config['application']['dependencies'],
+        {'name': 'fixture.Left', 'package': 'left-v1', 'visibility': 'private'}]},
+        'binary_packages': [{'workspace_lock': 'shared.lock.json', 'store': 'moved providers'}]}
+    packages.write_json(workspace, shared)
+    single = json.loads((root / 'library.lock.json').read_bytes())
+    snapshot = root / 'moved providers/.registry' / (single['index_sha256'] + '.json')
+    lock = registry_command(sdk, root, 'lock', '--workspace', str(workspace), '--resolve',
+                            '--index-url', single['index_url'], '--index-sha256', single['index_sha256'],
+                            '--index-file', str(snapshot))
+    packages.write_json(root / 'shared.lock.json', lock)
+    checked = registry_command(sdk, root, 'check-lock', '--workspace', str(workspace),
+                               '--index-file', str(snapshot))
+    replay = registry_command(sdk, root, 'restore', '--workspace', str(workspace), '--offline', '--jobs', '2')
+    if (not checked['index_checked'] or checked['consumers'] != ['@application', 'fixture.Top'] or checked['consumers'] != replay['consumers']
+            or lock['providers'] != single['providers'] or len(replay['packages']) != 2
+            or not all(row['cache_hit'] for row in replay['packages'])):
+        raise ValueError('shared workspace lock did not reproduce both consumers and providers')
+    locked = build_graph(sdk, workspace, output, 'O2', test_suite=suite)
+    if locked['tests']['count'] != 1 or not locked['nodes']['fixture.Top']['reused']:
+        raise ValueError('shared workspace lock invalidated the unchanged library or lost the application test')
     library = {key: value for key, value in config.items() if key != 'application'}
     library['binary_packages'] = [{'consumer': 'fixture.Top', 'store': 'moved providers',
                                    'lock_file': 'library.lock.json'}]
@@ -402,6 +425,7 @@ def qualify_mixed_workspace(sdk: Path, root: Path, providers: list) -> dict:
     return {'status': 'PASS', 'binary_modules': imported, 'warm_reuse': sorted(warm['nodes']),
             'content_sha256': published['content_sha256'], 'republished_modules': final['modules'],
             'workspace_tests': tests['status'], 'workspace_restore': restored['status'],
+            'workspace_lock': checked,
             'local_compile_commands': len(commands),
             'selected_publications': selected, 'libraries': libraries['libraries']}
 

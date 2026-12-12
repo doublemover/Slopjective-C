@@ -24,6 +24,7 @@ else:
     from build import source_package, validate_language_mode
 
 LOCK_SCHEMA = 'objc3c.registry-lock.v1'
+WORKSPACE_LOCK_SCHEMA = 'objc3c.workspace-registry-lock.v1'
 SCHEMA = 'objc3c.package-registry.v1'
 ENTRY = {'archive_sha256', 'archive_bytes', 'sdk_seal', 'target', 'optimization', 'modules'}
 
@@ -233,6 +234,7 @@ def prepare_fetch(sdk, index_url, index_sha256, requests, store, *, offline, sdk
         if entry['target'] != sdk_data['target'] or entry['sdk_seal'] != sdk_data['seal_sha256']:
             raise ValueError('registry entry requires the exact producing SDK seal and target')
         selected[expected] = entry
+    check_module_inventory(selected.values(), {})
     if len({entry['optimization'] for entry in selected.values()}) != 1:
         raise ValueError('consumer packages must share the same optimization')
     return FetchPlan(index_url, index_sha256, selected, store, offline, cached_index, cached, data)
@@ -412,16 +414,112 @@ def resolve_providers(index, direct, selected, *, target=None, sdk_seal=None, op
     return resolved
 
 
+def workspace_contracts(local, applications):
+    """Collect imports once while retaining each consumer's visibility and SPI grants."""
+    contracts, imports, modes = {}, {}, {}
+    for owner, config in sorted({**local, **applications}.items()):
+        direct = graph.hosted_dependencies(config, local)
+        if not direct:
+            continue
+        contracts[owner] = packages.consumer_contract(config, direct)
+        for edge in direct:
+            name = edge['name']
+            if imports.setdefault(name, edge)['package'] != edge['package']:
+                raise ValueError(f'conflicting workspace package identities for {name} at {owner}')
+            mode = tuple(config[key] for key in sorted(packages.MODE))
+            if modes.setdefault(name, mode) != mode:
+                raise ValueError(f'conflicting workspace consumer modes for {name} at {owner}')
+    if not imports:
+        raise ValueError('workspace has no hosted dependencies')
+    return contracts, [imports[name] for name in sorted(imports)]
+
+
+def workspace_lock(value, contracts, direct):
+    packages.fields(value, {'schema', 'index_url', 'index_sha256', 'consumers', 'providers'},
+                    'workspace registry lock')
+    if value['schema'] != WORKSPACE_LOCK_SCHEMA:
+        raise ValueError('unsupported workspace registry lock schema')
+    http_url(value['index_url'])
+    packages.check_hash(value['index_sha256'])
+    consumers = value['consumers']
+    if not isinstance(consumers, dict) or consumers.keys() != contracts.keys():
+        raise ValueError('workspace registry consumer list differs from hosted imports')
+    for owner, contract in contracts.items():
+        if consumers[owner] != contract:
+            raise ValueError('workspace registry contract differs for ' + owner)
+    providers = value['providers']
+    if not isinstance(providers, dict) or providers.keys() != {edge['name'] for edge in direct}:
+        raise ValueError('workspace lock requires exactly one provider per hosted module')
+    for signature in providers.values():
+        packages.check_hash(signature)
+    return value
+
+
+def read_workspace_lock(path, local, applications):
+    contracts, direct = workspace_contracts(local, applications)
+    data = path.read_bytes()
+    value = workspace_lock(json.loads(data, object_pairs_hook=unique_fields), contracts, direct)
+    locks = {}
+    for owner, contract in contracts.items():
+        providers = {edge['name']: value['providers'][edge['name']] for edge in contract['dependencies']}
+        locks[owner] = {'schema': LOCK_SCHEMA, 'contract': contract, 'providers': providers,
+                        'index_url': value['index_url'], 'index_sha256': value['index_sha256']}
+    return locks, hashlib.sha256(data).hexdigest()
+
+
+def check_module_inventory(entries, local):
+    """Reject conflicts already visible in the indexes before transferring archives."""
+    identities = {}
+    for entry in entries:
+        for name, identity in entry['modules'].items():
+            if name in local:
+                raise ValueError('registry provider overlaps local module: ' + name)
+            if identities.setdefault(name, identity) != identity:
+                raise ValueError('registry providers disagree on package identity: ' + name)
+    return identities
+
+
+def check_workspace_lock(workspace, index_file=None):
+    workspace = workspace.resolve(strict=True)
+    data, _, manifests, local, applications, roots = graph.workspace_sources(workspace)
+    entries = data.get('binary_packages')
+    if (not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict)
+            or 'workspace_lock' not in entries[0]):
+        raise ValueError('check-lock requires a single workspace_lock entry')
+    _, locks, stores = graph.workspace_installs(workspace.parent, entries, manifests, local,
+                                                applications, restoring=True)
+    path = graph.within(workspace.parent, entries[0]['workspace_lock'], 'workspace lock')
+    packages.disjoint(next(iter(stores.values())), *roots, *manifests)
+    providers = {name: digest for lock in locks.values() for name, digest in lock['providers'].items()}
+    result = {'status': 'PASS', 'lock_sha256': manifests[path], 'consumers': sorted(locks),
+              'modules': sorted(providers), 'index_checked': False}
+    if index_file is not None:
+        lock = next(iter(locks.values()))
+        _, index = pinned_index(lock['index_url'], lock['index_sha256'], cached=index_file.read_bytes(),
+                                offline=True)
+        direct = [edge for item in locks.values() for edge in item['contract']['dependencies']]
+        resolve_providers(index, direct, providers)
+        selected = [index['packages'][sha] for sha in sorted(set(providers.values()))]
+        inventory = check_module_inventory(selected, local)
+        result.update(index_checked=True, index_sha256=lock['index_sha256'], inventory=inventory,
+                      archive_bytes=sum(entry['archive_bytes'] for entry in selected),
+                      **{key: selected[0][key] for key in ('target', 'sdk_seal', 'optimization')})
+    return result
+
+
 def make_lock(application: Path, url: str, pin: str, providers: list, *, resolve: bool = False,
-              library: bool = False, consumer: str | None = None,
+              library: bool = False, consumer: str | None = None, workspace: bool = False,
               index_file: Path | None = None, target: str | None = None,
               sdk_seal: str | None = None, optimization: str | None = None) -> dict:
     if not resolve and any(value is not None for value in (index_file, target, sdk_seal, optimization)):
         raise ValueError('index file and registry build filters require --resolve')
     if sdk_seal is not None:
         packages.check_hash(sdk_seal)
-    if consumer is not None:
+    if workspace or consumer is not None:
         _, _, _, local, applications, _ = graph.workspace_sources(application)
+    if workspace and consumer is None:
+        contracts, direct = workspace_contracts(local, applications)
+    elif consumer is not None:
         config = applications.get(consumer) or local.get(consumer)
         if not config:
             raise ValueError('registry lock requires a local consumer: ' + consumer)
@@ -443,6 +541,12 @@ def make_lock(application: Path, url: str, pin: str, providers: list, *, resolve
             _, index = pinned_index(url, pin, cached=index_file.read_bytes(), offline=True)
         selected = resolve_providers(index, direct, selected, target=target,
                                      sdk_seal=sdk_seal, optimization=optimization)
+    if resolve:
+        check_module_inventory((index['packages'][sha] for sha in sorted(set(selected.values()))),
+                               local if workspace or consumer is not None else {})
+    if workspace and consumer is None:
+        return workspace_lock({'schema': WORKSPACE_LOCK_SCHEMA, 'index_url': url, 'index_sha256': pin,
+                               'consumers': contracts, 'providers': selected}, contracts, direct)
     return validate_lock({'schema': LOCK_SCHEMA, 'index_url': url, 'index_sha256': pin,
                           'contract': packages.consumer_contract(config, direct), 'providers': selected})
 
@@ -459,7 +563,7 @@ def restore_workspace(sdk: Path, workspace: Path, *, offline: bool = False, jobs
     workspace = workspace.resolve(strict=True)
     data, _, manifests, local, applications, roots = graph.workspace_sources(workspace)
     _, contracts, stores = graph.workspace_installs(
-        workspace.parent, data.get('binary_packages', []), manifests, restoring=True)
+        workspace.parent, data.get('binary_packages', []), manifests, local, applications, restoring=True)
     if not contracts:
         raise ValueError('workspace has no registry locks')
     graph.check_contracts(contracts, applications, local)
@@ -488,6 +592,7 @@ def restore_workspace(sdk: Path, workspace: Path, *, offline: bool = False, jobs
         prepared[key] = prepare_fetch(sdk, url, pin, requests, store, offline=offline,
                                       sdk_data=sdk_data, snapshots=snapshots)
     plans = [prepared[key] for key in batches]
+    check_module_inventory((entry for plan in plans for entry in plan.entries.values()), local)
     if len({entry['optimization'] for plan in plans for entry in plan.entries.values()}) != 1:
         raise ValueError('workspace packages must share the same optimization')
     if plan_only:

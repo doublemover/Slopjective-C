@@ -273,25 +273,34 @@ def source_package(path: Path) -> tuple[dict, str]:
             'units': implementation_sources(config, directory, source)}, manifest_hash
 
 
-def workspace_installs(root: Path, entries: list, manifests: dict, *, restoring=False) -> tuple[list, dict, dict]:
+def workspace_installs(root: Path, entries: list, manifests: dict, local, applications, *, restoring=False) -> tuple[list, dict, dict]:
     """Expand checked-in registry locks into exact local directories without contacting the host."""
     if not isinstance(entries, list):
         raise ValueError('binary_packages must be an array of installed package locks')
     directories, contracts, stores = [], {}, {}
     restored = set()
     for item in entries:
-        if not isinstance(item, dict) or 'lock_file' not in item:
+        if not isinstance(item, dict) or not {'lock_file', 'workspace_lock'}.intersection(item):
             directories.append(item)
             continue
         if __package__:
-            from .package_registry import read_lock
+            from .package_registry import read_lock, read_workspace_lock
         else:
-            from package_registry import read_lock
-        fields(item, {'consumer', 'lock_file', 'store'}, 'workspace registry lock')
-        name = item['consumer']
-        if not isinstance(name, str) or name in contracts:
-            raise ValueError('invalid or duplicate workspace registry consumer')
-        path = within(root, item['lock_file'], 'registry lock')
+            from package_registry import read_lock, read_workspace_lock
+        if 'workspace_lock' in item:
+            if len(entries) != 1:
+                raise ValueError('workspace_lock must be the only binary_packages entry')
+            fields(item, {'workspace_lock', 'store'}, 'workspace registry lock')
+            path = within(root, item['workspace_lock'], 'workspace lock')
+            batch, signature = read_workspace_lock(path, local, applications)
+        else:
+            fields(item, {'consumer', 'lock_file', 'store'}, 'workspace registry lock')
+            name = item['consumer']
+            if not isinstance(name, str) or name in contracts:
+                raise ValueError('invalid or duplicate workspace registry consumer')
+            path = within(root, item['lock_file'], 'registry lock')
+            lock, signature = read_lock(path)
+            batch = {name: lock}
         if restoring:
             value = item['store']
             if not isinstance(value, str) or not value or Path(value).is_absolute() or '..' in Path(value).parts:
@@ -301,11 +310,10 @@ def workspace_installs(root: Path, entries: list, manifests: dict, *, restoring=
                 raise ValueError('registry store must remain inside the workspace')
         else:
             store = within(root, item['store'], 'registry store', directory=True)
-        stores[name] = store
-        lock, signature = read_lock(path)
+        stores.update(dict.fromkeys(batch, store))
         manifests[path] = signature
-        contracts[name] = lock
-        for digest_value in sorted(set(lock['providers'].values())):
+        contracts.update(batch)
+        for digest_value in sorted({sha for lock in batch.values() for sha in lock['providers'].values()}):
             directory = (store / digest_value).relative_to(root).as_posix()
             if directory not in restored:
                 directories.append({'directory': directory, 'content_sha256': digest_value})
@@ -393,7 +401,7 @@ def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
     workspace = workspace.resolve(strict=True)
     root = workspace.parent
     data, product, manifests, packages, applications, source_roots = workspace_sources(workspace)
-    entries, contracts, _ = workspace_installs(root, data.get('binary_packages', []), manifests)
+    entries, contracts, _ = workspace_installs(root, data.get('binary_packages', []), manifests, packages, applications)
     check_contracts(contracts, applications, packages)
     binaries, installed = binary_inventory(root, entries)
     if binaries.keys() & packages.keys():

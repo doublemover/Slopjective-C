@@ -704,6 +704,9 @@ def main(argv=None):
     pin.add_argument('--target', help='resolve for one target triple')
     pin.add_argument('--sdk-seal', help='resolve for one producing SDK seal')
     pin.add_argument('--optimization', choices=('O0', 'O2'), help='resolve for one optimization mode')
+    check = commands.add_parser('check-lock', help='compare a shared workspace lock with local declarations offline')
+    check.add_argument('--workspace', type=Path, required=True)
+    check.add_argument('--index-file', type=Path, help='also verify providers and build compatibility offline')
     restore = commands.add_parser('restore', help='install providers from a registry lock or workspace')
     restore.add_argument('--plan', action='store_true', help='verify cached packages and show archive download sizes')
     build = commands.add_parser('build', help='restore locked providers, compile and run the consumer')
@@ -739,18 +742,21 @@ def main(argv=None):
     consumer.add_argument('--add-package', nargs=2, metavar=('DIRECTORY', 'CONTENT_SHA256'),
                           action='append', default=[], help='add another exact immutable package lock')
     args = parser.parse_args(argv)
-    if args.command in ('fetch', 'registry-publish', 'lock', 'restore', 'build'):
+    if args.command in ('fetch', 'registry-publish', 'lock', 'check-lock', 'restore', 'build'):
         if __package__:
             from . import package_registry
         else:
             import package_registry
     try:
-        if args.command == 'lock':
-            if (args.workspace is None) != (args.consumer is None):
-                parser.error('--workspace and --consumer must be supplied together')
+        if args.command == 'check-lock':
+            result = package_registry.check_workspace_lock(args.workspace, args.index_file)
+        elif args.command == 'lock':
+            if args.consumer is not None and args.workspace is None:
+                parser.error('--consumer requires --workspace')
             result = package_registry.make_lock(args.application or args.library or args.workspace, args.index_url,
                                                 args.index_sha256, args.provider, resolve=args.resolve,
                                                 library=args.library is not None, consumer=args.consumer,
+                                                workspace=args.workspace is not None,
                                                 index_file=args.index_file, target=args.target,
                                                 sdk_seal=args.sdk_seal, optimization=args.optimization)
         elif args.command == 'install':

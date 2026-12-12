@@ -132,7 +132,48 @@ optimization as the providers.
 Use `"consumer": "@application"` for a matching application lock. Use
 `@application.Viewer` for a named product called `Viewer`.
 
-## Restore an entire workspace
+## Lock an entire workspace to one snapshot
+
+For a workspace that takes all hosted imports from one registry, declare
+one shared lock and store. Use this array as the value of `binary_packages`
+in the [source workspace](linux_source_packages.md).
+
+```json
+[{ "workspace_lock": "dependencies.lock.json", "store": "installed" }]
+```
+
+Generate the lock from all local packages and applications. The lock file
+and store can both be absent when you run this command.
+
+```sh
+objc3c-package lock --workspace workspace.json --resolve \
+  --index-url "$INDEX_URL" --index-sha256 "$INDEX_SHA256" > proposed.lock.json
+```
+
+Review the result and save it as `dependencies.lock.json`. Each hosted
+module has one provider across the workspace. The resolver chooses a common
+target, SDK seal and optimization for all imports. It keeps each consumer's
+visibility and SPI grants separate. Local imports stay in the workspace
+manifests. Source edits and dependency reordering leave the lock unchanged.
+
+```sh
+objc3c-package check-lock --workspace workspace.json
+objc3c-package check-lock --workspace workspace.json --index-file snapshot.json
+objc3c-package restore --workspace workspace.json --jobs 4
+objc3c-build --workspace workspace.json --output-dir build
+```
+
+Both checks run offline without an SDK or an installed store. The first
+checks declarations and store placement. It reports `index_checked` as
+false. The second also verifies the snapshot digest, finds each locked
+provider in that snapshot and checks the common build. It lists the
+transitive module inventory and counts each distinct archive once. Restore
+verifies the archive bytes and installed modules against the selected SDK.
+
+Use the shared lock as the only entry in `binary_packages`. If consumers
+use separate snapshots or stores, give them individual locks instead.
+
+## Restore a workspace with individual locks
 
 A consumer can mix local and hosted dependencies. List the local package
 manifests in `packages` and declare one registry entry per consumer in
