@@ -332,7 +332,17 @@ def qualify_mixed_workspace(sdk: Path, root: Path, providers: list) -> dict:
     packages.write_json(workspace, config)
     output = root / 'mixed build'
     cold = build_graph(sdk, workspace, output, 'O2')
-    warm = build_graph(sdk, workspace, output, 'O2')
+    suite = root / 'tests.json'
+    packages.write_json(suite, {'schema': 'objc3c.workspace-tests.v1', 'cases': {
+        'mixed': {'product': '@application', 'args': [], 'stdin': '', 'stdout': '', 'stderr': '', 'exit': 0}}})
+    warm = build_graph(sdk, workspace, output, 'O2', test_suite=suite)
+    tests = json.loads(Path(warm['tests']['report']).read_bytes())
+    commands = json.loads(Path(warm['compilation_database']['path']).read_bytes())
+    if (tests['status'] != 'PASS' or tests['cases']['mixed']['executable_sha256'] != cold['executable_sha256']
+            or not Path(warm['tests']['junit']).is_file() or len(commands) != 2 or
+            sorted(row['arguments'] for row in commands) !=
+            sorted(warm['nodes'][name]['argv'] for name in ('fixture.Top', '@application'))):
+        raise ValueError('mixed workspace did not test the expected executable and record both local compilations')
     imported = sorted(name for name, node in cold['nodes'].items() if 'binary_sha256' in node)
     if (imported != ['fixture.Leaf', 'fixture.Left', 'fixture.Right'] or
             any('argv' in cold['nodes'][name] for name in imported) or
@@ -344,6 +354,10 @@ def qualify_mixed_workspace(sdk: Path, root: Path, providers: list) -> dict:
                                    'lock_file': 'library.lock.json'}]
     library['libraries'] = [{'name': 'fixture.Top', 'package': 'top-v1'}]
     packages.write_json(workspace, library)
+    restored = registry_command(sdk, root, 'restore', '--workspace', str(workspace), '--offline')
+    if (restored['consumers'] != ['fixture.Top'] or len(restored['packages']) != 2 or
+            not all(row['cache_hit'] for row in restored['packages'])):
+        raise ValueError('library workspace failed to restore both relocated providers offline')
     shutil.rmtree(output)
     libraries = build_graph(sdk, workspace, output, 'O2')
     if (libraries['executable'] is not None or (output / 'application.bin').exists() or
@@ -369,6 +383,8 @@ def qualify_mixed_workspace(sdk: Path, root: Path, providers: list) -> dict:
         raise ValueError('republished mixed closure lost an installed dependency')
     return {'status': 'PASS', 'binary_modules': imported, 'warm_reuse': sorted(warm['nodes']),
             'content_sha256': published['content_sha256'], 'republished_modules': final['modules'],
+            'workspace_tests': tests['status'], 'workspace_restore': restored['status'],
+            'local_compile_commands': len(commands),
             'selected_publications': selected, 'libraries': libraries['libraries']}
 
 

@@ -196,7 +196,7 @@ class FetchPlan(NamedTuple):
     data: bytes
 
 
-def prepare_fetch(sdk, index_url, index_sha256, requests, store, *, offline) -> FetchPlan:
+def prepare_fetch(sdk, index_url, index_sha256, requests, store, *, offline, sdk_data=None) -> FetchPlan:
     """Check every requested identity against one snapshot before downloading any media."""
     http_url(index_url)
     packages.check_hash(index_sha256)
@@ -204,7 +204,8 @@ def prepare_fetch(sdk, index_url, index_sha256, requests, store, *, offline) -> 
         packages.check_hash(expected)
     sdk, store = sdk.resolve(strict=True), store.resolve()
     packages.disjoint(store, sdk)
-    sdk_data = packages.sdk_identity(sdk)
+    if sdk_data is None:
+        sdk_data = packages.sdk_identity(sdk)
     cache = store / '.registry'
     if cache.is_symlink():
         raise ValueError('registry index cache directory cannot be a symbolic link')
@@ -358,9 +359,10 @@ def restore_workspace(sdk: Path, workspace: Path, *, offline: bool = False) -> d
 
     # Check every snapshot before the first archive transfer, including later stores.
     plans = []
+    sdk_data = packages.sdk_identity(sdk.resolve(strict=True))
     for (url, pin, store), requests in batches.items():
         requests = {signature: sorted(edges) for signature, edges in sorted(requests.items())}
-        plans.append(prepare_fetch(sdk, url, pin, requests, store, offline=offline))
+        plans.append(prepare_fetch(sdk, url, pin, requests, store, offline=offline, sdk_data=sdk_data))
     if len({entry['optimization'] for plan in plans for entry in plan.entries.values()}) != 1:
         raise ValueError('workspace packages must share the same optimization')
     results = [result for plan in plans for result in install_plan(plan)]
