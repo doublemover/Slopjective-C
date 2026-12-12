@@ -675,6 +675,67 @@ bool ValidSpan(const objc3_value_ops &ops, const void *data, std::size_t count) 
          (data ? IsAligned(data, ops.payload_alignment) : !ops.payload_size);
 }
 
+enum class ReadKind { Keys, Values, Lookup, Contains };
+
+Status ReadVersion(AssociativeRecord &record, ReadKind read, const void *keys,
+                   std::size_t count, objc3_generic_array_t *out, uint8_t *flags) {
+  std::shared_ptr<Snapshot> version;
+  std::uint64_t generation = 0;
+  Status status = SnapshotRecord(record, version, generation);
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  std::vector<const void *> sources;
+  if (read == ReadKind::Keys || read == ReadKind::Values) {
+    sources.reserve(version->entries.size());
+    for (const auto &entry : version->entries)
+      sources.push_back((read == ReadKind::Keys ? entry.key : entry.value)->data());
+  } else {
+    if (count && !ValidSpan(KeyOps(record), keys, count))
+      return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+    std::vector<uint8_t> staged;
+    if (read == ReadKind::Contains) staged.reserve(count);
+    else sources.reserve(count);
+    const auto stride = Stride(KeyOps(record));
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto *key = keys ? static_cast<const std::byte *>(keys) + i * stride : nullptr;
+      std::uint64_t hash = 0;
+      status = ComputeHash(record, key, hash);
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+      std::size_t index = 0;
+      bool found = false;
+      status = FindEntry(record, version, key, hash, index, found);
+      if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+      if (read == ReadKind::Contains) staged.push_back(found);
+      else if (!found) return OBJC3_GENERIC_COLLECTION_NOT_FOUND;
+      else sources.push_back(version->entries[index].value->data());
+    }
+    if (read == ReadKind::Contains) {
+      if (count) std::copy(staged.begin(), staged.end(), flags);
+      return OBJC3_GENERIC_COLLECTION_OK;
+    }
+  }
+  // Resolve every key before invoking any value copy callbacks.
+  return storage::CopyToArray(read == ReadKind::Keys ? KeyOps(record) : ValueOps(record),
+                              sources, out);
+}
+
+Status BulkRead(void *handle, std::uint32_t kind, ReadKind read, const void *keys,
+                std::uint64_t count, objc3_generic_array_t *out, uint8_t *flags) try {
+  if (read == ReadKind::Contains) {
+    if (count && !flags) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  } else {
+    if (!IsAligned(out, alignof(objc3_generic_array_t)))
+      return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+    *out = nullptr;
+  }
+  if (count > kMaxEntries) return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
+  Status result = OBJC3_GENERIC_COLLECTION_STALE_HANDLE;
+  if (!AssociativeStorage().With(handle, kind, [&](AssociativeRecord &record) {
+        result = ReadVersion(record, read, keys, count, out, flags);
+      })) return Inspect(kind, handle);
+  return result;
+} catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
+  catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+
 Status EditBatch(AssociativeRecord &record, const void *keys, const void *values,
                  std::size_t count, bool remove, std::uint64_t *changed) {
   if (!count) return OBJC3_GENERIC_COLLECTION_OK;
@@ -912,6 +973,28 @@ extern "C" const objc3_generic_map_descriptor *objc3_generic_i64_map_descriptor(
 extern "C" const objc3_generic_set_descriptor *objc3_generic_i64_set_descriptor() {
   return &IntegerOps<int64_t>::set;
 }
+extern "C" Status objc3_generic_map_keys(objc3_generic_map_t map, objc3_generic_array_t *out) {
+  return BulkRead(map, kMapKind, ReadKind::Keys, nullptr, 0, out, nullptr);
+}
+extern "C" Status objc3_generic_map_values(objc3_generic_map_t map, objc3_generic_array_t *out) {
+  return BulkRead(map, kMapKind, ReadKind::Values, nullptr, 0, out, nullptr);
+}
+extern "C" Status objc3_generic_set_elements(objc3_generic_set_t set, objc3_generic_array_t *out) {
+  return BulkRead(set, kSetKind, ReadKind::Keys, nullptr, 0, out, nullptr);
+}
+extern "C" Status objc3_generic_map_lookup_many(objc3_generic_map_t map,
+    const void *keys, uint64_t count, objc3_generic_array_t *out) {
+  return BulkRead(map, kMapKind, ReadKind::Lookup, keys, count, out, nullptr);
+}
+extern "C" Status objc3_generic_map_contains_many(objc3_generic_map_t map,
+    const void *keys, uint64_t count, uint8_t *flags) {
+  return BulkRead(map, kMapKind, ReadKind::Contains, keys, count, nullptr, flags);
+}
+extern "C" Status objc3_generic_set_contains_many(objc3_generic_set_t set,
+    const void *keys, uint64_t count, uint8_t *flags) {
+  return BulkRead(set, kSetKind, ReadKind::Contains, keys, count, nullptr, flags);
+}
+
 extern "C" Status objc3_generic_set_union(
     objc3_generic_set_t left, objc3_generic_set_t right,
     objc3_generic_set_t *out) {

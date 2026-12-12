@@ -137,6 +137,26 @@ Use `objc3_generic_i32_map_descriptor()` or `objc3_generic_i64_map_descriptor()`
 for integer maps and the corresponding `_set_descriptor()` functions for sets.
 Their defaults use the same integer width for keys and values.
 
+### Reading several keys at once
+
+`objc3_generic_map_lookup_many` takes a contiguous key span and returns an
+owned generic array of values in query order, including duplicates. If any
+key is absent, the call returns `OBJC3_GENERIC_COLLECTION_NOT_FOUND` and
+leaves the output handle null. An empty query returns an empty array.
+
+For membership alone, pass a byte buffer with room for one byte per query to
+`objc3_generic_map_contains_many` or `objc3_generic_set_contains_many`.
+A present key writes 1 and an absent key writes 0. On failure, the entire
+buffer stays unchanged.
+
+`objc3_generic_map_keys`, `objc3_generic_map_values` and
+`objc3_generic_set_elements` copy entries in iteration order. Each call
+pins one version even if a callback edits the source. To read matching keys
+and values while another thread is writing, first take a private map
+snapshot and perform both reads on it. Release returned arrays with
+`objc3_generic_array_release`. Their elements remain valid after the map
+or set is released.
+
 ### Generic array ownership
 
 `objc3_generic_array_snapshot` creates an independently mutable array with

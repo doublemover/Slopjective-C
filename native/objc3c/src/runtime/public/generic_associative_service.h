@@ -58,6 +58,26 @@ const objc3_value_ops *objc3_generic_i64_value_ops(void);
 const objc3_generic_map_descriptor *objc3_generic_i64_map_descriptor(void);
 const objc3_generic_set_descriptor *objc3_generic_i64_set_descriptor(void);
 
+/* Each read uses one immutable version. Keys, values and set elements
+ * follow iteration order. Lookup preserves input order and duplicates.
+ * Missing keys return NOT_FOUND without publishing an array. Release each
+ * successful result with objc3_generic_array_release. */
+objc3_generic_collection_status objc3_generic_map_keys(
+    objc3_generic_map_t map, objc3_generic_array_t *out_keys);
+objc3_generic_collection_status objc3_generic_map_values(
+    objc3_generic_map_t map, objc3_generic_array_t *out_values);
+objc3_generic_collection_status objc3_generic_set_elements(
+    objc3_generic_set_t set, objc3_generic_array_t *out_elements);
+objc3_generic_collection_status objc3_generic_map_lookup_many(
+    objc3_generic_map_t map, const void *keys, uint64_t count,
+    objc3_generic_array_t *out_values);
+/* Write one byte per query (0 or 1). Inputs use descriptor stride.
+ * No output bytes change on failure. NULL spans are valid for zero queries. */
+objc3_generic_collection_status objc3_generic_map_contains_many(
+    objc3_generic_map_t map, const void *keys, uint64_t count, uint8_t *out_flags);
+objc3_generic_collection_status objc3_generic_set_contains_many(
+    objc3_generic_set_t set, const void *keys, uint64_t count, uint8_t *out_flags);
+
 /* Independent results share immutable payloads. Both input descriptors must
  * use the same layout and callbacks, including hash and equality. Preserve
  * surviving left keys in order, then append right-only keys in order for

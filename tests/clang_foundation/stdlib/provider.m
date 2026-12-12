@@ -36,7 +36,27 @@ static void text_array_snapshot(void) {
   assert(objc3_generic_set_create(objc3_generic_text_set_descriptor(), words, 2, &set) == 0);
   int inserted = 1;
   assert(objc3_generic_set_insert(set, &duplicate, &inserted) == 0 && !inserted);
+  uint8_t present[2] = {0, 0};
+  assert(objc3_generic_set_contains_many(set, words, 2, present) == 0 && present[0] && present[1]);
+  objc3_generic_array_t elements = 0;
+  assert(objc3_generic_set_elements(set, &elements) == 0);
   assert(objc3_generic_set_release(set) == 0);
+  assert(objc3_generic_array_release(elements) == 0);
+
+  objc3_generic_map_descriptor counts = *objc3_generic_text_map_descriptor();
+  counts.value_ops = *objc3_generic_i64_value_ops();
+  const int64_t totals[2] = {INT64_MIN, INT64_MAX};
+  objc3_generic_map_t frequencies = 0;
+  assert(objc3_generic_map_create(&counts, words, totals, 2, &frequencies) == 0);
+  const objc3_text_v2_t query[3] = {words[1], duplicate, words[1]};
+  objc3_generic_array_t results = 0;
+  assert(objc3_generic_map_lookup_many(frequencies, query, 3, &results) == 0);
+  assert(objc3_generic_map_release(frequencies) == 0);
+  for (int i = 0; i < 3; ++i) {
+    int64_t value = 0;
+    assert(objc3_generic_array_get(results, i, &value) == 0 && value == totals[i == 1 ? 0 : 1]);
+  }
+  assert(objc3_generic_array_release(results) == 0);
   objc3_generic_map_t left = 0, right = 0, merged = 0;
   uint64_t changed = 0;
   assert(objc3_generic_map_create(objc3_generic_text_map_descriptor(), words, words, 1, &left) == 0);

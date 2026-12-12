@@ -751,6 +751,20 @@ Status EditFrom(objc3_generic_array_t target, objc3_generic_array_t donor,
   catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
 }  // namespace
 
+Status storage::CopyToArray(const objc3_value_ops &ops,
+    std::span<const void *const> sources, objc3_generic_array_t *out) {
+  if (!ops.copy_init) return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
+  if (sources.size() > kMaxElements) return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
+  auto buffer = AllocateBuffer(ops, sources.size());
+  if (!buffer) return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY;
+  for (std::size_t i = 0; i < sources.size(); ++i) {
+    const auto status = CopyElement(ops, buffer->At(i), sources[i]);
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+    buffer->MarkInitialized(i);
+  }
+  return StoreSnapshot(std::move(buffer), out);
+}
+
 extern "C" Status objc3_generic_array_snapshot(objc3_generic_array_t handle,
     objc3_generic_array_t *out) {
   return ArraySnapshot(handle, out, true, 0, 0);

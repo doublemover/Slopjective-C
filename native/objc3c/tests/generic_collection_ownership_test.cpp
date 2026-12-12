@@ -1006,6 +1006,64 @@ void ReenterUnrelated() {
   Payload key{99}, value{100}; int inserted = 0;
   assert(objc3_generic_map_insert(unrelated, &key, &value, &inserted) == ok);
 }
+void BulkReads() {
+  ledger.Reset();
+  auto descriptor = Map();
+  const Payload keys[] = {{3}, {1}, {2}, {9}};
+  const Payload values[] = {{30}, {10}, {20}};
+  assert(objc3_generic_map_create(&descriptor, keys, values, 3, &unrelated) == ok);
+  objc3_generic_array_t keys_out = nullptr, values_out = nullptr, result = nullptr;
+  const auto live = ledger.Live();
+  for (int i = 0; i < 3; ++i) {
+    ledger.FailAt(Callback::Copy, i, true);
+    assert(objc3_generic_map_values(unrelated, &result) == OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY);
+    assert(!result && ledger.Live() == live);
+    ledger.FailAt(Callback::Hash, i);
+    std::array<uint8_t, 3> flags = {7, 7, 7};
+    assert(objc3_generic_map_contains_many(unrelated, keys, 3, flags.data()) ==
+           OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT);
+    for (auto flag : flags) assert(flag == 7);
+  }
+  ledger.FailAt(Callback::None, -1);
+  const auto copies = ledger.copies.load();
+  assert(objc3_generic_map_lookup_many(unrelated, keys, 4, &result) ==
+         OBJC3_GENERIC_COLLECTION_NOT_FOUND && !result && ledger.copies == copies);
+  uint8_t flags[4] = {};
+  assert(objc3_generic_map_contains_many(unrelated, keys, 4, flags) == ok);
+  assert(flags[0] && flags[1] && flags[2] && !flags[3]);
+  assert(objc3_generic_map_contains_many(unrelated, nullptr, 0, nullptr) == ok);
+  assert(objc3_generic_map_lookup_many(unrelated, nullptr, 0, &result) == ok);
+  std::uint64_t count = 1;
+  assert(objc3_generic_array_count(result, &count) == ok && count == 0);
+  assert(objc3_generic_array_release(result) == ok);
+  assert(objc3_generic_map_lookup_many(unrelated, keys, UINT64_MAX, &result) ==
+         OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED && !result);
+  assert(objc3_generic_map_keys(unrelated, &keys_out) == ok);
+  // A callback adds an entry while the output array is being populated.
+  // All projected values must come from the original version.
+  entered = false;
+  ledger.on_callback = ReenterUnrelated;
+  assert(objc3_generic_map_values(unrelated, &values_out) == ok);
+  ledger.on_callback = nullptr;
+  assert(entered && objc3_generic_map_count(unrelated, &count) == ok && count == 4);
+  assert(objc3_generic_array_count(values_out, &count) == ok && count == 3);
+  const Payload query[] = {{2}, {99}, {2}};
+  assert(objc3_generic_map_lookup_many(unrelated, query, 3, &result) == ok);
+  assert(objc3_generic_map_release(unrelated) == ok);
+  unrelated = nullptr;
+  for (int i = 0; i < 3; ++i) {
+    Payload output{};
+    assert(objc3_generic_array_get(keys_out, i, &output) == ok && output.value == keys[i].value);
+    Destroy(&output);
+    assert(objc3_generic_array_get(values_out, i, &output) == ok && output.value == values[i].value);
+    Destroy(&output);
+    assert(objc3_generic_array_get(result, i, &output) == ok && output.value == (i == 1 ? 100 : 20));
+    Destroy(&output);
+  }
+  for (auto array : {keys_out, values_out, result}) assert(objc3_generic_array_release(array) == ok);
+  ledger.Balanced();
+}
+
 void Reentry() {
   ledger.Reset();
   auto descriptor = Map();
@@ -1069,6 +1127,7 @@ int main() {
   ArrayScaling();
   ReaderRetirement();
   ArrayReentry();
+  BulkReads();
   Reentry();
   ledger.Balanced();
 }
