@@ -83,10 +83,21 @@ The generic `_insert_many` and `_remove_many` functions borrow contiguous
 spans with the same strides as creation. They report the number of distinct
 keys added or removed. Map replacements count as edits even when the key
 count stays constant. Empty batches, missing removals and duplicate-only set
-insertions preserve iterators. Each batch copies surviving entries once,
-then publishes the result in one step. Hash, equality and copy failures
+insertions preserve iterators. Edits rebuild the ordered list of
+owners once and share unchanged payloads. Replacing one value copies just
+that value. Removal copies no payloads. Both still cost linear time. Hash, equality and copy failures
 discard the candidate. A competing commit during preparation prevents
 publication and returns `OBJC3_GENERIC_COLLECTION_MUTATED_DURING_ITERATION`.
+
+Use `objc3_generic_map_merge` to combine two maps into a new one. A shared
+key keeps its left position and takes the right value. The generic set
+functions `objc3_generic_set_union`, `objc3_generic_set_intersection`,
+`objc3_generic_set_difference` and `objc3_generic_set_symmetric_difference`
+use the same ordering as integer sets. Both inputs must have matching layouts
+and callback functions. Each operation reads both versions together and
+shares payloads with the result. Release all three handles independently.
+Checking hash consistency can require comparing every left key with every
+right key. Equality callbacks run outside collection locks.
 
 ### Generic array ownership
 

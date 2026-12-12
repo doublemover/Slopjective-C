@@ -90,6 +90,7 @@
         "prefix counts",
         "mutation-aware iteration",
         "generic value-operation collections",
+        "ordered generic map merge and set algebra with immutable payload sharing",
         "independent generic map and set snapshots with atomic bulk insertion and removal",
         "persistent generic array snapshots and chunk-sharing range edits"
       ],

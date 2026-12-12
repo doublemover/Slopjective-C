@@ -283,7 +283,10 @@ def test_collection_oracle_rejects_construction_mutants(tmp_path, mutant):
     auto clone = std::make_shared<Snapshot>();
     for (const auto &old : snapshot->entries) {
       Entry copied;
-      auto result = CopyEntry(copied, old, record, true);
+      auto result = CopyPayload(copied.key, old.key->data(), KeyOps(record));
+      copied.hash = old.hash;
+      if (!record.is_set && result == OBJC3_GENERIC_COLLECTION_OK)
+        result = CopyPayload(copied.value, old.value->data(), ValueOps(record));
       if (result != OBJC3_GENERIC_COLLECTION_OK) return result;
       clone->entries.push_back(std::move(copied));
     }
@@ -306,9 +309,9 @@ def test_collection_oracle_rejects_construction_mutants(tmp_path, mutant):
   status = StoreRecord(std::move(record), kMapKind, &handle);''', 1)
         expected = 'objc3_test_associative_token_count() == initial_tokens + 1'
     else:
-        before = 'replace_value ? replacement_value : source.value.data()'
+        before = 'candidate->entries[found_index].value, value, ValueOps(record)'
         assert before in original
-        changed = original.replace(before, 'replacement_value ? replacement_value : source.value.data()', 1)
+        changed = original.replace(before, 'candidate->entries[found_index].value, value ? value : before->entries[found_index].value->data(), ValueOps(record)', 1)
         expected = 'source != previous_zero_value'
     broken = tmp_path / source.name
     broken.write_text(changed)

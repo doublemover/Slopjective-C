@@ -169,6 +169,15 @@ void BulkCopiesAndOrder() {
     objc3_generic_map_t map = nullptr;
     assert(objc3_generic_map_create(&map_descriptor, keys.data(), values.data(), count, &map) == ok);
     assert(ledger.key_copies == count && ledger.value_copies == count && ledger.copies == 2 * count);
+    if (count) {
+      objc3_generic_map_t fork = nullptr;
+      assert(objc3_generic_map_snapshot(map, &fork) == ok);
+      int inserted = 0, removed = 0;
+      assert(objc3_generic_map_insert(map, &keys[count / 2], keys.data(), &inserted) == ok && !inserted);
+      assert(objc3_generic_map_remove(map, keys.data(), &removed) == ok && removed);
+      assert(ledger.key_copies == count && ledger.value_copies == count + 1);
+      assert(objc3_generic_map_release(fork) == ok);
+    }
     assert(objc3_generic_map_release(map) == ok); ledger.Balanced();
     ledger.Reset();
     objc3_generic_set_t set = nullptr;
@@ -236,8 +245,8 @@ void AssociativeBatches() {
         assert(objc3_generic_map_count(map, &count) == ok);
         if (status == ok) {
           completed = true;
-          assert(position > 0 && delta == 1 && count == (remove ? 1u : 3u));
-          assert(ledger.copies == (remove ? 6u : 12u));
+          assert((position > 0 || (remove && callback == Callback::Copy)) && delta == 1 && count == (remove ? 1u : 3u));
+          assert(ledger.copies == (remove ? 4u : 8u));
           assert(objc3_generic_associative_iterator_next(iterator, &has, &key, &value) ==
                  OBJC3_GENERIC_COLLECTION_MUTATED_DURING_ITERATION);
           if (!remove) {
@@ -287,6 +296,96 @@ void AssociativeBatches() {
   assert(objc3_generic_set_count(fork, &count) == ok && count == 2);
   assert(objc3_generic_set_release(fork) == ok);
   assert(objc3_generic_set_release(set) == ok);
+  ledger.Balanced();
+}
+
+void AssociativeCombinations() {
+  const std::array<Payload, 3> left = {{{3}, {1}, {2}}}, right = {{{2}, {4}, {3}}};
+  const auto descriptor = Set();
+  const std::array operations = {objc3_generic_set_union, objc3_generic_set_intersection,
+      objc3_generic_set_difference, objc3_generic_set_symmetric_difference};
+  const std::array<std::vector<int>, 4> expected = {{{3, 1, 2, 4}, {3, 2}, {1}, {1, 4}}};
+  for (unsigned i = 0; i < operations.size(); ++i) {
+    ledger.Reset();
+    ledger.collisions = true;
+    objc3_generic_set_t a = nullptr, b = nullptr, result = nullptr;
+    assert(objc3_generic_set_create(&descriptor, left.data(), 3, &a) == ok);
+    assert(objc3_generic_set_create(&descriptor, right.data(), 3, &b) == ok);
+    std::uint64_t count = 0;
+    assert(operations[i](a, a, &result) == ok && result != a);
+    assert(objc3_generic_set_count(result, &count) == ok && count == (i < 2 ? 3u : 0u));
+    assert(objc3_generic_set_release(result) == ok);
+    ledger.FailAt(Callback::Equal, 1);
+    assert(operations[i](a, b, &result) == OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT && !result);
+    ledger.FailAt(Callback::Copy, 0);
+    assert(operations[i](a, b, &result) == ok && result != a && result != b);
+    assert(objc3_generic_set_release(a) == ok && objc3_generic_set_release(b) == ok);
+    assert(ledger.copies == 6 && ledger.Live().size() == expected[i].size());
+    ledger.FailAt(Callback::None, -1);
+    objc3_generic_associative_iterator_t iterator = nullptr;
+    assert(objc3_generic_set_iterator(result, &iterator) == ok);
+    int has = 0;
+    Payload key{};
+    for (int value : expected[i]) {
+      assert(objc3_generic_associative_iterator_next(iterator, &has, &key, nullptr) == ok && has);
+      assert(key.value == value);
+      Destroy(&key);
+    }
+    assert(objc3_generic_associative_iterator_next(iterator, &has, &key, nullptr) == ok && !has);
+    assert(objc3_generic_associative_iterator_release(iterator) == ok);
+    assert(objc3_generic_set_release(result) == ok);
+    ledger.Balanced();
+  }
+
+  ledger.Reset();
+  objc3_generic_set_t a = nullptr, b = nullptr, rejected = nullptr;
+  auto incompatible = descriptor;
+  incompatible.key_ops = Ops(false);
+  assert(objc3_generic_set_create(&descriptor, left.data(), 1, &a) == ok);
+  assert(objc3_generic_set_create(&incompatible, right.data(), 1, &b) == ok);
+  assert(objc3_generic_set_union(a, b, &rejected) == OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT && !rejected);
+  assert(objc3_generic_set_release(b) == ok);
+  const Payload thirteen{13};
+  ledger.incoherent = true;
+  assert(objc3_generic_set_create(&descriptor, &thirteen, 1, &b) == ok);
+  assert(objc3_generic_set_union(a, b, &rejected) == OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT && !rejected);
+  assert(objc3_generic_set_release(a) == ok && objc3_generic_set_release(b) == ok);
+  ledger.Reset();
+
+  const auto map = Map();
+  objc3_generic_map_t x = nullptr, y = nullptr, merged = nullptr;
+  assert(objc3_generic_map_create(&map, left.data(), left.data(), 3, &x) == ok);
+  assert(objc3_generic_map_create(&map, right.data(), left.data(), 3, &y) == ok);
+  bool completed = false;
+  for (int i = 0; i < 32 && !completed; ++i) {
+    ledger.allocation_failure_position = i;
+    const auto status = objc3_generic_map_merge(x, y, &merged);
+    ledger.allocation_failure_position = -1;
+    completed = status == ok;
+    if (!completed) assert(status == OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY && !merged);
+    assert(ledger.Live().size() == 12);
+  }
+  assert(completed && ledger.copies == 12);
+  int changed = 0;
+  assert(objc3_generic_map_insert(x, &left[1], &left[0], &changed) == ok && !changed);
+  assert(ledger.copies == 13);
+  assert(objc3_generic_map_remove(y, &right[0], &changed) == ok && changed);
+  assert(ledger.copies == 13);
+  assert(objc3_generic_map_release(x) == ok && objc3_generic_map_release(y) == ok);
+  assert(ledger.Live().size() == 8);
+  objc3_generic_associative_iterator_t iterator = nullptr;
+  assert(objc3_generic_map_iterator(merged, &iterator) == ok);
+  const std::array<int, 4> values = {2, 1, 3, 1};
+  for (unsigned i = 0; i < values.size(); ++i) {
+    Payload key{}, value{};
+    int has = 0;
+    assert(objc3_generic_associative_iterator_next(iterator, &has, &key, &value) == ok && has);
+    assert(key.value == expected[0][i] && value.value == values[i]);
+    Destroy(&key);
+    Destroy(&value);
+  }
+  assert(objc3_generic_associative_iterator_release(iterator) == ok);
+  assert(objc3_generic_map_release(merged) == ok);
   ledger.Balanced();
 }
 
@@ -805,6 +904,7 @@ int main() {
   Rollback();
   BulkCopiesAndOrder();
   AssociativeBatches();
+  AssociativeCombinations();
   AssociativeReplacementRollback();
   ZeroSizedAndBounds();
   AllocationSweeps();

@@ -39,6 +39,27 @@ typedef struct objc3_generic_set_descriptor {
 
 #define OBJC3_GENERIC_ASSOCIATIVE_DESCRIPTOR_VERSION 1u
 
+/* Independent results share immutable payloads. Both input descriptors must
+ * use the same layout and callbacks, including hash and equality. Preserve
+ * surviving left keys in order, then append right-only keys in order for
+ * union, symmetric difference and merge. Merge takes the right value on
+ * conflict. Neither input is modified. Release the result separately. */
+objc3_generic_collection_status objc3_generic_set_union(
+    objc3_generic_set_t left, objc3_generic_set_t right,
+    objc3_generic_set_t *out);
+objc3_generic_collection_status objc3_generic_set_intersection(
+    objc3_generic_set_t left, objc3_generic_set_t right,
+    objc3_generic_set_t *out);
+objc3_generic_collection_status objc3_generic_set_difference(
+    objc3_generic_set_t left, objc3_generic_set_t right,
+    objc3_generic_set_t *out);
+objc3_generic_collection_status objc3_generic_set_symmetric_difference(
+    objc3_generic_set_t left, objc3_generic_set_t right,
+    objc3_generic_set_t *out);
+objc3_generic_collection_status objc3_generic_map_merge(
+    objc3_generic_map_t left, objc3_generic_map_t right,
+    objc3_generic_map_t *out);
+
 objc3_generic_collection_status objc3_generic_map_create_empty(
     const objc3_generic_map_descriptor *descriptor,
     objc3_generic_map_t *out_map);

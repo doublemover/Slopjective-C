@@ -56,7 +56,9 @@ std::size_t Stride(const objc3_value_ops &ops) {
   return remainder == 0 ? size : size + alignment - remainder;
 }
 
-Status CopyPayload(Payload &destination, const void *source,
+using Owner = std::shared_ptr<const Payload>;
+
+Status CopyPayload(Owner &destination, const void *source,
                    const objc3_value_ops &ops) {
   if (!ops.copy_init) return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
   if (!source && ops.payload_size != 0)
@@ -64,6 +66,7 @@ Status CopyPayload(Payload &destination, const void *source,
   if (source &&
       !IsAligned(source, static_cast<std::size_t>(ops.payload_alignment)))
     return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  auto payload = std::make_shared<Payload>();
   void *empty_source = nullptr;
   if (!source) {
     empty_source = ::operator new(1, std::align_val_t(
@@ -73,9 +76,10 @@ Status CopyPayload(Payload &destination, const void *source,
     source = empty_source;
   }
   objc3_service_status result = OBJC3_SERVICE_INVALID_ARGUMENT;
-  try { result = destination.Copy(source, &ops); }
+  try { result = payload->Copy(source, &ops); }
   catch (const std::bad_alloc &) { result = OBJC3_SERVICE_OUT_OF_MEMORY; }
   catch (...) { result = OBJC3_SERVICE_INVALID_ARGUMENT; }
+  if (result == OBJC3_SERVICE_OK) destination = std::move(payload);
   if (empty_source) ::operator delete(empty_source, std::align_val_t(
       static_cast<std::size_t>(ops.payload_alignment)));
   return MapServiceStatus(result);
@@ -110,8 +114,8 @@ Status CopyOut(const objc3_value_ops &ops, const void *source, void *out) {
 }
 
 struct Entry final {
-  Payload key;
-  Payload value;
+  Owner key;
+  Owner value;
   std::uint64_t hash = 0;
 };
 struct Snapshot final { std::vector<Entry> entries; };
@@ -262,7 +266,7 @@ Status FindEntry(const AssociativeRecord &record,
   }
   for (std::size_t i = 0; i < snapshot->entries.size(); ++i) {
     int equal = 0;
-    Status status = KeysEqual(record, snapshot->entries[i].key.data(), query,
+    Status status = KeysEqual(record, snapshot->entries[i].key->data(), query,
                               equal);
     if (status != OBJC3_GENERIC_COLLECTION_OK) {
       if (empty) ::operator delete(empty, std::align_val_t(
@@ -282,17 +286,6 @@ Status FindEntry(const AssociativeRecord &record,
   if (empty) ::operator delete(empty, std::align_val_t(
       static_cast<std::size_t>(ops.payload_alignment)));
   return OBJC3_GENERIC_COLLECTION_OK;
-}
-
-Status CopyEntry(Entry &destination, const Entry &source,
-                 const AssociativeRecord &record, bool with_value,
-                 const void *replacement_value = nullptr, bool replace_value = false) {
-  Status status = CopyPayload(destination.key, source.key.data(), KeyOps(record));
-  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
-  destination.hash = source.hash;
-  if (record.is_set || !with_value) return OBJC3_GENERIC_COLLECTION_OK;
-  return CopyPayload(destination.value,
-      replace_value ? replacement_value : source.value.data(), ValueOps(record));
 }
 
 Status Commit(AssociativeRecord &record, std::uint64_t expected,
@@ -342,15 +335,13 @@ Status Insert(AssociativeRecord &record, const void *key, const void *value,
     return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
   auto candidate = std::make_shared<Snapshot>();
   candidate->entries.reserve(before->entries.size() + (found ? 0 : 1));
-  for (std::size_t i = 0; i < before->entries.size(); ++i) {
-    Entry entry;
-    const bool replace_value = found && i == found_index && !record.is_set;
-    status = CopyEntry(entry, before->entries[i], record, true,
-                       replace_value ? value : nullptr, replace_value);
+  candidate->entries.assign(before->entries.begin(), before->entries.end());
+  if (found) {
+    // The key owner and insertion position survive a replacement. Null is a
+    // valid input for a zero-sized value and still requests a fresh copy.
+    status = CopyPayload(candidate->entries[found_index].value, value, ValueOps(record));
     if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
-    candidate->entries.push_back(std::move(entry));
-  }
-  if (!found) {
+  } else {
     Entry entry;
     status = CopyPayload(entry.key, key, KeyOps(record));
     if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
@@ -379,18 +370,10 @@ Status Remove(AssociativeRecord &record, const void *key, int *out_removed) {
   bool found = false;
   status = FindEntry(record, before, key, hash, found_index, found);
   if (status != OBJC3_GENERIC_COLLECTION_OK || !found) return status;
-  if (before->entries.size() > 1 &&
-      (!KeyOps(record).copy_init || (!record.is_set && !ValueOps(record).copy_init)))
-    return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
   auto candidate = std::make_shared<Snapshot>();
   candidate->entries.reserve(before->entries.size() - 1);
-  for (std::size_t i = 0; i < before->entries.size(); ++i) {
-    if (i == found_index) continue;
-    Entry entry;
-    status = CopyEntry(entry, before->entries[i], record, true);
-    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
-    candidate->entries.push_back(std::move(entry));
-  }
+  for (std::size_t i = 0; i < before->entries.size(); ++i)
+    if (i != found_index) candidate->entries.push_back(before->entries[i]);
   status = Commit(record, generation, std::move(candidate));
   if (status == OBJC3_GENERIC_COLLECTION_OK && out_removed) *out_removed = 1;
   return status;
@@ -446,7 +429,7 @@ Status BuildUnpublished(AssociativeRecord &record, const void *keys,
     if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
     if (found) {
       if (record.is_set) continue;
-      Payload replacement;
+      Owner replacement;
       status = CopyPayload(replacement, value, ValueOps(record));
       if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
       snapshot->entries[position].value = std::move(replacement);
@@ -500,6 +483,104 @@ Status ForkRecord(Handle source, std::uint32_t kind, Handle *out) try {
 } catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
   catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
 
+enum class Combination { Union, Intersection, Difference, SymmetricDifference, Merge };
+
+bool SameOperations(const objc3_value_ops &a, const objc3_value_ops &b) {
+  return a.version == b.version && a.payload_size == b.payload_size &&
+         a.payload_alignment == b.payload_alignment && a.copy_init == b.copy_init &&
+         a.move_init == b.move_init && a.destroy == b.destroy;
+}
+
+Status CombineRecords(AssociativeRecord &left, AssociativeRecord &right,
+                      Combination op, void **out) {
+  if (!SameOperations(KeyOps(left), KeyOps(right)) ||
+      HashFn(left) != HashFn(right) || EqualFn(left) != EqualFn(right) ||
+      (!left.is_set && !SameOperations(ValueOps(left), ValueOps(right))))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  if (!KeyOps(left).copy_init || (!left.is_set && !ValueOps(left).copy_init))
+    return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
+
+  // Pin both versions at the same instant. Equality callbacks can edit or
+  // release either handle, so all descriptor calls happen after unlocking.
+  std::shared_ptr<Snapshot> a, b;
+  if (&left == &right) {
+    std::lock_guard lock(left.mutex);
+    a = b = left.snapshot;
+  } else {
+    std::scoped_lock lock(left.mutex, right.mutex);
+    a = left.snapshot;
+    b = right.snapshot;
+  }
+
+  auto result = std::make_unique<AssociativeRecord>();
+  CopyDescriptor(*result, left);
+  if (a == b) {
+    result->snapshot = op == Combination::Difference || op == Combination::SymmetricDifference
+        ? std::make_shared<Snapshot>() : a;
+    return StoreRecord(std::move(result), left.kind, out);
+  }
+
+  // Preserve the first key owner and slot. A merge selects the right value
+  // for a match. Compare across hashes too to diagnose incoherent equality.
+  const auto missing = b->entries.size();
+  std::vector<std::size_t> match(a->entries.size(), missing);
+  std::vector<bool> consumed(b->entries.size());
+  std::size_t common = 0;
+  for (std::size_t i = 0; i < a->entries.size(); ++i) {
+    const auto &entry = a->entries[i];
+    bool found = false;
+    Status status = FindEntry(left, b, entry.key->data(), entry.hash, match[i], found);
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+    if (found) {
+      if (consumed[match[i]]) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+      consumed[match[i]] = true;
+      ++common;
+    }
+  }
+
+  const bool keep_shared = op == Combination::Intersection ||
+                           op == Combination::Union || op == Combination::Merge;
+  const bool keep_left = op != Combination::Intersection;
+  const bool keep_right = op != Combination::Intersection && op != Combination::Difference;
+  const auto count = (keep_shared ? common : 0) +
+                     (keep_left ? a->entries.size() - common : 0) +
+                     (keep_right ? b->entries.size() - common : 0);
+  if (count > kMaxEntries) return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
+  result->snapshot = std::make_shared<Snapshot>();
+  auto &entries = result->snapshot->entries;
+  entries.reserve(count);
+  for (std::size_t i = 0; i < match.size(); ++i) {
+    const bool shared = match[i] != missing;
+    if (!(shared ? keep_shared : keep_left)) continue;
+    entries.push_back(a->entries[i]);
+    if (shared && op == Combination::Merge)
+      entries.back().value = b->entries[match[i]].value;
+  }
+  if (keep_right) {
+    for (std::size_t i = 0; i < consumed.size(); ++i)
+      if (!consumed[i]) entries.push_back(b->entries[i]);
+  }
+  return StoreRecord(std::move(result), left.kind, out);
+}
+
+template <typename Handle>
+Status Combine(Handle left, Handle right, std::uint32_t kind,
+               Combination op, Handle *out) try {
+  if (!IsAligned(out, alignof(Handle)))
+    return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  *out = nullptr;
+  void *handle = nullptr;
+  Status status = OBJC3_GENERIC_COLLECTION_STALE_HANDLE;
+  if (!AssociativeStorage().With(left, kind, [&](AssociativeRecord &a) {
+        if (!AssociativeStorage().With(right, kind, [&](AssociativeRecord &b) {
+              status = CombineRecords(a, b, op, &handle);
+            })) status = Inspect(kind, right);
+      })) return Inspect(kind, left);
+  if (status == OBJC3_GENERIC_COLLECTION_OK) *out = static_cast<Handle>(handle);
+  return status;
+} catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
+  catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
+
 bool ValidSpan(const objc3_value_ops &ops, const void *data, std::size_t count) {
   const auto stride = Stride(ops);
   return stride && count <= std::numeric_limits<std::size_t>::max() / stride &&
@@ -539,7 +620,7 @@ Status EditBatch(AssociativeRecord &record, const void *keys, const void *values
     if (!removed) return OBJC3_GENERIC_COLLECTION_OK;
   }
 
-  // Copy surviving owners once for the entire batch. A callback can reenter
+  // Share unchanged payloads across versions. A callback can reenter
   // the source, so Commit checks the generation captured before any callback.
   AssociativeRecord candidate;
   CopyDescriptor(candidate, record);
@@ -548,10 +629,7 @@ Status EditBatch(AssociativeRecord &record, const void *keys, const void *values
   entries.reserve(remove ? size - removed : std::min<std::size_t>(kMaxEntries, size + count));
   for (std::size_t i = 0; i < size; ++i) {
     if (remove && excluded[i]) continue;
-    Entry entry;
-    status = CopyEntry(entry, before->entries[i], record, true);
-    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
-    entries.push_back(std::move(entry));
+    entries.push_back(before->entries[i]);
   }
   if (!remove) {
     status = BuildUnpublished(candidate, keys, values, count, stride,
@@ -649,12 +727,12 @@ Status IteratorNext(AssocIterator &iterator, int *out_has, void *out_key,
         if (!is_set) value_ops = ValueOps(record);
       });
   if (!owner_found) return Inspect(iterator.owner_kind, iterator.owner);
-  result = CopyOut(key_ops, snapshot->entries[position].key.data(), out_key);
+  result = CopyOut(key_ops, snapshot->entries[position].key->data(), out_key);
   if (result != OBJC3_GENERIC_COLLECTION_OK) return result;
   bool key_owned_by_caller = out_key != nullptr;
   bool value_owned_by_caller = false;
   if (!is_set) {
-    result = CopyOut(value_ops, snapshot->entries[position].value.data(), out_value);
+    result = CopyOut(value_ops, snapshot->entries[position].value->data(), out_value);
     if (result != OBJC3_GENERIC_COLLECTION_OK) {
       if (key_owned_by_caller) { try { key_ops.destroy(out_key); } catch (...) {} }
       return result;
@@ -726,6 +804,36 @@ extern "C" std::size_t objc3_test_associative_live_count() {
   return AssociativeStorage().LiveCount();
 }
 #endif
+
+extern "C" Status objc3_generic_set_union(
+    objc3_generic_set_t left, objc3_generic_set_t right,
+    objc3_generic_set_t *out) {
+  return Combine(left, right, kSetKind, Combination::Union, out);
+}
+
+extern "C" Status objc3_generic_set_intersection(
+    objc3_generic_set_t left, objc3_generic_set_t right,
+    objc3_generic_set_t *out) {
+  return Combine(left, right, kSetKind, Combination::Intersection, out);
+}
+
+extern "C" Status objc3_generic_set_difference(
+    objc3_generic_set_t left, objc3_generic_set_t right,
+    objc3_generic_set_t *out) {
+  return Combine(left, right, kSetKind, Combination::Difference, out);
+}
+
+extern "C" Status objc3_generic_set_symmetric_difference(
+    objc3_generic_set_t left, objc3_generic_set_t right,
+    objc3_generic_set_t *out) {
+  return Combine(left, right, kSetKind, Combination::SymmetricDifference, out);
+}
+
+extern "C" Status objc3_generic_map_merge(
+    objc3_generic_map_t left, objc3_generic_map_t right,
+    objc3_generic_map_t *out) {
+  return Combine(left, right, kMapKind, Combination::Merge, out);
+}
 
 extern "C" Status objc3_generic_map_create_empty(
     const objc3_generic_map_descriptor *descriptor,
@@ -836,7 +944,7 @@ extern "C" Status objc3_generic_map_lookup(objc3_generic_map_t map,
         result = FindEntry(record, snapshot, key, hash, index, present);
         if (result != OBJC3_GENERIC_COLLECTION_OK || !present) return;
         *out_has = 1;
-        result = CopyOut(ValueOps(record), snapshot->entries[index].value.data(),
+        result = CopyOut(ValueOps(record), snapshot->entries[index].value->data(),
                          out_value);
       });
   return found ? result : Inspect(kMapKind, map);
