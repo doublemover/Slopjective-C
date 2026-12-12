@@ -202,9 +202,52 @@ def stage_binary(config: dict, output: Path, saved: dict) -> dict:
             'dependencies': dependencies, 'elapsed_seconds': round(time.monotonic() - tick, 6)}
 
 
+def implementation_sources(config: dict, root: Path, primary: Path) -> list[Path]:
+    """Resolve additional translation units in link order, with the provider's actual mode."""
+    if 'implementation_sources' not in config:
+        if 'unit_imports' in config:
+            raise ValueError('unit_imports requires implementation_sources')
+        return []
+    names = config['implementation_sources']
+    if not isinstance(names, list) or not names:
+        raise ValueError('implementation_sources requires a nonempty array of relative source paths')
+    mode = {**config, 'language': config.get('provider_language', config['language']),
+            'ownership': config.get('provider_ownership', config['ownership'])}
+    seen = {primary}
+    sources = []
+    for name in names:
+        source = within(root, name, 'implementation source')
+        if source in seen:
+            raise ValueError('duplicate translation unit: ' + str(name))
+        validate_mode(mode, source)
+        seen.add(source)
+        sources.append(source)
+    overrides = config.get('unit_imports', {})
+    allowed = {path.relative_to(root).as_posix() for path in sources}
+    if 'provider_ownership' not in config:
+        allowed.add(primary.relative_to(root).as_posix())
+    if not isinstance(overrides, dict) or overrides.keys() - allowed:
+        raise ValueError('unit_imports requires declared implementation or application paths')
+    available = {edge['name'] for edge in config['dependencies']}
+    for path, imports in overrides.items():
+        if (not isinstance(imports, list) or any(not isinstance(name, str) for name in imports)
+                or len(set(imports)) != len(imports) or set(imports) - available):
+            raise ValueError('unit_imports requires unique direct dependencies: ' + path)
+    return sources
+
+
+def unit_dependencies(config: dict, root: Path, source: Path) -> list[dict]:
+    selected = config.get('unit_imports', {}).get(source.relative_to(root).as_posix())
+    return [edge for edge in config['dependencies'] if selected is None or edge['name'] in selected]
+
+
+def unit_name(owner: str, config: dict, source: Path) -> str:
+    return '@unit:' + owner + ':' + source.relative_to(config['root']).as_posix()
+
+
 def source_package(path: Path) -> tuple[dict, str]:
     config, manifest_hash = _read_manifest(path)
-    optional = {'metaprogramming', 'provider_language'} & config.keys() if isinstance(config, dict) else set()
+    optional = {'metaprogramming', 'provider_language', 'implementation_sources', 'unit_imports'} & config.keys() if isinstance(config, dict) else set()
     fields(config, {'schema', 'name', 'package', 'source', 'ownership', 'provider_ownership', 'exports', 'language', 'standard', 'dependencies'} | optional, str(path))
     config['exports'] = validate_exports(config['exports'])
     module = config['name']
@@ -224,7 +267,8 @@ def source_package(path: Path) -> tuple[dict, str]:
     config['dependencies'] = locks(config['dependencies'], module)
     validate_provider(config)
     metaprogramming_inputs(config, directory)
-    return {**config, 'root': directory, 'input': source, 'manifest': path}, manifest_hash
+    return {**config, 'root': directory, 'input': source, 'manifest': path,
+            'units': implementation_sources(config, directory, source)}, manifest_hash
 
 
 def workspace_installs(root: Path, entries: list, manifests: dict) -> tuple[list, dict]:
@@ -259,7 +303,7 @@ def workspace_installs(root: Path, entries: list, manifests: dict) -> tuple[list
 
 
 def application_config(root: Path, app: dict, source_roots: list[Path], label: str) -> dict:
-    optional = {'metaprogramming'} if isinstance(app, dict) and 'metaprogramming' in app else set()
+    optional = {'metaprogramming', 'implementation_sources', 'unit_imports'} & app.keys() if isinstance(app, dict) else set()
     fields(app, {'root', 'source', 'ownership', 'language', 'standard', 'dependencies'} | optional, label)
     app_root = within(root, app['root'], 'application root', directory=True)
     if any(app_root.is_relative_to(other) or other.is_relative_to(app_root) for other in source_roots):
@@ -269,6 +313,7 @@ def application_config(root: Path, app: dict, source_roots: list[Path], label: s
            'dependencies': locks(app['dependencies'], label)}
     validate_mode(app, app['input'])
     metaprogramming_inputs(app, app_root)
+    app['units'] = implementation_sources(app, app_root, app['input'])
     return app
 
 
@@ -379,6 +424,8 @@ def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
             orders[key] = list(ordered)
             union.update(dict.fromkeys(ordered))
     declared_nodes = set(packages) | set(applications)
+    for owner, config in {**packages, **applications}.items():
+        declared_nodes.update(unit_name(owner, config, source) for source in config.get('units', []))
     if libraries:
         ordered.clear()
         visited.clear()
@@ -453,6 +500,12 @@ def _workspace_plan(graph: dict) -> dict:
     configs, order = graph['packages'], graph['order']
     selected = {name: configs[name] for name in order}
     scheduled = {**selected, **graph['applications']}
+    for owner, config in list(scheduled.items()):
+        for source in config.get('units', []):
+            scheduled[unit_name(owner, config, source)] = {
+                **config, 'dependencies': unit_dependencies(config, config['root'], source)}
+        if config.get('units'):
+            scheduled[owner] = {**config, 'dependencies': unit_dependencies(config, config['root'], config['input'])}
     schedule = TopologicalSorter(dependency_graph(scheduled))
     schedule.prepare()
     stages = []
@@ -483,6 +536,10 @@ def _workspace_plan(graph: dict) -> dict:
     for key, config in graph['applications'].items():
         description = {field: config[field] for field in keys}
         description['source'] = config['input'].relative_to(root).as_posix()
+        if 'unit_imports' in config:
+            description['unit_imports'] = config['unit_imports']
+        if config.get('units'):
+            description['implementation_sources'] = [path.relative_to(root).as_posix() for path in config['units']]
         description['visible_imports'] = visible_imports(description['dependencies'])
         if key != APP:
             description['link_order'] = graph['link_orders'][key]
@@ -499,6 +556,10 @@ def _workspace_plan(graph: dict) -> dict:
             packages[name]['interface'] = config['input'].relative_to(root).as_posix()
         else:
             packages[name]['source'] = config['input'].relative_to(root).as_posix()
+        if 'unit_imports' in config:
+            packages[name]['unit_imports'] = config['unit_imports']
+        if config.get('units'):
+            packages[name]['implementation_sources'] = [path.relative_to(root).as_posix() for path in config['units']]
         packages[name]['visible_imports'] = visible_imports(config['dependencies'])
         packages[name]['reexports'] = reexports[name]
     plan = {'schema': 'objc3c.source-workspace-plan.v1', 'status': 'PASS',
@@ -535,6 +596,25 @@ def _build_nodes(configs, compile_node, jobs):
                 schedule.done(name)
             ready.extend(schedule.get_ready())
     return {name: results[name] for name in configs}
+
+
+def combine_objects(sdk: Path, directory: Path, objects: list[Path], env: dict, saved: dict) -> dict:
+    """Keep one relocatable object per module without exposing private units as new imports."""
+    target = directory / 'module.o'
+    command = [str(sdk / 'bin/ld.lld'), '-r', '--threads=1', *map(str, objects)]
+    inputs = hashes(objects)
+    if (saved.get('argv') == command and saved.get('inputs') == inputs and
+            target.is_file() and digest(target) == saved.get('sha256')):
+        return {**saved, 'reused': True}
+    with tempfile.TemporaryDirectory(dir=directory) as scratch:
+        candidate = Path(scratch) / 'module.o'
+        with (directory / 'combine.log').open('w') as stream:
+            subprocess.run([*command, '-o', str(candidate)], env=env, stdout=stream,
+                           stderr=subprocess.STDOUT, check=True)
+        if hashes(objects) != inputs:
+            raise ValueError('translation units changed during relocatable link')
+        candidate.replace(target)
+    return {'argv': command, 'inputs': inputs, 'sha256': digest(target), 'reused': False}
 
 
 def link_applications(sdk: Path, output: Path, directories: dict, orders: dict, target: str,
@@ -610,7 +690,7 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
                 raise ValueError('installed provider requires the exact producing SDK seal and target: ' + name)
             if config['optimization'] != optimization:
                 raise ValueError('installed provider optimization differs from the workspace: ' + name)
-    inputs = {name: source_inputs(config['root']) for name, config in configs.items()
+    snapshots = {name: source_inputs(config['root']) for name, config in configs.items()
               if 'binary_sha256' not in config}
     recipe = hashes([Path(__file__), Path(__file__).with_name('sdk_example.py')])
     directories = {name: output / 'modules' / name for name in graph['order']}
@@ -624,11 +704,37 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
         directories[key].mkdir(parents=True, exist_ok=True)
         (directories[key] / 'execution.log').unlink(missing_ok=True)
 
+    inputs = dict(snapshots)
+    groups = {}
+    for owner, config in list(configs.items()):
+        if not config.get('units'):
+            continue
+        sources = [config['input'], *config['units']]
+        groups[owner] = [owner]
+        # Track each implementation independently. A sibling included as a header
+        # still participates through the native depfile and preprocessing replay.
+        siblings = set(map(str, sources))
+        common = {name: sha for name, sha in snapshots[owner].items() if name not in siblings}
+        for source in sources:
+            name = owner if source == config['input'] else unit_name(owner, config, source)
+            inputs[name] = {**common, str(source): snapshots[owner][str(source)]}
+            direct = unit_dependencies(config, config['root'], source)
+            if name == owner:
+                configs[owner] = {**config, 'dependencies': direct}
+                continue
+            groups[owner].append(name)
+            configs[name] = {**config, 'input': source, 'units': [], 'unit_owner': owner, 'dependencies': direct,
+                             'language': config.get('provider_language', config['language']),
+                             'ownership': config.get('provider_ownership', config['ownership'])}
+            directories[name] = directories[owner] / 'units' / hashlib.sha256(name.encode()).hexdigest()
+            directories[name].mkdir(parents=True, exist_ok=True)
+
     def compile_node(name, config, imported_identities):
         if 'binary_sha256' in config:
             return stage_binary(config, output, previous.get(name, {})), config['module'], None
         directory = directories[name]
-        obj, depfile = directory / 'module.o', directory / 'module.d'
+        obj = directory / ('primary.o' if name in groups else 'module.o')
+        depfile = directory / 'module.d'
         command = [str(sdk / 'bin/objc3c'), str(config['input']),
                    '--target', target, '--emit-object', str(obj)]
         provider_language = config.get('provider_language', config['language'])
@@ -649,10 +755,14 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
                 command += ['--meta-package', str(manifest)]
             command += ['--meta-lock', str(meta_inputs[-1])]
         products = [obj, depfile]
+        owner = config.get('unit_owner', name)
+        if owner in packages:
+            command += ['--module', owner, '--package', config['package'], '--module-owned-names',
+                        '--module-source-root', str(config['root'])]
         if name in packages:
             interface = paths[name]
             sidecar = interface.with_suffix('.objc3i.json')
-            command += ['--emit-interface', str(interface), '--module', name, '--package', config['package'], '--module-owned-names', '--module-source-root', str(config['root'])]
+            command += ['--emit-interface', str(interface)]
             products += [interface, sidecar]
         direct = config['dependencies']
         # Every transitive artifact is physically available, while only direct
@@ -697,6 +807,8 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
         tick = time.monotonic()
         if reusable(saved, key):
             node = {**saved, 'reused': True}
+            for field in ('primary_reused', 'combined', 'translation_units'):
+                node.pop(field, None)
         else:
             log = directory / 'compile.log'
             outcome = directory / 'compile-result.json'
@@ -730,6 +842,18 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
     built = _build_nodes(configs, compile_node, jobs)
     nodes = {name: row[0] for name, row in built.items()}
     identities = {name: built[name][1] for name in graph['order']}
+    def combine(owner):
+        objects = [directories[owner] / 'primary.o', *[directories[name] / 'module.o' for name in groups[owner][1:]]]
+        saved = previous.get(owner, {}).get('combined', {})
+        combined = combine_objects(sdk, directories[owner], objects, env, saved)
+        nodes[owner]['primary_reused'] = nodes[owner]['reused']
+        nodes[owner]['combined'] = combined
+        nodes[owner]['translation_units'] = groups[owner]
+        nodes[owner]['reused'] = all(nodes[name]['reused'] for name in groups[owner]) and combined['reused']
+
+    if groups:
+        with ThreadPoolExecutor(max_workers=min(jobs, len(groups))) as workers:
+            list(workers.map(combine, groups))
     products = link_applications(sdk, output, directories, graph['link_orders'], target, env, jobs, execute)
     executable = products.get(APP, {}).get('executable')
     if hashes(graph['manifests']) != {str(path): sha for path, sha in graph['manifests'].items()}:
@@ -741,7 +865,9 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
                 raise ValueError('installed provider changed during compilation: ' + name)
             continue
         flags, modules, interfaces = lookup
-        if (source_inputs(config['root']) != inputs[name] or not reusable(node, node['key'])
+        if name in groups and digest(directories[name] / 'module.o') != node['combined']['sha256']:
+            raise ValueError('combined module changed during build: ' + name)
+        if ((name in snapshots and source_inputs(config['root']) != snapshots[name]) or not reusable(node, node['key'])
                 or discover_lookup(sdk, config, flags, target, output, directories[name], env, modules, interfaces)
                 != node['header_lookup']):
             raise ValueError(f'package inputs or products changed during compilation: {name}')

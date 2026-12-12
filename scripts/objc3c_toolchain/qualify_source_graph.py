@@ -406,11 +406,17 @@ def qualify_applications(sdk: Path, output: Path) -> dict:
             applications[side] = {**original, 'root': directory.name, 'source': 'main.m',
                                   'dependencies': [{'name': name, 'package': side.lower() + '-v1',
                                                     'visibility': 'private'}]}
+        right = sources / 'client-Right'
+        (right / 'main.m').write_text('int check(void); int main(void) { return check(); }\n')
+        changed = right / 'check.m'
+        changed.write_text('@import fixture.Right;\nint check(void) { return @fixture.Right.right() != 42; }\n')
+        applications['Right'].update(implementation_sources=['check.m'], unit_imports={'main.m': []})
+        implementation = '@unit:@application.Right:check.m'
         data['applications'] = applications
         write_json(workspace, data)
         build = root / 'build'
         cold = build_graph(sdk, workspace, build, jobs=2)
-        expected = {'fixture.Leaf', 'fixture.Left', 'fixture.Right', '@application.Left', '@application.Right'}
+        expected = {'fixture.Leaf', 'fixture.Left', 'fixture.Right', '@application.Left', '@application.Right', implementation}
         if set(cold['nodes']) != expected or set(cold['applications']) != set(applications):
             raise ValueError('named products did not share exactly one leaf provider')
         for side, product in cold['applications'].items():
@@ -418,16 +424,17 @@ def qualify_applications(sdk: Path, output: Path) -> dict:
                     not Path(product['execution_log']).is_file()):
                 raise ValueError('application link or execution inventory differs: ' + side)
         selected = build_graph(sdk, workspace, build, jobs=2, products=('Right',), execute=False)
-        if (set(selected['nodes']) != {'fixture.Leaf', 'fixture.Right', '@application.Right'} or
+        if (set(selected['nodes']) != {'fixture.Leaf', 'fixture.Right', '@application.Right', implementation} or
                 not all(node['reused'] for node in selected['nodes'].values()) or
                 selected['applications']['Right']['executed'] or
                 (build / 'applications/Right/execution.log').exists()):
             raise ValueError('selected build ran a product or lost warm compilation reuse')
-        changed = sources / 'client-Right/main.m'
-        changed.write_text(changed.read_text() + '\n// Local source edit.\n')
+        changed.write_text(changed.read_text().replace('return @fixture.Right.right() != 42;',
+                                                       'volatile int value = @fixture.Right.right(); return value != 42;'))
         warm = build_graph(sdk, workspace, build, jobs=2)
-        rebuilt = sorted(name for name, node in warm['nodes'].items() if not node['reused'])
-        if rebuilt != ['@application.Right']:
+        rebuilt = sorted(name for name, node in warm['nodes'].items()
+                         if not node.get('primary_reused', node['reused']))
+        if rebuilt != [implementation] or warm['nodes']['@application.Right']['combined']['reused']:
             raise ValueError('a local application edit invalidated sibling products or providers')
         for phase, report in [('cold', cold), ('selected', selected), ('edited', warm)]:
             write_json(output / (phase + '.json'), report)

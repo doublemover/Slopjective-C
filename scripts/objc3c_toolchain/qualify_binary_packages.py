@@ -133,6 +133,30 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
         if old != new:
             old.rename(new)
         app.update(language=language, standard=standard, ownership=ownership, source=new.name)
+        if optimization == 'O0':
+            # Two private translation units with the same basename exercise module
+            # ownership, independent output directories and relocatable publication.
+            leaf = sources / 'leaf'
+            leaf_manifest = leaf / 'package.json'
+            leaf_config = json.loads(leaf_manifest.read_bytes())
+            unit = 'support' + suffix
+            leaf_config['implementation_sources'] = [unit, 'nested/' + unit]
+            packages.write_json(leaf_manifest, leaf_config)
+            primary = leaf / leaf_config['source']
+            body = primary.read_text()
+            if 'int leaf(void) { return 40; }' not in body:
+                raise ValueError('installed leaf no longer contains the expected implementation')
+            primary.write_text(body.replace('int leaf(void) { return 40; }',
+                'int leaf(void) { extern int private_answer(void); return private_answer(); }'))
+            (leaf / unit).write_text('int private_answer(void) { extern int base(void); return base() + 1; }\n')
+            (leaf / 'nested').mkdir()
+            (leaf / 'nested' / unit).write_text('int base(void) { return 39; }\n')
+            app['implementation_sources'] = [unit]
+            new.write_text(new.read_text().replace('int main(void) {',
+                'int check_answer(void);\nint main(void) { if (check_answer()) return 15;'))
+            (new.parent / unit).write_text(
+                '#ifdef __OBJC__\n@import fixture.Top;\nint check_answer(void) { return @fixture.Top.answer() != 42; }\n'
+                '#else\nint check_answer(void) { return answer() != 42; }\n#endif\n')
         workspace.write_text(json.dumps(config))
         built = root / 'built'
         build_graph(sdk, workspace, built, optimization)
@@ -163,14 +187,18 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
         client = root / 'client'
         client.mkdir()
         shutil.copyfile(new, client / new.name)
+        for unit in app.get('implementation_sources', []):
+            shutil.copyfile(new.parent / unit, client / unit)
         application = client / 'application.json'
-        application.write_text(json.dumps({'schema': packages.CONSUMER, **{key: app[key] for key in ('source', *packages.MODE, 'dependencies')}}))
+        application.write_text(json.dumps({'schema': packages.CONSUMER, **{key: value for key, value in app.items() if key != 'root'}}))
         shutil.rmtree(sources)
         shutil.rmtree(built)
         shutil.rmtree(root / 'publication')
         archive.unlink()
         report = packages.consume(sdk, package, published['content_sha256'], application, root / 'consumer')
-        if report['provider_compilations'] or len(report['commands']) != 2 or len(report['modules']) != 4:
+        expected_units = 2 if optimization == 'O0' else 1
+        if (report['provider_compilations'] or report['consumer_compilations'] != expected_units or
+                len(report['commands']) != expected_units + 1 or len(report['modules']) != 4):
             raise ValueError('binary consumer rebuilt a provider or lost its dependency closure')
         packages.write_json(output / (label + '-consumer.json'), report)
         negatives = []
@@ -242,6 +270,7 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
                   'content_sha256': published['content_sha256'], 'sdk_seal': report['sdk_seal'],
                   'archive_sha256': exported['archive_sha256'], 'archive_inspection_reproduced': True,
                   'modules': report['modules'], 'provider_compilations': 0, 'relocated': True,
+                  'consumer_compilations': report['consumer_compilations'],
                   'producer_sources_removed': True, 'failed_consumer_record_removed': True,
                   'rejected_object_preserved': True, 'rejections': negatives}
         if publication is not None:

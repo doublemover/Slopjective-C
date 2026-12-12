@@ -111,7 +111,7 @@ flowchart TD
 
 The development builder after Preview 3 can share modules across executables.
 The [Parcel Quotes workspace](../../showcase/parcel-quotes/workspace.json)
-builds a sample client and a smoke test against one Objective-C++ library.
+builds a sample client, a smoke test and a rate audit against one Objective-C++ library.
 From the repository root with the SDK activated, run the following commands.
 
 ```sh
@@ -146,6 +146,53 @@ When you switch products, the last successful report retains inactive
 compilation records. The builder rechecks those records when you select
 the product again. Inactive modules do not enter the current installation
 inventory or the published package.
+
+## Split a library or application across source files
+
+Use `implementation_sources` for additional translation units. Keep exported
+declarations in the primary package source or in headers it includes. Only
+that source emits the public semantic interface. For example, this library
+builds three Objective-C++ files and exposes one public function.
+
+```json
+{
+  "schema": "objc3c.source-package.v4",
+  "name": "Shipping.Rates",
+  "package": "shipping-rates-v1",
+  "source": "rates.mm",
+  "implementation_sources": ["domestic/cost.mm", "international/cost.mm"],
+  "language": "objective-c++",
+  "standard": "c++20",
+  "ownership": "arc",
+  "provider_ownership": "arc",
+  "dependencies": [],
+  "exports": ["quote"]
+}
+```
+
+All source files use the provider's language, standard and ownership mode.
+Paths are relative to the package or application root. Each file must resolve
+to a distinct source inside that root. Repeated basenames in different
+directories have separate output paths. Private functions in library files
+use the same module identity as the primary file. Put shared declarations
+in headers inside the source root.
+
+Each translation unit inherits the direct dependency list. Use `unit_imports`
+to narrow it for a particular file. For example, the
+[rate audit](../../showcase/parcel-quotes/audit/application.json) declares
+`"unit_imports": {"main.mm": []}`. The entry point uses a local header and
+`policy.mm` imports the quotes module. Keys are normalized relative paths.
+Values must name distinct direct dependencies. An override can restrict any
+application file or library implementation file. The library's primary source
+keeps its complete public interface contract.
+
+The builder schedules files within the existing worker budget and tracks
+header lookups and dependencies per file. A private edit recompiles the
+affected file and recombines the module with the SDK's relocatable linker.
+The resulting package still contains one object, one interface and one
+sidecar per module. The build report lists `translation_units`, the primary
+compilation's `primary_reused` flag and the `combined` object's digest and
+reuse status. An unchanged public interface permits reuse by importers.
 
 ## Reuse and retained records
 

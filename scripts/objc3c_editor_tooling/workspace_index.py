@@ -156,6 +156,21 @@ def stdlib_package_entries() -> list[dict[str, Any]]:
     return entries
 
 
+def implementation_files(config: dict) -> dict:
+    if not config.get("units"):
+        return {}
+    files = []
+    for source in [config["input"], *config["units"]]:
+        name = source.relative_to(config["root"]).as_posix()
+        imports = config.get("unit_imports", {}).get(name)
+        files.append({
+            "source_path": source.relative_to(ROOT).as_posix(),
+            "imports": [edge["name"] for edge in config["dependencies"]
+                        if imports is None or edge["name"] in imports],
+        })
+    return {"translation_units": files}
+
+
 def showcase_workspace_entries() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     portfolio = load_json(SHOWCASE_PORTFOLIO)
     portfolio_path = SHOWCASE_PORTFOLIO.relative_to(ROOT).as_posix()
@@ -214,6 +229,7 @@ def showcase_workspace_entries() -> tuple[list[dict[str, Any]], list[dict[str, A
                 source_path=application_source,
                 definition=package_location(application_source, module_name),
                 source_authority=manifest_path,
+                **implementation_files(application),
                 **{key: application[key] for key in mode_keys},
             )
         providers = {name: f"workspace:{example_id}:{name}" for name in sorted(graph["packages"])}
@@ -232,6 +248,7 @@ def showcase_workspace_entries() -> tuple[list[dict[str, Any]], list[dict[str, A
                     "source_authority": manifest_path,
                     "workspace_manifest": manifest_path,
                     "definition": package_location(location, name),
+                    **implementation_files(config),
                     **{field: config[field] for field in mode_keys},
                 })
                 edges.append({
@@ -258,6 +275,7 @@ def showcase_workspace_entries() -> tuple[list[dict[str, Any]], list[dict[str, A
                 **({"selected_by_library": name in selected} if graph["libraries"] else {}),
                 "source_authority": provider_manifest,
                 "definition": package_location(location, name),
+                **implementation_files(provider),
                 **{key: provider[key] for key in mode_keys},
             })
             consumers.append((provider_id, provider))

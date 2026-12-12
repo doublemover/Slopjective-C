@@ -416,6 +416,10 @@ def test_workspace_index_records_independent_parcel_products(tmp_path, monkeypat
     packages, edges, checks = editor_index.showcase_workspace_entries()
     assert checks['ok']
     apps = {item['package_id']: item for item in packages if item['package_kind'] == 'workspace-application'}
-    assert set(apps) == {'application:parcel:Smoke', 'application:parcel:Quotes'}
+    assert set(apps) == {'application:parcel:Smoke', 'application:parcel:Quotes', 'application:parcel:Audit'}
+    assert apps['application:parcel:Audit']['translation_units'] == [
+        {'source_path': 'quotes/audit/main.mm', 'imports': []},
+        {'source_path': 'quotes/audit/policy.mm', 'imports': ['Parcel.Quotes']},
+    ]
     assert apps['application:parcel:Smoke']['source_path'] == 'quotes/producer/smoke/main.mm'
     assert {edge['from_package_id'] for edge in edges if edge['to_package_id'] == 'workspace:parcel:Parcel.Quotes'} == set(apps)

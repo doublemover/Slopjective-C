@@ -171,3 +171,16 @@ and `objc3c-package build`. It compiles and links the client, verifies the
 inputs and records the executable digest with `executed` set to false.
 The output directory contains `application.bin`. The builder clears the
 previous execution log so a link-only build cannot appear to have run.
+
+## Multi-file consumers
+
+Both `consume` and registry `build` accept [multi-file applications](linux_source_packages.md#split-a-library-or-application-across-source-files).
+Use `--jobs N` to compile up to N source files concurrently. Each file gets
+its own dependency record, object and command log. The linker receives the
+primary object first, then the implementation objects in manifest order and
+the verified provider objects. The report records `consumer_compilations`
+separately from `provider_compilations`.
+
+The O0 qualification cases exercise a three-file provider and a two-file client
+across the eight supported language, standard and ownership combinations. The
+client runs after the producer sources and original build tree have been removed.

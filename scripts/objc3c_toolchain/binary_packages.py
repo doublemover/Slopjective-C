@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, nullcontext
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import hashlib
 import json
@@ -20,11 +21,11 @@ import zlib
 
 if __package__:
     from .sdk_example import coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, dependencies, digest, environment, hashes, verify_installed_sdk, write_json
-    from .source_graph import NAME, fields, locks, source_inputs, validate_mode, validate_provider, validate_exports, within
+    from .source_graph import NAME, fields, implementation_sources, locks, source_inputs, unit_dependencies, validate_mode, validate_provider, validate_exports, within
 else:
     sys.dont_write_bytecode = True
     from sdk_example import coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, dependencies, digest, environment, hashes, verify_installed_sdk, write_json
-    from build import NAME, fields, locks, source_inputs, validate_mode, validate_provider, validate_exports, within
+    from build import NAME, fields, implementation_sources, locks, source_inputs, unit_dependencies, validate_mode, validate_provider, validate_exports, within
 
 SCHEMA = 'objc3c.binary-package.v3'
 CONSUMER = 'objc3c.binary-consumer.v3'
@@ -499,12 +500,15 @@ def stage_consumer_modules(staging: Path, order: list[str], rows: dict, owners: 
 def read_consumer(application: Path) -> tuple[dict, Path, list[dict]]:
     root = application.parent
     config = json.loads(application.read_bytes(), object_pairs_hook=unique_json_object)
-    fields(config, {'schema', 'source', *MODE, 'dependencies'}, 'binary consumer')
+    optional = {'implementation_sources', 'unit_imports'} & config.keys() if isinstance(config, dict) else set()
+    fields(config, {'schema', 'source', *MODE, 'dependencies'} | optional, 'binary consumer')
     if config['schema'] != CONSUMER:
         raise ValueError('unsupported binary consumer schema')
     source = within(root, config['source'], 'consumer source')
     validate_mode(config, source)
     direct = locks(config['dependencies'], 'consumer')
+    config['dependencies'] = direct
+    config['units'] = implementation_sources(config, root, source)
     return config, source, direct
 
 
@@ -544,7 +548,9 @@ def consumer_output(output: Path):
 
 def consume(sdk: Path, package: Path, expected: str, application: Path, output: Path,
             *, additional: tuple[tuple[Path, str], ...] = (),
-            registry_lock: RegistryBuild | None = None, execute: bool = True) -> dict:
+            registry_lock: RegistryBuild | None = None, execute: bool = True, jobs: int = 1) -> dict:
+    if type(jobs) is not int or jobs < 1:
+        raise ValueError('jobs must be a positive integer')
     sdk, application, output = sdk.resolve(strict=True), application.resolve(strict=True), output.resolve()
     verified = [(path.resolve(strict=True), signature, verify_package(path, signature))
                 for path, signature in ((package, expected), *additional)]
@@ -574,36 +580,51 @@ def consume(sdk: Path, package: Path, expected: str, application: Path, output: 
     session = nullcontext(registry_lock.report_path) if registry_lock else consumer_output(output)
     with session as report_path, tempfile.TemporaryDirectory(prefix='.consumer-inputs-', dir=output) as temporary:
         modules = stage_consumer_modules(Path(temporary), order, rows, owners)
-        obj, executable, depfile = output / 'application.o', output / 'application.bin', output / 'application.d'
-        command = [str(sdk / 'bin/objc3c'), str(source), '--target', target, '--emit-object', str(obj)]
-        if config['language'] != 'c++':
-            command += ['--objc3', '--runtime', 'gnustep-2.2', '--source-imports']
-        if config['language'] == 'objective-c++':
-            command.append('--objcxx')
-        if config['ownership'] == 'arc':
-            command.append('--arc')
-        for directory in modules.values():
-            command += ['--module-search-path', str(directory)]
-        for edge in direct:
-            row = rows[edge['name']]['module']
-            command += ['--import-module', edge['name'], row['semantic_fingerprint'], edge['package'],
-                        '--reexport-import' if edge['visibility'] == 'public' else '--private-import']
-            for group in edge.get('spi', []):
-                command += ['--import-spi', group]
-        command += ['--', '--no-default-config', '-std=' + config['standard'], *coroutine_compile_flags(config['language']),
-                    *native_module_compile_flags(config['language'], output), '-fblocks',
-                    '-' + optimization, '-isystem', str(sdk / 'include'),
-                    '-MD', '-MF', str(depfile), '-MT', 'dependencies']
+        executable = output / 'application.bin'
         env = environment(sdk)
         env.pop('LD_AUDIT', None)
-        commands = [command, [str(sdk / 'bin/clang++'), '--no-default-config', '--target=' + target,
-                    '-fuse-ld=lld', str(obj), *[str(directory / 'module.o') for directory in modules.values()],
-                    '-L' + str(sdk / 'lib'), *runtime_link_flags(sdk), '-Wl,-rpath,' + str(sdk / 'lib'), '-o', str(executable)]]
-        for index, argv in enumerate(commands):
+        commands, objects, depfiles = [], [], []
+        for index, unit in enumerate([source, *config['units']]):
+            stem = 'application' if index == 0 else f'application-{index}'
+            obj, depfile = output / (stem + '.o'), output / (stem + '.d')
+            imports = unit_dependencies(config, root, unit)
+            command = [str(sdk / 'bin/objc3c'), str(unit), '--target', target, '--emit-object', str(obj)]
+            if config['language'] != 'c++':
+                command += ['--objc3', '--runtime', 'gnustep-2.2']
+                if imports:
+                    command.append('--source-imports')
+            if config['language'] == 'objective-c++':
+                command.append('--objcxx')
+            if config['ownership'] == 'arc':
+                command.append('--arc')
+            for name in closure(rows, [edge['name'] for edge in imports]):
+                command += ['--module-search-path', str(modules[name])]
+            for edge in imports:
+                row = rows[edge['name']]['module']
+                command += ['--import-module', edge['name'], row['semantic_fingerprint'], edge['package'],
+                            '--reexport-import' if edge['visibility'] == 'public' else '--private-import']
+                for group in edge.get('spi', []):
+                    command += ['--import-spi', group]
+            command += ['--', '--no-default-config', '-std=' + config['standard'], *coroutine_compile_flags(config['language']),
+                        *native_module_compile_flags(config['language'], output), '-fblocks',
+                        '-' + optimization, '-isystem', str(sdk / 'include'),
+                        '-MD', '-MF', str(depfile), '-MT', 'dependencies']
+            commands.append(command)
+            objects.append(obj)
+            depfiles.append(depfile)
+
+        def invoke(index):
             with (output / f'command-{index}.log').open('w') as stream:
-                subprocess.run(argv, cwd=output, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True)
-            if index == 0:
-                tracked = hashes(dependencies(depfile, output))
+                subprocess.run(commands[index], cwd=output, env=env, stdout=stream,
+                               stderr=subprocess.STDOUT, check=True)
+
+        with ThreadPoolExecutor(max_workers=min(jobs, len(commands))) as workers:
+            list(workers.map(invoke, range(len(commands))))
+        tracked = hashes(path for dep in depfiles for path in dependencies(dep, output))
+        commands.append([str(sdk / 'bin/clang++'), '--no-default-config', '--target=' + target,
+                         '-fuse-ld=lld', *map(str, objects), *[str(directory / 'module.o') for directory in modules.values()],
+                         '-L' + str(sdk / 'lib'), *runtime_link_flags(sdk), '-Wl,-rpath,' + str(sdk / 'lib'), '-o', str(executable)])
+        invoke(len(commands) - 1)
         executable_sha256 = digest(executable)
         if execute:
             run_env = dict(env)
@@ -624,7 +645,8 @@ def consume(sdk: Path, package: Path, expected: str, application: Path, output: 
                   'package_content_sha256s': sorted({signature for _, signature, _ in verified}),
                   'module_package_content_sha256': {name: owners[name][1] for name in order},
                   'sdk_seal': identity['seal_sha256'], 'modules': order, 'sources': sources, 'dependencies': tracked, 'commands': commands,
-                  'provider_compilations': 0, 'executable_sha256': executable_sha256, 'executed': execute}
+                  'provider_compilations': 0, 'consumer_compilations': len(objects),
+                  'executable_sha256': executable_sha256, 'executed': execute}
         if registry_lock is not None:
             if digest(registry_lock.lock_file) != resolution['lock_sha256']:
                 raise ValueError('registry lock changed during compilation')
@@ -676,6 +698,7 @@ def main(argv=None):
         command.add_argument('--offline', action='store_true', help='verify the cached index and package without network access')
     installation.add_argument('--store', type=Path, required=True)
     for command in (consumer, build):
+        command.add_argument('--jobs', type=int, default=1, help='maximum concurrent compilation workers')
         command.add_argument('--build-only', action='store_true', help='link without running the application')
     consumer.add_argument('--application', type=Path, required=True)
     consumer.add_argument('--output-dir', type=Path, required=True)
@@ -712,14 +735,14 @@ def main(argv=None):
                 result = package_registry.restore(sdk, args.lock_file, args.store, offline=args.offline)
             elif args.command == 'build':
                 result = package_registry.build(sdk, args.lock_file, args.store, args.application,
-                                                args.output_dir, offline=args.offline, execute=not args.build_only)
+                                                args.output_dir, offline=args.offline, execute=not args.build_only, jobs=args.jobs)
             elif args.command == 'fetch':
                 result = package_registry.fetch(sdk, args.index_url, args.index_sha256, args.content_sha256,
                                                 args.module, args.store, offline=args.offline)
             else:
                 additional = tuple((Path(path), signature) for path, signature in args.add_package)
                 result = consume(sdk, args.package, args.content_sha256, args.application, args.output_dir,
-                                 additional=additional, execute=not args.build_only)
+                                 additional=additional, execute=not args.build_only, jobs=args.jobs)
     except (OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile, zlib.error) as error:
         parser.exit(1, f'binary package {args.command} failed: {error}\n')
     print(json.dumps(result, sort_keys=True))

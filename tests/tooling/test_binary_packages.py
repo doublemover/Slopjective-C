@@ -1150,3 +1150,46 @@ def test_standalone_workspace_builder_reads_restored_application_lock(bundle, lo
     assert plan == graph.workspace_plan(workspace)
     assert plan['selected'] == ['fixture.Leaf', 'fixture.Top']
     assert plan['application']['visible_imports'] == ['fixture.Leaf', 'fixture.Top']
+
+
+def test_binary_consumer_compiles_only_declared_imports_per_file(bundle, locked_client, tmp_path, monkeypatch):
+    root, manifest, signature = bundle
+    application, config, _ = locked_client
+    config.update(implementation_sources=['helper.mm'], unit_imports={'main.mm': [], 'helper.mm': ['fixture.Leaf']})
+    application.write_text(json.dumps(config))
+    helper = application.parent / 'helper.mm'
+    helper.write_text('@import fixture.Leaf;')
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    monkeypatch.setattr(packages, 'sdk_identity', lambda _: {
+        'seal_sha256': manifest['sdk_seal'], 'target': manifest['target']})
+    monkeypatch.setattr(packages, 'environment', lambda _: {})
+    monkeypatch.setattr(packages, 'runtime_link_flags', lambda _: [])
+    output = tmp_path / 'output'
+
+    def run(argv, **kwargs):
+        if '--emit-object' in argv:
+            if argv[1] == str(helper):
+                assert argv[argv.index('--import-module') + 1] == 'fixture.Leaf'
+                assert 'fixture.Top' not in argv
+            else:
+                assert '--import-module' not in argv and '--module-search-path' not in argv
+            Path(argv[argv.index('--emit-object') + 1]).write_bytes(b'unit')
+            Path(argv[argv.index('-MF') + 1]).write_text(f'dependencies: {argv[1]}\n')
+        else:
+            assert '-fuse-ld=lld' in argv
+            assert str(output / 'application-1.o') in argv
+            assert len([arg for arg in argv if arg.endswith('/module.o')]) == 2
+            Path(argv[-1]).write_bytes(b'linked')
+
+    monkeypatch.setattr(packages.subprocess, 'run', run)
+    report = packages.consume(sdk, root, signature, application, output, execute=False, jobs=2)
+    assert report['consumer_compilations'] == 2 and not report['executed']
+    assert set(report['dependencies']) == {str(helper), str(application.parent / 'main.mm')}
+    assert len(report['commands']) == 3
+
+
+@pytest.mark.parametrize('jobs', [0, -1, True])
+def test_binary_build_rejects_invalid_worker_counts_before_restore(tmp_path, jobs):
+    with pytest.raises(ValueError, match='positive integer'):
+        registry.build(tmp_path, tmp_path / 'absent', tmp_path, tmp_path, tmp_path, jobs=jobs)

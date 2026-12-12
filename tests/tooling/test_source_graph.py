@@ -685,3 +685,69 @@ def test_sibling_selection_does_not_change_search_path_order(applications):
         assert import_order(graph['packages'], imports) == graph['link_orders']['@application.Whole']
         assert import_order(graph['packages'], graph['packages']['fixture.Top']['dependencies']) == [
             'fixture.Leaf', 'fixture.Left', 'fixture.Right']
+
+
+def test_implementation_units_have_independent_imports_and_collision_free_names(workspace):
+    root = workspace.parent
+    for subdir in ('one', 'two'):
+        (root / 'left' / subdir).mkdir()
+        (root / 'left' / subdir / 'same.m').write_text('int helper(void);')
+    edit(root / 'left/package.json', lambda data: data.update(
+        implementation_sources=['one/same.m', 'two/same.m'], unit_imports={'one/same.m': []}))
+    plan = workspace_plan(workspace)
+    left = plan['packages']['fixture.Left']
+    assert left['implementation_sources'] == ['left/one/same.m', 'left/two/same.m']
+    assert left['unit_imports'] == {'one/same.m': []}
+    assert '@unit:fixture.Left:one/same.m' in plan['readiness_stages'][0]
+    assert '@unit:fixture.Left:two/same.m' in plan['readiness_stages'][1]
+    assert not any(key.startswith('@unit:') for key in plan['selected'])
+
+
+@pytest.mark.parametrize('units, overrides, reason', [
+    ([], {}, 'nonempty'), ('helper.m', {}, 'nonempty'), ([None], {}, 'relative path'),
+    (['module.m'], {}, 'duplicate translation unit'),
+    (['helper.m', './helper.m'], {}, 'duplicate translation unit'),
+    (['../right/module.m'], {}, 'inside its source root'),
+    (['helper.cpp'], {}, 'suffix'),
+    (['helper.m'], {'module.m': []}, 'declared implementation'),
+    (['helper.m'], {'absent.m': []}, 'declared implementation'),
+    (['helper.m'], {'helper.m': ['fixture.Right']}, 'unique direct dependencies'),
+    (['helper.m'], {'helper.m': ['fixture.Leaf', 'fixture.Leaf']}, 'unique direct dependencies'),
+    (['helper.m'], {'helper.m': [None]}, 'unique direct dependencies'),
+])
+def test_invalid_implementation_contracts_fail_before_compilation(workspace, units, overrides, reason):
+    provider = workspace.parent / 'left'
+    (provider / 'helper.m').touch()
+    (provider / 'helper.cpp').touch()
+    edit(provider / 'package.json', lambda data: data.update(implementation_sources=units, unit_imports=overrides))
+    with pytest.raises(ValueError, match=reason):
+        workspace_plan(workspace)
+
+
+def test_relocatable_link_reuse_damage_and_failure_preservation(tmp_path, monkeypatch):
+    from scripts.objc3c_toolchain.source_graph import combine_objects
+    inputs = [tmp_path / 'primary.o', tmp_path / 'private.o']
+    for path in inputs:
+        path.write_bytes(path.name.encode())
+    calls = []
+
+    def combine(argv, **kwargs):
+        calls.append(argv)
+        assert argv[1:3] == ['-r', '--threads=1']
+        assert argv[3:5] == list(map(str, inputs))
+        Path(argv[-1]).write_bytes(b'combined')
+        if len(calls) == 3:
+            raise subprocess.CalledProcessError(1, argv)
+
+    monkeypatch.setattr(subprocess, 'run', combine)
+    cold = combine_objects(tmp_path, tmp_path, inputs, {}, {})
+    assert not cold['reused']
+    assert combine_objects(tmp_path, tmp_path, inputs, {}, cold)['reused']
+    product = tmp_path / 'module.o'
+    product.write_bytes(b'changed')
+    assert not combine_objects(tmp_path, tmp_path, inputs, {}, cold)['reused']
+    inputs[1].write_bytes(b'bad edit')
+    with pytest.raises(subprocess.CalledProcessError):
+        combine_objects(tmp_path, tmp_path, inputs, {}, cold)
+    assert product.read_bytes() == b'combined'
+    assert len(calls) == 3

@@ -76,11 +76,11 @@ python3 -B -m scripts.objc3c_toolchain packages publish \
   --module Parcel.Quotes parcel-quotes-v1
 ```
 
-## Build both applications in one workspace
+## Build three applications in one workspace
 
-The [shared workspace](workspace.json) builds the quote printer and provider
-smoke test with one compilation of `Parcel.Quotes`. From the checkout with the
-SDK active, run both products, then rebuild just the printer without running it.
+The [shared workspace](workspace.json) builds the quote printer, provider
+smoke test and rate audit with one compilation of `Parcel.Quotes`. From the checkout with the
+SDK active, run all three products, then rebuild just the printer without running it.
 
 ```sh
 python3 -B -m scripts.objc3c_toolchain build-packages \
@@ -95,3 +95,31 @@ python3 -B -m scripts.objc3c_toolchain build-packages \
 `Smoke` checks the price and delivery time for a 500 g shipment. `Quotes` prints
 the four results shown above. The [workspace guide](../../docs/roadmap/linux_source_packages.md#build-several-applications-together)
 explains product selection, output paths and incremental reuse.
+
+## Verify every supported weight
+
+The two-file `Audit` product checks standard and express delivery for every
+weight from −1 through 20,001 grams. This covers both invalid ranges and
+every 500 g price boundary. [The entry point](audit/main.mm) uses only
+[a local header](audit/audit.h). [The policy check](audit/policy.mm)
+imports `Parcel.Quotes` and matches the returned value or error against an
+independent price calculation.
+
+```sh
+python3 -B -m scripts.objc3c_toolchain build-packages \
+  --workspace showcase/parcel-quotes/workspace.json --output-dir out/quotes \
+  --product Audit --jobs 2
+cat out/quotes/applications/Audit/execution.log
+```
+
+The expected output is `40006 parcel quotes verified`. To repeat this test
+against the package from the library-only build, replace `CONTENT_SHA256`
+with the digest printed by publication.
+
+```sh
+python3 -B -m scripts.objc3c_toolchain packages consume \
+  --application showcase/parcel-quotes/audit/application.json \
+  --package out/quote-store/CONTENT_SHA256 --content-sha256 CONTENT_SHA256 \
+  --output-dir out/quote-audit --jobs 2
+cat out/quote-audit/execution.log
+```
