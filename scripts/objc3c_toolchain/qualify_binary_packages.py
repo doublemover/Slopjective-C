@@ -289,7 +289,19 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
     with serve_snapshot(publication) as url:
         lock = registry_command(sdk, root, 'lock', '--application', str(application), '--index-url', url,
                                 '--index-sha256', publication['index_sha256'], '--resolve')
+        index = json.loads(Path(publication['snapshot']).read_bytes())
+        entries = [index['packages'][signature] for _, signature in providers]
+        local = registry_command(sdk, root, 'lock', '--application', str(application), '--index-url', url,
+                                 '--index-sha256', publication['index_sha256'], '--resolve',
+                                 '--index-file', publication['snapshot'], '--target', entries[0]['target'],
+                                 '--sdk-seal', entries[0]['sdk_seal'], '--optimization', 'O2')
+        if local != lock:
+            raise ValueError('local and hosted index resolution produced different locks')
         packages.write_json(lock_file, lock)
+        plan = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(store), '--plan')
+        if (plan['download_bytes'] != sum(entry['archive_bytes'] for entry in entries)
+                or [row['action'] for row in plan['packages']] != ['download', 'download'] or store.exists()):
+            raise ValueError('cold restore plan miscounted transfers or wrote to the store')
         provider_manifest = sdk / 'share/objc3c/examples/packages/top/package.json'
         library_lock = registry_command(sdk, root, 'lock', '--library', str(provider_manifest), '--index-url', url,
                                         '--index-sha256', publication['index_sha256'], '--resolve')
@@ -301,6 +313,10 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
     shutil.rmtree(host)
     relocated = root / 'moved providers'
     store.rename(relocated)
+    replay = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(relocated),
+                              '--plan', '--offline')
+    if replay['download_bytes'] or [row['action'] for row in replay['packages']] != ['cached', 'cached']:
+        raise ValueError('relocated restore plan failed to verify the cached providers')
     args = ['build', '--application', str(application), '--lock-file', str(lock_file), '--offline', '--jobs', '2',
             '--store', str(relocated), '--output-dir', str(root / 'locked consumer')]
     built = registry_command(sdk, root, *args)
@@ -317,7 +333,8 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
         raise ValueError('rejected locked build retained a stale success report')
     return {'status': 'PASS', 'index_sha256': receipt['index_sha256'], 'lock_sha256': receipt['lock_sha256'],
             'providers': receipt['providers'], 'executable_sha256': built['executable_sha256'],
-            'offline': True, 'stale_identity_rejected': True}
+            'offline': True, 'stale_identity_rejected': True, 'local_index_reproduced': True,
+            'cold_download_bytes': plan['download_bytes'], 'offline_download_bytes': replay['download_bytes']}
 
 
 def qualify_mixed_workspace(sdk: Path, root: Path, providers: list) -> dict:

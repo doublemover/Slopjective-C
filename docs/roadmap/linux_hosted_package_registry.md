@@ -168,6 +168,47 @@ transfer can leave verified packages available for retry. Keep stores separate
 from the SDK, source directories and manifest files. Offline replay requires
 the cached index and installed packages in each declared store.
 
+## Choose a build from a multi-architecture index
+
+Resolution requires the same target triple, producing SDK seal and
+optimization mode for every direct dependency. If only one build supplies
+all imports, the resolver uses it. An explicit provider also constrains the
+remaining imports. If several builds still match, the diagnostic lists
+them. Supply the filters needed to select one. Multiple providers for the
+same module within that build still require an explicit provider choice.
+
+```sh
+objc3c-package lock --workspace workspace.json --consumer fixture.Top \
+  --resolve --index-url "$INDEX_URL" --index-sha256 "$INDEX_SHA256" \
+  --index-file ./snapshot.json --target x86_64-unknown-linux-gnu \
+  --sdk-seal "$SDK_SEAL" --optimization O2 > top.lock.json
+```
+
+With `--index-file`, resolution reads a local snapshot and verifies its exact
+bytes against the index digest without making a network request. The lock
+retains the hosted URL. The same snapshot and choices produce the same lock
+online and offline. Omit `--index-file` to fetch the snapshot from the URL.
+The three build filters also work for standalone applications and libraries.
+
+## Preview restore costs
+
+```sh
+objc3c-package restore --workspace workspace.json --plan
+objc3c-package restore --lock-file dependencies.lock.json --store ./installed --offline --plan
+```
+
+Planning checks the index, SDK identity and contents of cached packages.
+It writes nothing to the stores and downloads no archives. Online planning
+can fetch a missing index. The `download_bytes` total counts archive bytes
+only. Use the per-package action to distinguish a verified cache hit
+(`cached`), a new transfer (`download`), a copy to another store (`copy`)
+and reuse of a destination already in the plan (`shared`). A later consumer's
+cached package or index can satisfy an earlier consumer's online request.
+
+An offline plan requires each store to have its own verified inputs.
+A successful plan reports `PLANNED`. Run restore to install the packages
+and check the assembled dependency graph.
+
 ## Restore providers in parallel
 
 Use `--jobs` on a workspace or a single lock. A locked build uses the same

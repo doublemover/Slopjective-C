@@ -699,7 +699,12 @@ def main(argv=None):
     pin.add_argument('--consumer', help='workspace library or @application.NAME importing hosted modules')
     pin.add_argument('--provider', nargs=2, metavar=('MODULE', 'CONTENT_SHA256'), action='append', default=[])
     pin.add_argument('--resolve', action='store_true', help='select unique providers from the pinned index')
+    pin.add_argument('--index-file', type=Path, help='resolve from an exact local index without network access')
+    pin.add_argument('--target', help='resolve for one target triple')
+    pin.add_argument('--sdk-seal', help='resolve for one producing SDK seal')
+    pin.add_argument('--optimization', choices=('O0', 'O2'), help='resolve for one optimization mode')
     restore = commands.add_parser('restore', help='install providers from a registry lock or workspace')
+    restore.add_argument('--plan', action='store_true', help='verify cached packages and show archive download sizes')
     build = commands.add_parser('build', help='restore locked providers, compile and run the consumer')
     build.add_argument('--application', type=Path, required=True)
     build.add_argument('--output-dir', type=Path, required=True)
@@ -744,7 +749,9 @@ def main(argv=None):
                 parser.error('--workspace and --consumer must be supplied together')
             result = package_registry.make_lock(args.application or args.library or args.workspace, args.index_url,
                                                 args.index_sha256, args.provider, resolve=args.resolve,
-                                                library=args.library is not None, consumer=args.consumer)
+                                                library=args.library is not None, consumer=args.consumer,
+                                                index_file=args.index_file, target=args.target,
+                                                sdk_seal=args.sdk_seal, optimization=args.optimization)
         elif args.command == 'install':
             result = install(args.package, args.content_sha256, args.store)
         elif args.command == 'export':
@@ -765,9 +772,11 @@ def main(argv=None):
                 if (args.lock_file is None) != (args.store is None):
                     parser.error('--store is required for --lock-file and forbidden for --workspace')
                 if args.workspace:
-                    result = package_registry.restore_workspace(sdk, args.workspace, offline=args.offline, jobs=args.jobs)
+                    result = package_registry.restore_workspace(
+                        sdk, args.workspace, offline=args.offline, jobs=args.jobs, plan_only=args.plan)
                 else:
-                    result = package_registry.restore(sdk, args.lock_file, args.store, offline=args.offline, jobs=args.jobs)
+                    result = package_registry.restore(
+                        sdk, args.lock_file, args.store, offline=args.offline, jobs=args.jobs, plan_only=args.plan)
             elif args.command == 'build':
                 result = package_registry.build(sdk, args.lock_file, args.store, args.application,
                                                 args.output_dir, offline=args.offline, execute=not args.build_only, jobs=args.jobs)

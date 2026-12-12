@@ -1364,3 +1364,83 @@ def test_concurrent_registry_transfers_preserve_order_and_offline_replay(bundle,
     rows = registry.fetch_many(*args[:-1], retry, offline=False, jobs=2)
     assert [row['cache_hit'] for row in rows] == [True, False]
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize('field,flag,alternate', [
+    ('target', '--target', 'aarch64-unknown-linux-gnu'),
+    ('sdk_seal', '--sdk-seal', 'a' * 64),
+    ('optimization', '--optimization', 'O0'),
+])
+def test_resolve_local_index_selects_exact_build(bundle, locked_client, tmp_path, field, flag, alternate):
+    source, _, signature = bundle
+    application, _, pins = locked_client
+    publication = registry.publish(source, signature, tmp_path / 'registry')
+    index = json.loads(Path(publication['snapshot']).read_bytes())
+    entry = index['packages'][signature]
+    index['packages']['e' * 64] = {**entry, field: alternate}
+    path = tmp_path / 'two builds.json'
+    path.write_text(json.dumps(index))
+    url = 'https://example.invalid/index.json'
+    pin = packages.digest(path)
+    args = ['lock', '--application', application, '--index-url', url, '--index-sha256', pin,
+            '--resolve', '--index-file', path]
+    result, _ = package_cli(tmp_path, 'default', args)
+    assert result.returncode == 1 and 'ambiguous registry build' in result.stderr
+    result, _ = package_cli(tmp_path, 'default', [*args, flag, entry[field]])
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == registry.make_lock(application, url, pin, pins)
+    override = registry.make_lock(application, url, pin, [('fixture.Leaf', 'e' * 64)],
+                                  resolve=True, index_file=path)
+    assert set(override['providers'].values()) == {'e' * 64}
+    with pytest.raises(ValueError, match='no matching registry provider'):
+        registry.make_lock(application, url, pin, pins, resolve=True, index_file=path, **{field: alternate})
+    with pytest.raises(ValueError, match='require --resolve'):
+        registry.make_lock(application, url, pin, pins, index_file=path)
+    path.write_bytes(path.read_bytes() + b' ')
+    with pytest.raises(ValueError, match='differs from the requested lock'):
+        registry.make_lock(application, url, pin, [], resolve=True, index_file=path)
+
+
+def test_resolve_intersects_all_imports_before_choosing_providers(bundle, locked_client, tmp_path):
+    source, _, signature = bundle
+    _, config, _ = locked_client
+    publication = registry.publish(source, signature, tmp_path / 'registry')
+    index = json.loads(Path(publication['snapshot']).read_bytes())
+    entry = index['packages'][signature]
+    index['packages']['e' * 64] = {**entry, 'optimization': 'O0', 'modules': {'fixture.Leaf': 'leaf-v1'}}
+    direct = config['dependencies']
+    for edges in (direct, direct[::-1]):
+        assert set(registry.resolve_providers(index, edges, {}).values()) == {signature}
+    entry['modules'].pop('fixture.Leaf')
+    with pytest.raises(ValueError, match='no common target'):
+        registry.resolve_providers(index, direct, {})
+
+
+def test_workspace_restore_plan_counts_transfers_and_reuses_later_cache(hosted_workspace):
+    sdk, workspace, calls = hosted_workspace
+    data = json.loads(workspace.read_text())
+    data['binary_packages'][0]['store'] = 'other'
+    workspace.write_text(json.dumps(data))
+    plan = registry.restore_workspace(sdk, workspace, plan_only=True)
+    assert plan['status'] == 'PLANNED'
+    first, second = plan['packages']
+    assert [first['action'], second['action']] == ['download', 'copy']
+    assert plan['download_bytes'] == first['download_bytes'] > 0 and second['download_bytes'] == 0
+    assert all(not Path(row['package']).parent.exists() for row in plan['packages'])
+    assert calls == ['https://example.org/index.json']
+    registry.restore_workspace(sdk, workspace)
+    first_path = Path(first['package'])
+    shutil.rmtree(first_path)
+    calls.clear()
+    with pytest.raises(ValueError, match='offline registry replay requires the locked package'):
+        registry.restore_workspace(sdk, workspace, offline=True, plan_only=True)
+    next((first_path.parent / '.registry').glob('*.json')).unlink()
+    warm = registry.restore_workspace(sdk, workspace, plan_only=True)
+    assert [row['action'] for row in warm['packages']] == ['copy', 'cached']
+    assert not warm['download_bytes'] and not first_path.exists()
+    registry.restore_workspace(sdk, workspace)
+    assert not calls and first_path.exists()
+    (first_path / 'package.json').chmod(0o600)
+    (first_path / 'package.json').write_text('{}')
+    with pytest.raises(ValueError):
+        registry.restore_workspace(sdk, workspace, plan_only=True, offline=True)

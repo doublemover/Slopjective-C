@@ -238,13 +238,58 @@ def prepare_fetch(sdk, index_url, index_sha256, requests, store, *, offline, sdk
     return FetchPlan(index_url, index_sha256, selected, store, offline, cached_index, cached, data)
 
 
-def install_plans(plans, *, jobs, contract=None):
-    """Fetch distinct content concurrently and commit receipts in lock order."""
+def transfer_groups(plans):
+    """Prefer existing copies, irrespective of the order of the workspace consumers."""
     tasks = [(plan, expected, entry) for plan in plans for expected, entry in plan.entries.items()]
-    stores = {plan.store: Lock() for plan in plans}
     groups = {}
     for offset, (_, expected, _) in enumerate(tasks):
         groups.setdefault(expected, []).append(offset)
+
+    for expected, offsets in groups.items():
+        offsets.sort(key=lambda offset: not (tasks[offset][0].store / expected).exists())
+    return tasks, groups
+
+
+def inspect_cached(installed, expected, entry):
+    if installed.is_symlink() or not installed.is_dir():
+        raise ValueError('cached registry package must be a verified directory')
+    inspection = packages.inspect(installed, expected, [])
+    verify_entry(inspection, entry)
+    return inspection
+
+
+def describe_transfers(plans):
+    """Verify cache hits and account for distinct transfers without installing anything."""
+    tasks, groups = transfer_groups(plans)
+    rows = {}
+    for expected, offsets in groups.items():
+        available = set()
+        for offset in offsets:
+            plan, _, entry = tasks[offset]
+            installed = plan.store / expected
+            if installed.exists() or installed.is_symlink():
+                inspect_cached(installed, expected, entry)
+                action = 'cached'
+            elif plan.offline:
+                raise ValueError('offline registry replay requires the locked package in the cache')
+            elif installed in available:
+                action = 'shared'
+            else:
+                action = 'copy' if available else 'download'
+            available.add(installed)
+            rows[offset] = {'action': action, 'package': str(installed), 'content_sha256': expected,
+                            'index_sha256': plan.pin, 'archive_sha256': entry['archive_sha256'],
+                            'download_bytes': entry['archive_bytes'] if action == 'download' else 0,
+                            **{key: entry[key] for key in ('target', 'sdk_seal', 'optimization', 'modules')}}
+    return {'schema': 'objc3c.registry-restore-plan.v1', 'status': 'PLANNED',
+            'download_bytes': sum(row['download_bytes'] for row in rows.values()),
+            'packages': [rows[i] for i in range(len(tasks))]}
+
+
+def install_plans(plans, *, jobs, contract=None):
+    """Fetch distinct content concurrently and commit receipts in lock order."""
+    tasks, groups = transfer_groups(plans)
+    stores = {plan.store: Lock() for plan in plans}
 
     def transfer(offsets):
         # A digest can appear in several stores or registry snapshots. Verify
@@ -285,10 +330,7 @@ def install_entry(index_url: str, index_sha256: str, expected: str, entry: dict,
     installed = store / expected
     cache_hit = installed.exists() or installed.is_symlink()
     if cache_hit:
-        if installed.is_symlink() or not installed.is_dir():
-            raise ValueError('cached registry package must be a verified directory')
-        inspection = packages.inspect(installed, expected, [])
-        verify_entry(inspection, entry)
+        inspection = inspect_cached(installed, expected, entry)
     elif offline:
         raise ValueError('offline registry replay requires the locked package in the cache')
     elif source is not None:
@@ -337,8 +379,47 @@ def validate_lock(value: dict) -> dict:
     return value
 
 
+def resolve_providers(index, direct, selected, *, target=None, sdk_seal=None, optimization=None):
+    """Require a common build for every import, including explicitly pinned providers."""
+    candidates = {(edge['name'], edge['package']): {} for edge in direct}
+    if not candidates or selected.keys() - {name for name, _ in candidates}:
+        raise ValueError('registry lock requires exactly one provider for every direct dependency')
+    for signature, entry in index['packages'].items():
+        build = (entry['target'], entry['sdk_seal'], entry['optimization'])
+        if any(wanted is not None and wanted != actual
+               for wanted, actual in zip((target, sdk_seal, optimization), build)):
+            continue
+        for key in entry['modules'].items():
+            if key in candidates and selected.get(key[0], signature) == signature:
+                candidates[key].setdefault(build, []).append(signature)
+    for (name, identity), builds in candidates.items():
+        if not builds:
+            raise ValueError(f'no matching registry provider for {name} ({identity})')
+    common = set.intersection(*(set(builds) for builds in candidates.values()))
+    if not common:
+        raise ValueError('registry providers share no common target, SDK seal and optimization')
+    if len(common) > 1:
+        choices = ', '.join(' '.join(build) for build in sorted(common))
+        raise ValueError('ambiguous registry build, select --target, --sdk-seal or --optimization from ' + choices)
+    build = common.pop()
+    resolved = {}
+    for (name, identity), builds in candidates.items():
+        matches = builds[build]
+        if len(matches) > 1:
+            raise ValueError(f'ambiguous provider for {name} ({identity}), select --provider {name} '
+                             'with one of ' + ', '.join(sorted(matches)))
+        resolved[name] = matches[0]
+    return resolved
+
+
 def make_lock(application: Path, url: str, pin: str, providers: list, *, resolve: bool = False,
-              library: bool = False, consumer: str | None = None) -> dict:
+              library: bool = False, consumer: str | None = None,
+              index_file: Path | None = None, target: str | None = None,
+              sdk_seal: str | None = None, optimization: str | None = None) -> dict:
+    if not resolve and any(value is not None for value in (index_file, target, sdk_seal, optimization)):
+        raise ValueError('index file and registry build filters require --resolve')
+    if sdk_seal is not None:
+        packages.check_hash(sdk_seal)
     if consumer is not None:
         _, _, _, local, applications, _ = graph.workspace_sources(application)
         config = applications.get(consumer) or local.get(consumer)
@@ -356,21 +437,12 @@ def make_lock(application: Path, url: str, pin: str, providers: list, *, resolve
     if len(selected) != len(providers):
         raise ValueError('duplicate registry provider')
     if resolve:
-        # A module can occur in multiple closures. Never pick one by publication order.
-        _, index = pinned_index(url, pin)
-        candidates = {(edge['name'], edge['package']): [] for edge in direct}
-        for signature, entry in index['packages'].items():
-            for key in entry['modules'].items():
-                if key in candidates:
-                    candidates[key].append(signature)
-        for (name, identity), matches in candidates.items():
-            if not matches or (name in selected and selected[name] not in matches):
-                raise ValueError(f'no matching registry provider for {name} ({identity})')
-            if name not in selected:
-                if len(matches) > 1:
-                    raise ValueError(f'ambiguous provider for {name} ({identity}), select --provider {name} '
-                                     'with one of ' + ', '.join(sorted(matches)))
-                selected[name] = matches[0]
+        if index_file is None:
+            _, index = pinned_index(url, pin)
+        else:
+            _, index = pinned_index(url, pin, cached=index_file.read_bytes(), offline=True)
+        selected = resolve_providers(index, direct, selected, target=target,
+                                     sdk_seal=sdk_seal, optimization=optimization)
     return validate_lock({'schema': LOCK_SCHEMA, 'index_url': url, 'index_sha256': pin,
                           'contract': packages.consumer_contract(config, direct), 'providers': selected})
 
@@ -380,7 +452,7 @@ def read_lock(path: Path) -> tuple[dict, str]:
     return validate_lock(json.loads(data, object_pairs_hook=unique_fields)), hashlib.sha256(data).hexdigest()
 
 
-def restore_workspace(sdk: Path, workspace: Path, *, offline: bool = False, jobs: int = 1) -> dict:
+def restore_workspace(sdk: Path, workspace: Path, *, offline: bool = False, jobs: int = 1, plan_only=False) -> dict:
     """Resolve shared stores once and validate the resulting graph before reporting success."""
     if type(jobs) is not int or jobs < 1:
         raise ValueError('jobs must be a positive integer')
@@ -402,14 +474,27 @@ def restore_workspace(sdk: Path, workspace: Path, *, offline: bool = False, jobs
             requests.setdefault(signature, set()).add((edge['name'], edge['package']))
 
     # Check every snapshot before the first archive transfer, including later stores.
-    plans, snapshots = [], {}
+    prepared, snapshots = {}, {}
     sdk_data = packages.sdk_identity(sdk.resolve(strict=True))
-    for (url, pin, store), requests in batches.items():
-        requests = {signature: sorted(edges) for signature, edges in sorted(requests.items())}
-        plans.append(prepare_fetch(sdk, url, pin, requests, store, offline=offline, sdk_data=sdk_data,
-                                   snapshots=snapshots))
+    # Seed online resolution with local indexes even if their consumers come
+    # last. prepare_fetch rechecks every file and enforces offline isolation.
+    def missing_index(key):
+        _, pin, store = key
+        return not (store / '.registry' / (pin + '.json')).is_file()
+
+    for key in sorted(batches, key=missing_index):
+        url, pin, store = key
+        requests = {signature: sorted(edges) for signature, edges in sorted(batches[key].items())}
+        prepared[key] = prepare_fetch(sdk, url, pin, requests, store, offline=offline,
+                                      sdk_data=sdk_data, snapshots=snapshots)
+    plans = [prepared[key] for key in batches]
     if len({entry['optimization'] for plan in plans for entry in plan.entries.values()}) != 1:
         raise ValueError('workspace packages must share the same optimization')
+    if plan_only:
+        result = describe_transfers(plans)
+        if any(packages.digest(path) != signature for path, signature in manifests.items()):
+            raise ValueError('workspace manifest or registry lock changed during planning')
+        return {**result, 'consumers': sorted(contracts), 'workspace_sha256': manifests[workspace]}
     results = install_plans(plans, jobs=jobs)
     resolved = graph.load_graph(workspace)
     if any(resolved['manifests'].get(path) != signature for path, signature in manifests.items()):
@@ -419,7 +504,7 @@ def restore_workspace(sdk: Path, workspace: Path, *, offline: bool = False, jobs
 
 
 def restore(sdk: Path, lock_file: Path, store: Path, *, offline: bool = False,
-            application: Path | None = None, jobs: int = 1) -> dict:
+            application: Path | None = None, jobs: int = 1, plan_only=False) -> dict:
     if type(jobs) is not int or jobs < 1:
         raise ValueError('jobs must be a positive integer')
     packages.disjoint(store.resolve(), lock_file.resolve(strict=True))
@@ -433,8 +518,13 @@ def restore(sdk: Path, lock_file: Path, store: Path, *, offline: bool = False,
     for edge in contract['dependencies']:
         signature = value['providers'][edge['name']]
         requests.setdefault(signature, []).append((edge['name'], edge['package']))
-    results = fetch_many(sdk, value['index_url'], value['index_sha256'], requests, store, offline=offline,
-                         contract=contract, jobs=jobs)
+    plan = prepare_fetch(sdk, value['index_url'], value['index_sha256'], requests, store, offline=offline)
+    if plan_only:
+        result = describe_transfers([plan])
+        if packages.digest(lock_file) != signature_lock:
+            raise ValueError('registry lock changed during planning')
+        return {**result, 'lock_sha256': signature_lock, 'providers': value['providers']}
+    results = install_plans([plan], contract=contract, jobs=jobs)
     if packages.digest(lock_file) != signature_lock:
         raise ValueError('registry lock changed during restore')
     return {'status': 'PASS', 'lock_sha256': signature_lock, 'contract': contract,
