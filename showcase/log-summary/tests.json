@@ -1,0 +1,21 @@
+{
+  "schema": "objc3c.workspace-tests.v1",
+  "cases": {
+    "sample": {
+      "product": "@application",
+      "args": ["sample.log"],
+      "stdin": "",
+      "exit": 0,
+      "stdout": "INFO 3\nWARN 1\nERROR 1\n",
+      "stderr": ""
+    },
+    "invalid": {
+      "product": "@application",
+      "args": ["invalid.log"],
+      "stdin": "",
+      "exit": 1,
+      "stdout": "",
+      "stderr": "invalid.log:2: expected INFO, WARN, or ERROR\n"
+    }
+  }
+}

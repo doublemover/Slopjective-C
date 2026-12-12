@@ -751,3 +751,76 @@ def test_relocatable_link_reuse_damage_and_failure_preservation(tmp_path, monkey
         combine_objects(tmp_path, tmp_path, inputs, {}, cold)
     assert product.read_bytes() == b'combined'
     assert len(calls) == 3
+
+
+def write_suite(root, **cases):
+    path = root / 'suite.json'
+    path.write_text(json.dumps({'schema': 'objc3c.workspace-tests.v1', 'cases': {
+        name: {'product': 'Left', 'args': [], 'stdin': '', 'stdout': '', 'stderr': '', 'exit': 0, **overrides}
+        for name, overrides in cases.items()}}))
+    return path
+
+
+@pytest.mark.parametrize('case', [
+    {'exit': True}, {'exit': -1}, {'exit': 256}, {'args': 'x'}, {'args': ['a\0b']},
+    {'stdin': 42}, {'stdout': None}, {'stderr': []}, {'product': '../app'}, {'extra': 1},
+])
+def test_invalid_case_rejected_even_if_unselected(tmp_path, case):
+    from scripts.objc3c_toolchain.source_graph import read_suite
+    with pytest.raises(ValueError):
+        read_suite(write_suite(tmp_path, Good={}, Other=case), ('Good',))
+
+
+def test_shards_balance_cases_and_group_products(tmp_path):
+    from scripts.objc3c_toolchain.source_graph import read_suite
+    suite = write_suite(tmp_path, A={}, B={'product': 'Right'}, C={}, D={'product': 'Right'}, E={'product': 'Right'})
+    first, pin = read_suite(suite, (), (1, 2))
+    second, other = read_suite(suite, (), (2, 2))
+    assert pin == other
+    assert list(first) == ['A', 'C']
+    assert list(second) == ['B', 'D', 'E']
+    for selection, shard in [((), (0, 2)), ((), (3, 2)), (('A',), (1, 2)), (('X',), ()), (('A', 'A'), ())]:
+        with pytest.raises(ValueError):
+            read_suite(suite, selection, shard)
+
+
+def test_suite_collects_all_failures_and_raw_streams(tmp_path, applications, monkeypatch):
+    from scripts.objc3c_toolchain import source_graph
+    import xml.etree.ElementTree as ET
+
+    output = tmp_path / 'out'
+    suite = write_suite(tmp_path, Pass={'args': ['a b'], 'stdin': 'one\n', 'stdout': 'one\na b', 'exit': 2},
+                        Fail={'product': 'Right', 'stdout': 'x'}, Signal={'args': ['signal']})
+    program = tmp_path / 'program'
+    program.write_text(f'#!{sys.executable}\n' + """import os, signal, sys
+if len(sys.argv) == 1:
+    sys.stderr.buffer.write(b'bad\\xff')
+elif sys.argv[1] == 'signal':
+    os.kill(os.getpid(), signal.SIGTERM)
+else:
+    print(sys.stdin.read() + sys.argv[1], end='')
+    sys.exit(2)
+""")
+    program.chmod(0o755)
+
+    def build(sdk, graph, output, optimization, jobs, execute):
+        assert not execute
+        return {'applications': {key.removeprefix(APP + '.'): {'executable': str(program),
+                'executable_sha256': source_graph.digest(program)} for key in graph['applications']},
+                'workspace_plan_sha256': 'a' * 64, 'sdk_seal': 'b' * 64}
+
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    monkeypatch.setattr(source_graph, '_build', build)
+    with pytest.raises(ValueError, match='2 workspace tests failed'):
+        build_graph(sdk, applications, output, jobs=3, test_suite=suite)
+    rows = json.loads((output / 'tests.json').read_text())['cases']
+    assert list(rows) == ['Fail', 'Pass', 'Signal']
+    assert len(rows['Fail']['errors']) == 2 and not rows['Pass']['errors']
+    assert rows['Signal']['exit'] < 0
+    assert (output / 'tests/Fail.stderr').read_bytes() == b'bad\xff'
+    assert ET.parse(output / 'tests.xml').getroot().get('failures') == '2'
+    report = build_graph(sdk, applications, output, test_suite=suite, cases=('Pass',))
+    assert list(report['applications']) == ['Left']
+    assert report['tests']['count'] == 1
+    assert ET.parse(output / 'tests.xml').getroot().get('failures') == '0'

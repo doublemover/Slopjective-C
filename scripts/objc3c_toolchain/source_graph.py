@@ -16,6 +16,7 @@ import tempfile
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 if __package__:
     from .sdk_example import coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, discover_lookup, dependencies, digest, environment, hashes, reusable, verify_installed_sdk, write_json
@@ -491,25 +492,135 @@ def source_inputs(root: Path) -> dict:
     return hashes(selected)
 
 
+def read_suite(path: Path, selection: tuple[str, ...], shard=()) -> tuple[dict, str]:
+    data, signature = _read_manifest(path)
+    fields(data, {'schema', 'cases'}, 'test suite')
+    cases = data['cases']
+    if data['schema'] != 'objc3c.workspace-tests.v1' or not isinstance(cases, dict) or not cases:
+        raise ValueError('expected a nonempty objc3c.workspace-tests.v1 suite')
+    for name, case in cases.items():
+        fields(case, {'product', 'args', 'stdin', 'stdout', 'stderr', 'exit'}, 'test ' + name)
+        if (not NAME.fullmatch(name) or not isinstance(case['product'], str) or
+                (case['product'] != APP and not NAME.fullmatch(case['product']))):
+            raise ValueError('invalid test or product name: ' + name)
+        args = case['args']
+        if not isinstance(args, list) or any(not isinstance(arg, str) or '\0' in arg for arg in args):
+            raise ValueError('invalid test arguments: ' + name)
+        if type(case['exit']) is not int or not 0 <= case['exit'] <= 255:
+            raise ValueError('expected test exit must be an integer from 0 through 255: ' + name)
+        for key in ('stdin', 'stdout', 'stderr'):
+            if not isinstance(case[key], str):
+                raise ValueError('expected UTF-8 test streams: ' + name)
+            case[key].encode()
+        for arg in args:
+            arg.encode()
+    if len(selection) != len(set(selection)) or set(selection) - cases.keys():
+        raise ValueError('unknown or duplicate test selection')
+    names = sorted(selection or cases)
+    if shard:
+        index, count = shard
+        if not 1 <= index <= count <= len(names):
+            raise ValueError('test shard requires 1 <= INDEX <= COUNT <= selected test count')
+        # Balance case counts first, then keep siblings together to reduce duplicate linking.
+        names.sort(key=lambda name: cases[name]['product'])
+        begin = (index - 1) * len(names) // count
+        names = sorted(names[begin:index * len(names) // count])
+    return {name: cases[name] for name in names}, signature
+
+
+def run_cases(sdk, root, output, report, cases, signature, jobs):
+    env = environment(sdk)
+    env.pop('LD_LIBRARY_PATH', None)
+    logs = output / 'tests'
+    logs.mkdir(exist_ok=True)
+
+    def run(name):
+        case = cases[name]
+        product = report['applications'][case['product']]
+        command = [product['executable'], *case['args']]
+        started = time.monotonic()
+        result = subprocess.run(command, cwd=root, env=env, input=case['stdin'].encode(), capture_output=True)
+        elapsed = round(time.monotonic() - started, 6)
+        errors = []
+        if result.returncode != case['exit']:
+            errors.append(f"expected exit {case['exit']}, got {result.returncode}")
+        streams = {}
+        for key in ('stdout', 'stderr'):
+            actual = getattr(result, key)
+            expected = case[key].encode()
+            path = logs / (name + '.' + key)
+            path.write_bytes(actual)
+            streams[key] = {'path': str(path), 'sha256': hashlib.sha256(actual).hexdigest()}
+            if actual != expected:
+                offset = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+                              min(len(actual), len(expected)))
+                errors.append(f'{key} differs at byte {offset} (expected {len(expected)}, got {len(actual)} bytes)')
+        return {'product': case['product'], 'executable_sha256': product['executable_sha256'],
+                'exit': result.returncode, 'errors': errors, 'seconds': elapsed, **streams}
+
+    with ThreadPoolExecutor(max_workers=min(jobs, len(cases))) as workers:
+        rows = dict(zip(cases, workers.map(run, cases), strict=True))
+    failed = sum(bool(row['errors']) for row in rows.values())
+    suite = ET.Element('testsuite', name='objc3c', tests=str(len(rows)), failures=str(failed))
+    for name, row in rows.items():
+        case = ET.SubElement(suite, 'testcase', classname=row['product'], name=name, time=str(row['seconds']))
+        if row['errors']:
+            ET.SubElement(case, 'failure', message=', '.join(row['errors']))
+    ET.ElementTree(suite).write(output / 'tests.xml', encoding='utf-8', xml_declaration=True)
+    result = {'schema': 'objc3c.workspace-test-report.v1', 'status': 'FAIL' if failed else 'PASS',
+              'suite_sha256': signature, 'workspace_plan_sha256': report['workspace_plan_sha256'],
+              'sdk_seal': report['sdk_seal'], 'failed': failed, 'cases': rows}
+    path = output / 'tests.json'
+    write_json(path, result)
+    if failed:
+        names = ', '.join(name for name, row in rows.items() if row['errors'])
+        raise ValueError(f'{failed} workspace tests failed ({names}), see {path}')
+    return {'count': len(rows), 'report': str(path), 'junit': str(output / 'tests.xml')}
+
+
 def build_graph(sdk: Path, workspace: Path, output: Path, optimization='O2', *, jobs: int = 1,
-                products: tuple[str, ...] = (), execute: bool = True) -> dict:
+                products: tuple[str, ...] = (), execute: bool = True,
+                test_suite: Path | None = None, cases: tuple[str, ...] = (), test_shard=()) -> dict:
     if type(jobs) is not int or jobs < 1:
         raise ValueError('jobs must be a positive integer')
     sdk = sdk.resolve(strict=True)
+    if (cases or test_shard) and not test_suite:
+        raise ValueError('--case and --test-shard require --test-suite')
+    if test_suite:
+        if products:
+            raise ValueError('select tests with --case instead of --product')
+        test_suite = test_suite.resolve(strict=True)
+        tests, signature = read_suite(test_suite, cases, test_shard)
+        requested = {test['product'] for test in tests.values()}
+        products = tuple(sorted(requested - {APP}))
     graph = load_graph(workspace, products=products)
+    if test_suite and requested != {key.removeprefix(APP + '.') for key in graph['applications']}:
+        raise ValueError('test suite must select application products')
     output = output.resolve()
     if optimization not in ('O0', 'O2'):
         raise ValueError('optimization must be O0 or O2')
     # Build directories may live in the workspace, but never inside (or above)
     # a source root. Protect unused packages as well as the selected closure.
     protected = [sdk, *graph['source_roots'], *graph['manifests']]
+    if test_suite:
+        protected.append(test_suite)
     for source in protected:
         if output.is_relative_to(source) or source.is_relative_to(output):
             raise ValueError('build output must be separate from the SDK and every source root')
     output.mkdir(parents=True, exist_ok=True)
     with (output / '.build.lock').open('a+b') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return _build(sdk, graph, output, optimization, jobs, execute)
+        if not test_suite:
+            return _build(sdk, graph, output, optimization, jobs, execute)
+        for name in ('tests.json', 'tests.xml'):
+            (output / name).unlink(missing_ok=True)
+        report = _build(sdk, graph, output, optimization, jobs, False)
+        if digest(test_suite) != signature:
+            raise ValueError('test suite changed during compilation')
+        report['tests'] = run_cases(sdk, graph['workspace'].parent, output, report, tests, signature, jobs)
+        for product in report['applications'].values():
+            product['executed'] = True
+        return report
 
 
 def import_order(packages: dict, direct: list[dict]) -> list[str]:
@@ -964,10 +1075,18 @@ def add_build_arguments(parser):
     parser.add_argument('--optimization', choices=('O0', 'O2'), default='O2')
     parser.add_argument('--jobs', type=int, default=1, help='maximum concurrent compiler or linker workers')
     parser.add_argument('--product', action='append', default=[], help='select a named application or library, repeatable')
+    parser.add_argument('--test-suite', type=Path, help='build and check applications against a JSON test suite')
+    parser.add_argument('--test-shard', type=int, nargs=2, metavar=('INDEX', 'COUNT'),
+                        help='run one balanced partition of selected cases, starting at 1')
+    parser.add_argument('--case', action='append', default=[], help='select a test case, repeatable')
     parser.add_argument('--build-only', action='store_true', help='link applications without executing them')
 
 
 def run_workspace(args):
+    if (args.case or args.test_shard) and not args.test_suite:
+        raise ValueError('--case and --test-shard require --test-suite')
+    if args.test_suite and (args.plan or args.build_only or args.product):
+        raise ValueError('--test-suite requires --output-dir and selects its own products and execution')
     if args.plan and args.build_only:
         raise ValueError('--build-only requires --output-dir')
     if args.plan:
@@ -978,9 +1097,11 @@ def run_workspace(args):
                    else Path(__file__).resolve().parents[3])
         sdk = Path(os.environ.get('OBJC3C_SDK_ROOT', default))
     report = build_graph(sdk, args.workspace, args.output_dir, args.optimization, jobs=args.jobs,
-                         products=tuple(args.product), execute=not args.build_only)
+                         products=tuple(args.product), execute=not args.build_only,
+                         test_suite=args.test_suite, cases=tuple(args.case), test_shard=args.test_shard)
     return {'status': report['status'], 'report': str(args.output_dir / 'build-report.json'),
             **({'applications': report['applications']} if 'applications' in report else {}),
+            **({'tests': report['tests']} if 'tests' in report else {}),
             'reused': [name for name, node in report['nodes'].items() if node['reused']]}
 
 

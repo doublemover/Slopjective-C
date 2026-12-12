@@ -335,3 +335,36 @@ The build verifies each supplied package, stages the selected objects and
 interfaces, and checks them again before publication. Warm builds reuse unchanged
 copies. Publishing Top includes its entire selected dependency graph, so the next
 consumer can use the resulting package without either producer workspace.
+
+## Test workspace applications
+
+Save a JSON suite beside the workspace. The [log-summary suite](../../showcase/log-summary/tests.json)
+checks both a valid file and a diagnostic with an expected nonzero exit.
+Run these commands from the repository root with the development SDK activated.
+
+```sh
+objc3c-build --workspace showcase/log-summary/workspace.json \
+  --output-dir build/log-summary --test-suite showcase/log-summary/tests.json --jobs 2
+objc3c-build --workspace showcase/log-summary/workspace.json \
+  --output-dir build/log-summary --test-suite showcase/log-summary/tests.json --case invalid
+```
+
+Use `@application` for a single executable or the product name for a named
+application. Every case declares an argument array, UTF-8 standard input,
+exact standard output and error (including newlines), and an exit code from
+0 through 255. Signals always fail. The working directory is the workspace
+directory. Concurrent tests share that directory, so give cases distinct
+paths if they write files.
+
+Repeat `--case` to select several tests. For CI workers use
+`--test-shard 1 2` and `--test-shard 2 2` in separate output directories.
+The builder groups cases by product and splits the selected list into
+partitions differing by at most one case. Each worker compiles only the
+applications its partition uses. Give every partition at least one case.
+
+The builder links once per selected application, then runs up to `--jobs`
+cases concurrently. A mismatch returns failure after all cases finish.
+Collect `tests.xml` for JUnit, `tests.json` for the SDK, workspace, suite
+and executable digests, and `tests/` for raw output. The build report
+records compilation and linking independently so a test failure can reuse
+successful compilation on the next run.
