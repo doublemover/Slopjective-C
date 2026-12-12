@@ -1193,3 +1193,93 @@ def test_binary_consumer_compiles_only_declared_imports_per_file(bundle, locked_
 def test_binary_build_rejects_invalid_worker_counts_before_restore(tmp_path, jobs):
     with pytest.raises(ValueError, match='positive integer'):
         registry.build(tmp_path, tmp_path / 'absent', tmp_path, tmp_path, tmp_path, jobs=jobs)
+
+
+@pytest.fixture
+def hosted_workspace(mixed_workspace, bundle, tmp_path, monkeypatch):
+    source, manifest, identity = bundle
+    publication = registry.publish(source, identity, tmp_path / 'hosted')
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    monkeypatch.setattr(packages, 'sdk_identity',
+                        lambda _: {'seal_sha256': manifest['sdk_seal'], 'target': manifest['target']})
+    data = json.loads(mixed_workspace.read_text())
+    app = data.pop('application')
+    app['dependencies'].append({'name': 'fixture.Top', 'package': 'top-v1', 'visibility': 'private'})
+    data['applications'] = {'Viewer': app}
+    data['binary_packages'] = [{'consumer': name, 'lock_file': name + '.json', 'store': 'store'}
+                               for name in ('Local', '@application.Viewer')]
+    mixed_workspace.write_text(json.dumps(data))
+    for entry in data['binary_packages']:
+        result, _ = package_cli(tmp_path, 'default', ['lock', '--workspace', mixed_workspace,
+            '--consumer', entry['consumer'], '--index-url', 'https://example.org/index.json',
+            '--index-sha256', publication['index_sha256'], '--provider', 'fixture.Top', identity])
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)['providers'] == {'fixture.Top': identity}
+        (tmp_path / entry['lock_file']).write_text(result.stdout)
+    calls = []
+
+    def download(url, **kwargs):
+        calls.append(url)
+        stream = (tmp_path / 'hosted' / url.removeprefix('https://example.org/')).open('rb')
+        stream.geturl = lambda: url
+        return stream
+
+    monkeypatch.setattr(registry, 'urlopen', download)
+    return sdk, mixed_workspace, calls
+
+
+def test_restore_workspace_shares_snapshot_and_archive_and_replays_offline(hosted_workspace):
+    sdk, workspace, calls = hosted_workspace
+    report = registry.restore_workspace(sdk, workspace)
+    assert report['consumers'] == ['@application.Viewer', 'Local']
+    assert report['selected'] == ['fixture.Leaf', 'fixture.Top', 'Local']
+    assert len(report['packages']) == 1 and not report['packages'][0]['cache_hit']
+    assert registry.restore_workspace(sdk, workspace, offline=True)['packages'][0]['cache_hit']
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize('case, message', [('store', 'relative workspace path'), ('overlap', 'disjoint'),
+    ('contract', 'contract differs'), ('snapshot', 'requested package content lock')])
+def test_restore_workspace_rejects_invalid_second_consumer_before_any_archive(hosted_workspace, case, message):
+    sdk, workspace, calls = hosted_workspace
+    data = json.loads(workspace.read_text())
+    entry = data['binary_packages'][0]
+    entry['store'] = {'store': '../outside', 'overlap': 'local'}.get(case, 'second-store')
+    path = workspace.parent / entry['lock_file']
+    lock = json.loads(path.read_text())
+    if case == 'contract':
+        lock['contract']['ownership'] = 'mrc'
+    if case == 'snapshot':
+        lock['providers']['fixture.Top'] = 'd' * 64
+    path.write_text(json.dumps(lock))
+    workspace.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match=message):
+        registry.restore_workspace(sdk, workspace)
+    assert all(url.endswith('index.json') for url in calls)
+    assert not (workspace.parent / 'store').exists()
+
+
+def test_publish_each_library_from_one_verified_build(publishable_graph, bundle):
+    sdk, build, store = publishable_graph
+    with pytest.raises(ValueError, match='built library products'):
+        packages.publish(sdk, build, store, libraries=True)
+    report = json.loads((build / 'build-report.json').read_bytes())
+    inventory = report['installation']
+    report['libraries'] = inventory['libraries'] = {'fixture.Top': 'top-v1', 'fixture.Leaf': 'leaf-v1'}
+    del inventory['content_sha256']
+    inventory['content_sha256'] = packages.content_hash(inventory)
+    packages.write_json(build / 'package-installation.json', inventory)
+    report['library_modules'] = {'fixture.Top': ['fixture.Top'], 'fixture.Leaf': ['fixture.Leaf']}
+    packages.write_json(build / 'build-report.json', report)
+    with pytest.raises(ValueError, match='built library dependencies'):
+        packages.publish(sdk, build, store, libraries=True)
+    assert not store.exists()
+    report['library_modules']['fixture.Top'].insert(0, 'fixture.Leaf')
+    packages.write_json(build / 'build-report.json', report)
+    result = packages.publish(sdk, build, store, libraries=True)
+    assert result == packages.publish(sdk, build, store, libraries=True)
+    assert result['libraries']['fixture.Top']['content_sha256'] == bundle[2]
+    leaf = result['libraries']['fixture.Leaf']
+    assert leaf['modules'] == ['fixture.Leaf']
+    assert list(packages.package_rows(packages.verify_package(Path(leaf['package']), leaf['content_sha256']))) == leaf['modules']

@@ -335,3 +335,140 @@ The build verifies each supplied package, stages the selected objects and
 interfaces, and checks them again before publication. Warm builds reuse unchanged
 copies. Publishing Top includes its entire selected dependency graph, so the next
 consumer can use the resulting package without either producer workspace.
+
+## Test workspace applications
+
+Save a JSON suite beside the workspace. The [log-summary suite](../../showcase/log-summary/tests.json)
+checks both a valid file and a diagnostic with an expected nonzero exit.
+Run these commands from the repository root with the development SDK activated.
+
+```sh
+objc3c-build --workspace showcase/log-summary/workspace.json \
+  --output-dir build/log-summary --test-suite showcase/log-summary/tests.json --jobs 2
+objc3c-build --workspace showcase/log-summary/workspace.json \
+  --output-dir build/log-summary --test-suite showcase/log-summary/tests.json --case invalid
+```
+
+Use `@application` for a single executable or the product name for a named
+application. Every case declares an argument array, UTF-8 standard input,
+exact standard output and error (including newlines), and an exit code from
+0 through 255. Signals always fail. The working directory is the workspace
+directory. Concurrent tests share that directory, so give cases distinct
+paths if they write files.
+
+Repeat `--case` to select several tests. For CI workers use
+`--test-shard 1 2` and `--test-shard 2 2` in separate output directories.
+The builder groups cases by product and splits the selected list into
+partitions differing by at most one case. Each worker compiles only the
+applications its partition uses. Give every partition at least one case.
+
+The builder links once per selected application, then runs up to `--jobs`
+cases concurrently. A mismatch returns failure after all cases finish.
+Collect `tests.xml` for JUnit, `tests.json` for the SDK, workspace, suite
+and executable digests, and `tests/` for raw output. The build report
+records compilation and linking independently so a test failure can reuse
+successful compilation on the next run.
+
+## Inspect incremental builds
+
+Pass `--explain` when building to include an `actions` object in the JSON
+summary. Each entry reports whether the builder compiled a file, staged an
+installed module or reused an earlier result. For a multi-file owner,
+`combine` separately records whether the builder relinked its relocatable
+object. A private helper edit can leave the primary file unchanged.
+
+On a compile miss, `changed` lists the input groups whose fingerprints
+changed. If the inputs still match, the builder identifies missing or altered
+outputs and tracked dependencies by path. Reuse still requires verifying
+the recorded files.
+
+Every successful build writes `compile_commands.json` in the output directory.
+The database contains the exact `objc3c` argument vector, working directory,
+source and object path for each selected translation unit, including reused
+files. Installed binary modules and inactive products have no entries.
+Tools reading the database need to understand the SDK compiler's module
+arguments. The build report records the database path and SHA-256 digest.
+
+## Build apps and distribute libraries together
+
+The [Parcel Quotes workspace](../../showcase/parcel-quotes/workspace.json)
+declares three named applications and the library they share. A workspace
+can combine `applications` with `libraries` when every product name is
+unique. Use the named form for applications in a mixed workspace.
+
+```sh
+cd showcase/parcel-quotes
+objc3c-build --workspace workspace.json --plan
+objc3c-build --workspace workspace.json --output-dir build --jobs 4 \
+  --product Parcel.Quotes --product Audit
+objc3c-package publish --build-dir build --store published --libraries
+```
+
+The plan lists each library's complete dependency order in `library_modules`.
+Each application links only its own modules. Shared providers compile once.
+With `--libraries`, publication verifies the entire build and emits a separate
+immutable package for each selected library, including its private dependencies.
+The JSON result maps each product to its identity, digest, modules and directory.
+Application-only dependencies stay out of these packages. Use `--module` for
+an explicit group of modules in a single package.
+
+## Split a test suite across CI workers
+
+From `showcase/parcel-quotes`, generate a GitHub Actions matrix without an
+installed SDK. Each row lists the products and cases assigned to one worker.
+
+```sh
+objc3c-build --workspace workspace.json --test-suite tests.json --test-matrix 2
+```
+
+Pass the JSON object to the job's `strategy.matrix` using `fromJSON`. On
+each worker, set `INDEX` and `COUNT` from the matching matrix fields.
+
+```sh
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --test-shard "$INDEX" "$COUNT" --jobs 4 --output-dir "worker-$INDEX"
+```
+
+Keep each worker's `tests.json`, `tests.xml` and `tests/` together. Download
+the artifacts into separate directories on the final worker and run the
+following command against the same checkout.
+
+```sh
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --check-reports worker-1 worker-2
+```
+
+The final worker requires every selected case exactly once and checks the
+product, exit status, raw stream files, SDK seal agreement, optimization,
+suite and workspace inputs. Use the same `--case` selection on all workers.
+Pass the same `--optimization` to execution and verification. The default
+is `O2`. The checker reads logs relative to each downloaded directory.
+
+List data files read at runtime in the suite's optional `fixtures` array,
+as in [log-summary](../../showcase/log-summary/tests.json). Paths are relative
+to the suite file. Fixture bytes contribute to the suite digest. The runner
+checks them before and after execution. Undeclared external inputs are outside
+this check.
+
+## Trace affected products and dependency paths
+
+Use workspace-relative paths, including paths of removed files, to see which
+products depend on a source root. Use a module name to trace a provider back
+to its consumers. Both commands operate offline without compiling.
+
+```sh
+cd showcase/parcel-quotes
+objc3c-build --workspace workspace.json --impact audit/policy.mm
+objc3c-build --workspace workspace.json --why-module Parcel.Quotes
+```
+
+The first command selects the audit application. The second shows all three
+applications and the library itself. Each edge records the locked identity,
+visibility, SPI grants when present, and the local files allowed to import
+that module. Private edges still propagate changes to downstream linkers.
+The report distinguishes direct owners from transitively affected modules.
+
+Unknown paths and installed package changes conservatively include all
+products. The query models declared dependencies. Use a full build for
+changes to the SDK, compiler flags or headers shared outside the declared
+package graph.

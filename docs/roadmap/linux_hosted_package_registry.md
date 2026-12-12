@@ -129,7 +129,41 @@ visibility and SPI grants. The workspace plan includes the lock file digest.
 The published result includes Top and its installed dependencies. Use the same
 optimization as the providers.
 
-Use `"consumer": "@application"` for a matching application lock. Each consumer
-can have one lock. When a single library imports both local and installed direct
-dependencies, use [explicit installed directories](linux_source_packages.md#import-installed-packages-into-local-libraries)
-for its binary dependencies.
+Use `"consumer": "@application"` for a matching application lock. Use
+`@application.Viewer` for a named product called `Viewer`.
+
+## Restore an entire workspace
+
+A consumer can mix local and hosted dependencies. List the local package
+manifests in `packages` and declare one registry entry per consumer in
+`binary_packages`. For example, a local library and a named application can
+share one store.
+
+```json
+[
+  { "consumer": "fixture.Top", "lock_file": "top.lock.json", "store": "installed" },
+  { "consumer": "@application.Viewer", "lock_file": "viewer.lock.json", "store": "installed" }
+]
+```
+
+Generate each lock from the workspace. Local dependencies stay pinned by the
+workspace manifests. The lock covers all remaining direct imports, including
+their visibility and SPI grants. Lock generation works before the store or
+the other lock files exist.
+
+```sh
+objc3c-package lock --workspace workspace.json --consumer fixture.Top --resolve \
+  --index-url "$INDEX_URL" --index-sha256 "$INDEX_SHA256" > top.lock.json
+objc3c-package lock --workspace workspace.json --consumer @application.Viewer --resolve \
+  --index-url "$INDEX_URL" --index-sha256 "$INDEX_SHA256" > viewer.lock.json
+objc3c-package restore --workspace workspace.json
+objc3c-package restore --workspace workspace.json --offline
+objc3c-build --workspace workspace.json --output-dir build --product Viewer
+```
+
+Restore checks all contracts and pinned indexes before fetching archives.
+Consumers sharing a store and snapshot fetch a common archive once. The
+command validates the assembled graph before reporting success. A failed
+transfer can leave verified packages available for retry. Keep stores separate
+from the SDK, source directories and manifest files. Offline replay requires
+the cached index and installed packages in each declared store.

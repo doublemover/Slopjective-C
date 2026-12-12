@@ -422,4 +422,6 @@ def test_workspace_index_records_independent_parcel_products(tmp_path, monkeypat
         {'source_path': 'quotes/audit/policy.mm', 'imports': ['Parcel.Quotes']},
     ]
     assert apps['application:parcel:Smoke']['source_path'] == 'quotes/producer/smoke/main.mm'
-    assert {edge['from_package_id'] for edge in edges if edge['to_package_id'] == 'workspace:parcel:Parcel.Quotes'} == set(apps)
+    assert {edge['from_package_id'] for edge in edges if edge['to_package_id'] == 'workspace:parcel:Parcel.Quotes'} == set(apps) | {'showcase:parcel'}
+    provider = next(row for row in packages if row['package_id'] == 'workspace:parcel:Parcel.Quotes')
+    assert provider['selected_by_application'] and provider['selected_by_library']

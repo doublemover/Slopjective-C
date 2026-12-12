@@ -9,14 +9,16 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+from typing import NamedTuple
 from urllib.parse import urljoin, urlsplit
 from urllib.request import urlopen
 
 if __package__:
-    from . import binary_packages as packages
+    from . import binary_packages as packages, source_graph as graph
     from .source_graph import source_package, validate_language_mode
 else:
     import binary_packages as packages
+    import build as graph
     from build import source_package, validate_language_mode
 
 LOCK_SCHEMA = 'objc3c.registry-lock.v1'
@@ -179,6 +181,22 @@ def pinned_index(url: str, signature: str, *, cached: bytes | None = None, offli
 
 def fetch_many(sdk: Path, index_url: str, index_sha256: str, requests: dict, store: Path,
                *, offline: bool, contract: dict | None = None) -> list[dict]:
+    plan = prepare_fetch(sdk, index_url, index_sha256, requests, store, offline=offline)
+    return install_plan(plan, contract=contract)
+
+
+class FetchPlan(NamedTuple):
+    url: str
+    pin: str
+    entries: dict
+    store: Path
+    offline: bool
+    cached_index: Path
+    cached: bytes | None
+    data: bytes
+
+
+def prepare_fetch(sdk, index_url, index_sha256, requests, store, *, offline, sdk_data=None) -> FetchPlan:
     """Check every requested identity against one snapshot before downloading any media."""
     http_url(index_url)
     packages.check_hash(index_sha256)
@@ -186,7 +204,8 @@ def fetch_many(sdk: Path, index_url: str, index_sha256: str, requests: dict, sto
         packages.check_hash(expected)
     sdk, store = sdk.resolve(strict=True), store.resolve()
     packages.disjoint(store, sdk)
-    sdk_data = packages.sdk_identity(sdk)
+    if sdk_data is None:
+        sdk_data = packages.sdk_identity(sdk)
     cache = store / '.registry'
     if cache.is_symlink():
         raise ValueError('registry index cache directory cannot be a symbolic link')
@@ -206,6 +225,11 @@ def fetch_many(sdk: Path, index_url: str, index_sha256: str, requests: dict, sto
         selected[expected] = entry
     if len({entry['optimization'] for entry in selected.values()}) != 1:
         raise ValueError('consumer packages must share the same optimization')
+    return FetchPlan(index_url, index_sha256, selected, store, offline, cached_index, cached, data)
+
+
+def install_plan(plan, *, contract=None):
+    index_url, index_sha256, selected, store, offline, cached_index, cached, data = plan
     results, rows = [], {}
     for expected, entry in selected.items():
         result, inspection = install_entry(index_url, index_sha256, expected, entry, store, offline=offline)
@@ -215,7 +239,7 @@ def fetch_many(sdk: Path, index_url: str, index_sha256: str, requests: dict, sto
     if contract is not None:
         packages.consumer_order(rows, contract, contract['dependencies'])
     if cached is None:
-        cache.mkdir(parents=True, exist_ok=True)
+        cached_index.parent.mkdir(parents=True, exist_ok=True)
         write_pinned_index(cached_index, data)
     return results
 
@@ -272,8 +296,16 @@ def validate_lock(value: dict) -> dict:
 
 
 def make_lock(application: Path, url: str, pin: str, providers: list, *, resolve: bool = False,
-              library: bool = False) -> dict:
-    if library:
+              library: bool = False, consumer: str | None = None) -> dict:
+    if consumer is not None:
+        _, _, _, local, applications, _ = graph.workspace_sources(application)
+        config = applications.get(consumer) or local.get(consumer)
+        if not config:
+            raise ValueError('registry lock requires a local consumer: ' + consumer)
+        direct = graph.hosted_dependencies(config, local)
+        if not direct:
+            raise ValueError('consumer has no hosted dependencies: ' + consumer)
+    elif library:
         config, _ = source_package(application.resolve(strict=True))
         direct = config['dependencies']
     else:
@@ -304,6 +336,41 @@ def make_lock(application: Path, url: str, pin: str, providers: list, *, resolve
 def read_lock(path: Path) -> tuple[dict, str]:
     data = path.read_bytes()
     return validate_lock(json.loads(data, object_pairs_hook=unique_fields)), hashlib.sha256(data).hexdigest()
+
+
+def restore_workspace(sdk: Path, workspace: Path, *, offline: bool = False) -> dict:
+    """Resolve shared stores once and validate the resulting graph before reporting success."""
+    workspace = workspace.resolve(strict=True)
+    data, _, manifests, local, applications, roots = graph.workspace_sources(workspace)
+    _, contracts, stores = graph.workspace_installs(
+        workspace.parent, data.get('binary_packages', []), manifests, restoring=True)
+    if not contracts:
+        raise ValueError('workspace has no registry locks')
+    graph.check_contracts(contracts, applications, local)
+    batches = {}
+    for name, lock in sorted(contracts.items()):
+        store = stores[name]
+        packages.disjoint(store, *roots, *manifests)
+        key = (lock['index_url'], lock['index_sha256'], store)
+        requests = batches.setdefault(key, {})
+        for edge in lock['contract']['dependencies']:
+            signature = lock['providers'][edge['name']]
+            requests.setdefault(signature, set()).add((edge['name'], edge['package']))
+
+    # Check every snapshot before the first archive transfer, including later stores.
+    plans = []
+    sdk_data = packages.sdk_identity(sdk.resolve(strict=True))
+    for (url, pin, store), requests in batches.items():
+        requests = {signature: sorted(edges) for signature, edges in sorted(requests.items())}
+        plans.append(prepare_fetch(sdk, url, pin, requests, store, offline=offline, sdk_data=sdk_data))
+    if len({entry['optimization'] for plan in plans for entry in plan.entries.values()}) != 1:
+        raise ValueError('workspace packages must share the same optimization')
+    results = [result for plan in plans for result in install_plan(plan)]
+    resolved = graph.load_graph(workspace)
+    if any(resolved['manifests'].get(path) != signature for path, signature in manifests.items()):
+        raise ValueError('workspace manifest or registry lock changed during restore')
+    return {'status': 'PASS', 'consumers': sorted(contracts), 'packages': results,
+            'workspace_sha256': manifests[workspace], 'selected': resolved['order']}
 
 
 def restore(sdk: Path, lock_file: Path, store: Path, *, offline: bool = False,

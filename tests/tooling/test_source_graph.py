@@ -751,3 +751,234 @@ def test_relocatable_link_reuse_damage_and_failure_preservation(tmp_path, monkey
         combine_objects(tmp_path, tmp_path, inputs, {}, cold)
     assert product.read_bytes() == b'combined'
     assert len(calls) == 3
+
+
+def write_suite(root, **cases):
+    path = root / 'suite.json'
+    path.write_text(json.dumps({'schema': 'objc3c.workspace-tests.v1', 'cases': {
+        name: {'product': 'Left', 'args': [], 'stdin': '', 'stdout': '', 'stderr': '', 'exit': 0, **overrides}
+        for name, overrides in cases.items()}}))
+    return path
+
+
+@pytest.mark.parametrize('case', [
+    {'exit': True}, {'exit': -1}, {'exit': 256}, {'args': 'x'}, {'args': ['a\0b']},
+    {'stdin': 42}, {'stdout': None}, {'stderr': []}, {'product': '../app'}, {'extra': 1},
+])
+def test_invalid_case_rejected_even_if_unselected(tmp_path, case):
+    from scripts.objc3c_toolchain.source_graph import read_suite
+    with pytest.raises(ValueError):
+        read_suite(write_suite(tmp_path, Good={}, Other=case), ('Good',))
+
+
+def test_shards_balance_cases_and_group_products(tmp_path):
+    from scripts.objc3c_toolchain.source_graph import read_suite
+    suite = write_suite(tmp_path, A={}, B={'product': 'Right'}, C={}, D={'product': 'Right'}, E={'product': 'Right'})
+    first, pin = read_suite(suite, (), (1, 2))
+    second, other = read_suite(suite, (), (2, 2))
+    assert pin == other
+    assert list(first) == ['A', 'C']
+    assert list(second) == ['B', 'D', 'E']
+    for selection, shard in [((), (0, 2)), ((), (3, 2)), (('A',), (1, 2)), (('X',), ()), (('A', 'A'), ())]:
+        with pytest.raises(ValueError):
+            read_suite(suite, selection, shard)
+
+
+def test_suite_collects_all_failures_and_raw_streams(tmp_path, applications, monkeypatch):
+    from scripts.objc3c_toolchain import source_graph
+    import xml.etree.ElementTree as ET
+
+    output = tmp_path / 'out'
+    suite = write_suite(tmp_path, Pass={'args': ['a b'], 'stdin': 'one\n', 'stdout': 'one\na b', 'exit': 2},
+                        Fail={'product': 'Right', 'stdout': 'x'}, Signal={'args': ['signal']})
+    program = tmp_path / 'program'
+    program.write_text(f'#!{sys.executable}\n' + """import os, signal, sys
+if len(sys.argv) == 1:
+    sys.stderr.buffer.write(b'bad\\xff')
+elif sys.argv[1] == 'signal':
+    os.kill(os.getpid(), signal.SIGTERM)
+else:
+    print(sys.stdin.read() + sys.argv[1], end='')
+    sys.exit(2)
+""")
+    program.chmod(0o755)
+
+    def build(sdk, graph, output, optimization, jobs, execute):
+        assert not execute
+        return {'applications': {key.removeprefix(APP + '.'): {'executable': str(program),
+                'executable_sha256': source_graph.digest(program)} for key in graph['applications']},
+                'workspace_plan_sha256': 'a' * 64, 'sdk_seal': 'b' * 64}
+
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    monkeypatch.setattr(source_graph, '_build', build)
+    with pytest.raises(ValueError, match='2 workspace tests failed'):
+        build_graph(sdk, applications, output, jobs=3, test_suite=suite)
+    rows = json.loads((output / 'tests.json').read_text())['cases']
+    assert list(rows) == ['Fail', 'Pass', 'Signal']
+    assert len(rows['Fail']['errors']) == 2 and not rows['Pass']['errors']
+    assert rows['Signal']['exit'] < 0
+    assert (output / 'tests/Fail.stderr').read_bytes() == b'bad\xff'
+    assert ET.parse(output / 'tests.xml').getroot().get('failures') == '2'
+    report = build_graph(sdk, applications, output, test_suite=suite, cases=('Pass',))
+    assert list(report['applications']) == ['Left']
+    assert report['tests']['count'] == 1
+    assert ET.parse(output / 'tests.xml').getroot().get('failures') == '0'
+
+
+def test_compile_database_keeps_exact_argument_vectors_and_excludes_installed_and_inactive(tmp_path):
+    from scripts.objc3c_toolchain.source_graph import compilation_database, build_actions
+    argv = ['objc3c', 'name with "quotes".mm', '--emit-object', 'objects/primary.o', '--', '-std=c++20']
+    nodes = {'Installed': {'binary_sha256': 'a' * 64, 'reused': False},
+             'Local': {'argv': argv, 'reused': False, 'primary_reused': True, 'combined': {'reused': False}}}
+    assert compilation_database(nodes, tmp_path) == [
+        {'file': argv[1], 'output': argv[3], 'arguments': argv, 'directory': str(tmp_path)}]
+    assert build_actions(nodes) == {
+        'Installed': {'action': 'stage', 'changed': []},
+        'Local': {'action': 'reuse', 'changed': [], 'combine': 'link'}}
+
+
+def test_explain_distinguishes_recipe_inputs_and_artifacts(tmp_path):
+    from scripts.objc3c_toolchain.source_graph import rebuild_reasons
+    old = {'sources': 'a', 'imports': 'b', 'recipe': 'c'}
+    header = tmp_path / 'header.h'
+    obj = tmp_path / 'module.o'
+    header.write_bytes(b'new')
+    saved = {'fingerprints': old, 'dependencies': {str(header): hashlib.sha256(b'old').hexdigest()},
+             'outputs': {str(obj): hashlib.sha256(b'obj').hexdigest()}}
+    assert rebuild_reasons({}, old) == ['first build']
+    assert rebuild_reasons(saved, {**old, 'imports': 'd', 'recipe': 'e'}) == ['imports', 'recipe']
+    assert rebuild_reasons(saved, old) == [f'outputs: {obj}', f'dependencies: {header}']
+    obj.write_bytes(b'obj')
+    assert rebuild_reasons(saved, old) == [f'dependencies: {header}']
+
+
+def test_named_apps_and_library_products_share_exact_closures(applications):
+    edit(applications, lambda data: data.update(libraries=[{'name': 'fixture.Top', 'package': 'top-v1'}]))
+    plan = workspace_plan(applications)
+    assert plan['library_modules']['fixture.Top'] == ['fixture.Leaf', 'fixture.Left', 'fixture.Right', 'fixture.Top']
+    assert plan['selected'] == plan['library_modules']['fixture.Top']
+    assert plan['applications']['Right']['link_order'] == ['fixture.Leaf', 'fixture.Right']
+    library = workspace_plan(applications, products=('fixture.Top',))
+    assert 'applications' not in library
+    assert library['libraries'] == plan['libraries']
+    app = workspace_plan(applications, products=('Right',))
+    assert 'libraries' not in app and app['selected'] == ['fixture.Leaf', 'fixture.Right']
+    both = workspace_plan(applications, products=('Right', 'fixture.Top'))
+    assert both['selected'] == ['fixture.Leaf', 'fixture.Right', 'fixture.Left', 'fixture.Top']
+    assert both['library_modules'] == plan['library_modules']
+    assert list(both['applications']) == ['Right']
+
+
+def test_library_product_cannot_shadow_application(applications):
+    def collide(data):
+        data['applications']['fixture.Top'] = data['applications'].pop('Left')
+        data['libraries'] = [{'name': 'fixture.Top', 'package': 'top-v1'}]
+    edit(applications, collide)
+    with pytest.raises(ValueError, match='ambiguous library and application'):
+        workspace_plan(applications, products=('Right',))
+
+
+def test_suite_matrix_and_relocated_report_validation(applications, tmp_path, monkeypatch):
+    from scripts.objc3c_toolchain import source_graph as graph
+    suite = write_suite(tmp_path, Alpha={}, Beta={'product': 'Right'}, Gamma={})
+    matrix = graph.suite_matrix(applications, suite, 2)
+    assert matrix['include'] == [
+        {'index': 1, 'count': 2, 'cases': ['Alpha'], 'products': ['Left']},
+        {'index': 2, 'count': 2, 'cases': ['Beta', 'Gamma'], 'products': ['Left', 'Right']}]
+    for count in (0, 4):
+        with pytest.raises(ValueError, match='matrix size'):
+            graph.suite_matrix(applications, suite, count)
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+
+    def build(sdk, selected, output, optimization, jobs, execute):
+        return {'applications': {key.removeprefix(APP + '.'): {'executable': '/bin/true',
+                'executable_sha256': graph.digest(Path('/bin/true'))} for key in selected['applications']},
+                'workspace_plan_sha256': 'a' * 64, 'sdk_seal': 'b' * 64}
+
+    monkeypatch.setattr(graph, '_build', build)
+    directories = []
+    for row in matrix['include']:
+        output = tmp_path / 'worker'
+        build_graph(sdk, applications, output, test_suite=suite, test_shard=(row['index'], row['count']))
+        directories.append(output.rename(tmp_path / str(row['index'])))
+    verify = graph.check_reports
+    first, second = directories
+    assert verify(applications, suite, directories[::-1], 'O2')['cases'] == ['Alpha', 'Beta', 'Gamma']
+    with pytest.raises(ValueError, match='missing test'):
+        verify(applications, suite, [first], 'O2')
+    with pytest.raises(ValueError, match='duplicate test'):
+        verify(applications, suite, [first, first], 'O2')
+    with pytest.raises(ValueError, match='stale'):
+        verify(applications, suite, directories, 'O0')
+    path = second / 'tests.json'
+    original = path.read_bytes()
+    edit(path, lambda data: data.update(sdk_seal='f' * 64))
+    with pytest.raises(ValueError, match='different SDKs'):
+        verify(applications, suite, directories, 'O2')
+    path.write_bytes(original)
+    edit(path, lambda data: data['cases']['Gamma'].update(exit=1))
+    with pytest.raises(ValueError, match='result differs'):
+        verify(applications, suite, directories, 'O2')
+    path.write_bytes(original)
+    stream = first / 'tests/Alpha.stderr'
+    stream.write_bytes(b'extra')
+    with pytest.raises(ValueError, match='stderr differs'):
+        verify(applications, suite, directories, 'O2')
+    stream.write_bytes(b'')
+    moved = tmp_path / 'copy'
+    shutil.copytree(applications.parent, moved)
+    assert verify(moved / applications.name, suite, directories, 'O2')['reports'] == 2
+    (moved / 'clientLeft/main.m').write_text('int main() { return 1; }')
+    with pytest.raises(ValueError, match='stale'):
+        verify(moved / applications.name, suite, directories, 'O2')
+
+
+def test_test_suite_identity_tracks_fixture_bytes_across_relocation(tmp_path):
+    from scripts.objc3c_toolchain.source_graph import read_suite
+    root = tmp_path / 'original'
+    root.mkdir()
+    suite = write_suite(root, Example={})
+    (root / 'input.txt').write_bytes(b'one')
+    edit(suite, lambda data: data.update(fixtures=['input.txt']))
+    _, pin = read_suite(suite, ())
+    moved = tmp_path / 'moved'
+    shutil.copytree(root, moved)
+    assert read_suite(moved / suite.name, ())[1] == pin
+    (root / 'input.txt').write_bytes(b'two')
+    assert read_suite(suite, ())[1] != pin
+    for invalid in ([], 'input.txt', ['input.txt', 'input.txt'], ['suite.json'], ['../moved/input.txt']):
+        edit(suite, lambda data: data.update(fixtures=invalid))
+        with pytest.raises(ValueError):
+            read_suite(suite, ())
+
+
+def test_dependency_impact_includes_private_edges_and_library_roots(applications):
+    from scripts.objc3c_toolchain.source_graph import dependency_impact
+    edit(applications, lambda data: data.update(libraries=[{'name': 'fixture.Top', 'package': 'top-v1'}]))
+    leaf = dependency_impact(applications, modules=['fixture.Leaf'])
+    assert leaf['products'] == ['Left', 'Right', 'fixture.Top']
+    assert {row['consumer']: row['visibility'] for row in leaf['edges'] if row['name'] == 'fixture.Leaf'} == {
+        'fixture.Left': 'public', 'fixture.Right': 'private'}
+    right = dependency_impact(applications, ['right/deleted-header.h'])
+    assert right['products'] == ['Right', 'fixture.Top']
+    assert right['affected_modules'] == ['fixture.Right', 'fixture.Top']
+    assert dependency_impact(applications, ['clientRight/main.m'])['products'] == ['Right']
+    assert dependency_impact(applications, ['clientLeft/main.m', 'clientRight/main.m'])['libraries'] == []
+    assert dependency_impact(applications, ['workspace.json'])['products'] == leaf['products']
+    assert dependency_impact(applications, ['unknown.h'])['global_inputs'] == ['unknown.h']
+    with pytest.raises(ValueError, match='workspace relative'):
+        dependency_impact(applications, ['../outside'])
+    with pytest.raises(ValueError, match='unknown workspace modules'):
+        dependency_impact(applications, modules=['Missing'])
+
+
+def test_dependency_impact_identifies_actual_importing_translation_units():
+    from scripts.objc3c_toolchain.source_graph import dependency_impact
+    workspace = Path(__file__).resolve().parents[2] / 'showcase/parcel-quotes/workspace.json'
+    impact = dependency_impact(workspace, modules=['Parcel.Quotes'])
+    assert impact['libraries'] == ['Parcel.Quotes']
+    assert impact['applications'] == ['Audit', 'Quotes', 'Smoke']
+    assert next(row for row in impact['edges'] if row['consumer'] == '@application.Audit')['importing_files'] == [
+        'audit/policy.mm']
