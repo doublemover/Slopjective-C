@@ -20,12 +20,12 @@ import time
 import xml.etree.ElementTree as ET
 
 if __package__:
-    from .sdk_example import coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, discover_lookup, dependencies, digest, environment, hashes, reusable, verify_installed_sdk, write_json
+    from .sdk_example import ToolFailure, diagnostic_log, tool_results, coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, discover_lookup, dependencies, digest, environment, hashes, reusable, verify_installed_sdk, write_json
 else:
     # Standalone helpers live in a sealed, possibly user-owned SDK. Keep
     # bytecode out of that installation without changing library callers.
     sys.dont_write_bytecode = True
-    from sdk_example import coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, discover_lookup, dependencies, digest, environment, hashes, reusable, verify_installed_sdk, write_json
+    from sdk_example import ToolFailure, diagnostic_log, tool_results, coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, discover_lookup, dependencies, digest, environment, hashes, reusable, verify_installed_sdk, write_json
 
 MAX_EXPORT_NAMES = 4096
 WORKSPACE = 'objc3c.source-workspace.v4'
@@ -437,17 +437,29 @@ def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
             if selected is None:
                 raise ValueError(f'package identity lock cannot be resolved: {edge}, missing package {expected!r}')
             if selected['package'] != expected:
+                provider = selected['manifest'].relative_to(root).as_posix()
                 raise ValueError(f'package identity lock cannot be resolved: {edge}, '
-                                 f'expected {expected!r}, declared {selected["package"]!r}')
+                                 f'expected {expected!r}, declared {selected["package"]!r} '
+                                 f'[{dependency["visibility"]}, provider {provider}]')
             for mode in ('language', 'standard', 'ownership'):
                 if selected[mode] != config[mode]:
-                    raise ValueError(f'{mode} lock differs across package edge: {edge}')
+                    provider = selected['manifest'].relative_to(root).as_posix()
+                    raise ValueError(f'{mode} lock differs across package edge: {edge}, '
+                                     f'expected {config[mode]!r}, declared {selected[mode]!r} '
+                                     f'[{dependency["visibility"]}, provider {provider}]')
             visit(name)
 
     def visit(name):
         if name in active:
-            cycle = ' -> '.join([*list(active)[active[name]:], name])
-            raise ValueError(f'cyclic source-package dependency: {cycle}')
+            chain = [*list(active)[active[name]:], name]
+            cycle = ' -> '.join(chain)
+            details = []
+            for owner, target in zip(chain, chain[1:]):
+                config = packages[owner]
+                manifest = config['manifest'].relative_to(root).as_posix()
+                edge = next(dep for dep in config['dependencies'] if dep['name'] == target)
+                details.append(f'{manifest} imports {target} ({edge["package"]}, {edge["visibility"]})')
+            raise ValueError(f'cyclic source-package dependency: {cycle}\n' + '\n'.join(details))
         if name not in visited:
             active[name] = len(active)
             visit_edges(name, packages[name])
@@ -996,7 +1008,14 @@ def _build_nodes(configs, compile_node, jobs):
             finished, _ = wait(active, return_when=FIRST_COMPLETED)
             for completed in sorted(finished, key=active.__getitem__):
                 name = active.pop(completed)
-                results[name] = completed.result()
+                try:
+                    results[name] = completed.result()
+                except ToolFailure:
+                    # Stop scheduling dependents but report siblings already running.
+                    pending = {owner: sibling for sibling, owner in active.items()}
+                    pending[name] = completed
+                    tool_results(dict(sorted(pending.items())))
+                    raise
                 schedule.done(name)
             ready.extend(schedule.get_ready())
     return {name: results[name] for name in configs}
@@ -1012,7 +1031,7 @@ def combine_objects(sdk: Path, directory: Path, objects: list[Path], env: dict, 
         return {**saved, 'reused': True}
     with tempfile.TemporaryDirectory(dir=directory) as scratch:
         candidate = Path(scratch) / 'module.o'
-        with (directory / 'combine.log').open('w') as stream:
+        with diagnostic_log(f'combining {directory.name}', directory / 'combine.log') as stream:
             subprocess.run([*command, '-o', str(candidate)], env=env, stdout=stream,
                            stderr=subprocess.STDOUT, check=True)
         if hashes(objects) != inputs:
@@ -1034,15 +1053,13 @@ def link_applications(sdk: Path, output: Path, directories: dict, orders: dict, 
                        '-fuse-ld=lld', *objects, '-L' + str(sdk / 'lib'), *runtime_link_flags(sdk),
                        '-Wl,-rpath,' + str(sdk / 'lib'), '-o', str(candidate)]
             log = directories[key] / 'link.log'
-            with log.open('w') as stream:
+            with diagnostic_log(f'{key} link', log) as stream:
                 result = subprocess.run(command, env=env, stdout=stream, stderr=subprocess.STDOUT)
-            if result.returncode:
-                print(f'{key} link failed, see {log}', file=sys.stderr)
                 result.check_returncode()
             return candidate
 
         with ThreadPoolExecutor(max_workers=min(jobs, len(orders))) as workers:
-            candidates = dict(zip(orders, workers.map(link, orders), strict=True))
+            candidates = tool_results({key: workers.submit(link, key) for key in orders})
         products = {}
         for key, candidate in candidates.items():
             executable = (output if key == APP else directories[key]) / 'application.bin'
@@ -1265,11 +1282,11 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
             log = directory / 'compile.log'
             outcome = directory / 'compile-result.json'
             outcome.unlink(missing_ok=True)
-            with log.open('w') as stream:
+            with diagnostic_log(f'compiling {name}', log) as stream:
                 completed = subprocess.run(command, cwd=output, env=env, stdout=stream,
                                            stderr=subprocess.STDOUT, check=False)
-            outcome.write_text(json.dumps({'argv': command, 'exit_code': completed.returncode}) + '\n')
-            completed.check_returncode()
+                outcome.write_text(json.dumps({'argv': command, 'exit_code': completed.returncode}) + '\n')
+                completed.check_returncode()
             tracked = dependencies(depfile, output) + list(map(Path, inputs[name])) + imported_inputs
             node = {'key': key, 'reused': False, 'argv': command,
                     'header_lookup': lookup_inputs, 'fingerprints': fingerprints, 'changed': changed,

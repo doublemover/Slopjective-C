@@ -104,8 +104,11 @@ def test_workspace_cycle_reports_every_edge_independently_of_manifest_order(work
     edit(workspace.parent / 'leaf/package.json', lambda data: data.update(dependencies=[
         {'name': 'fixture.Top', 'package': 'top-v1', 'visibility': 'private'}]))
     error = r'cyclic source-package dependency: fixture.Leaf -> fixture.Top -> fixture.Left -> fixture.Leaf'
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(ValueError, match=error) as failure:
         workspace_plan(workspace)
+    assert 'leaf/package.json imports fixture.Top (top-v1, private)' in str(failure.value)
+    assert 'top/package.json imports fixture.Left' in str(failure.value)
+    assert 'left/package.json imports fixture.Leaf' in str(failure.value)
     edit(workspace, lambda data: data['packages'].reverse())
     with pytest.raises(ValueError, match=error):
         workspace_plan(workspace)
@@ -1082,3 +1085,39 @@ def test_failed_selection_is_disjoint_and_cannot_become_full_suite(applications,
     write_suite(tmp_path, C={'stdout': 'changed'})
     with pytest.raises(ValueError, match='stale'):
         run('C')
+
+
+def test_compiler_diagnostics_preserve_sibling_locations_and_exit_codes(tmp_path):
+    from scripts.objc3c_toolchain.sdk_example import diagnostic_log, ToolFailure
+    barrier = Barrier(2, timeout=5)
+    configs = {'Z': {'dependencies': []}, 'A': {'dependencies': []},
+               'Blocked': {'dependencies': [{'name': 'A'}]}}
+
+    def compile_node(name, config, imports):
+        assert name != 'Blocked'
+        barrier.wait()
+        with diagnostic_log('compiling ' + name, tmp_path / (name + '.log')) as stream:
+            stream.write(f'{name}.mm:7:11: error: unknown module\n')
+            raise subprocess.CalledProcessError(2 if name == 'A' else 1, ['tool', name])
+
+    with pytest.raises(ToolFailure) as failure:
+        _build_nodes(configs, compile_node, 2)
+    assert failure.value.returncode == 2 and failure.value.cmd == ['tool', 'A']
+    text = str(failure.value)
+    assert text.index('A.mm:7:11: error') < text.index('Z.mm:7:11: error')
+    assert 'exit 1' in text and 'exit 2' in text
+    assert text.count('unknown module') == 2
+
+
+def test_preprocessor_failure_only_echoes_current_diagnostics(tmp_path):
+    from scripts.objc3c_toolchain.sdk_example import diagnostic_log, ToolFailure
+    log = tmp_path / 'lookup.log'
+    log.write_text('old interface warning\n')
+    with pytest.raises(ToolFailure) as failure:
+        with diagnostic_log('lookup', log, command=['clang', 'long-flags']) as stream:
+            stream.buffer.write(b'file.m:3:1: fatal error: missing header \xff\n')
+            raise subprocess.CalledProcessError(-6, ['clang'])
+    message = str(failure.value)
+    assert 'signal 6' in message and 'file.m:3:1: fatal error: missing header' in message
+    assert 'old interface' not in message and 'long-flags' not in message
+    assert b'long-flags' in log.read_bytes() and b'\xff' in log.read_bytes()

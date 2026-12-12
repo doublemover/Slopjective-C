@@ -349,6 +349,8 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
             diagnostic = "module declaration 'fixture.Unexpected' does not match the selected package module 'fixture.Leaf'"
             code = require_private_visibility_exit(
                 rejected, module_object.with_name('compile-result.json'), retained_log, diagnostic)
+            if diagnostic not in rejected.stdout or leaf.name + ':' not in rejected.stdout:
+                raise ValueError('module identity error missing source location or explanation on the CLI')
             if (hashlib.sha256(module_object.read_bytes()).hexdigest() != previous_object or
                     (build / 'build-report.json').exists()):
                 raise ValueError('module declaration mismatch replaced a previously admitted package')
@@ -371,6 +373,8 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
         diagnostic = ("error: use of undeclared identifier 'right'" if language == 'c++' else
             "error: module-qualified name '@fixture.Right.right' refers to a module that is not imported")
         code = require_private_visibility_exit(rejected, build / 'application/compile-result.json', retained_log, diagnostic)
+        if diagnostic not in rejected.stdout or app.name + ':' not in rejected.stdout:
+            raise ValueError('private import error missing source location or explanation on the CLI')
         if (hashlib.sha256(obj.read_bytes()).hexdigest() != before or
                 (build / 'build-report.json').exists()):
             raise ValueError('private transitive visibility did not reject with the object preserved')

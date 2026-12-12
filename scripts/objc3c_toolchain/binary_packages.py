@@ -20,11 +20,11 @@ import zipfile
 import zlib
 
 if __package__:
-    from .sdk_example import coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, dependencies, digest, environment, hashes, verify_installed_sdk, write_json
+    from .sdk_example import diagnostic_log, tool_results, coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, dependencies, digest, environment, hashes, verify_installed_sdk, write_json
     from .source_graph import NAME, fields, implementation_sources, locks, source_inputs, unit_dependencies, validate_mode, validate_provider, validate_exports, within
 else:
     sys.dont_write_bytecode = True
-    from sdk_example import coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, dependencies, digest, environment, hashes, verify_installed_sdk, write_json
+    from sdk_example import diagnostic_log, tool_results, coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, dependencies, digest, environment, hashes, verify_installed_sdk, write_json
     from build import NAME, fields, implementation_sources, locks, source_inputs, unit_dependencies, validate_mode, validate_provider, validate_exports, within
 
 SCHEMA = 'objc3c.binary-package.v3'
@@ -635,12 +635,13 @@ def consume(sdk: Path, package: Path, expected: str, application: Path, output: 
             depfiles.append(depfile)
 
         def invoke(index):
-            with (output / f'command-{index}.log').open('w') as stream:
+            phase = f'compiling {commands[index][1]}' if index < len(objects) else 'linking consumer'
+            with diagnostic_log(phase, output / f'command-{index}.log') as stream:
                 subprocess.run(commands[index], cwd=output, env=env, stdout=stream,
                                stderr=subprocess.STDOUT, check=True)
 
         with ThreadPoolExecutor(max_workers=min(jobs, len(commands))) as workers:
-            list(workers.map(invoke, range(len(commands))))
+            tool_results({index: workers.submit(invoke, index) for index in range(len(commands))})
         tracked = hashes(path for dep in depfiles for path in dependencies(dep, output))
         commands.append([str(sdk / 'bin/clang++'), '--no-default-config', '--target=' + target,
                          '-fuse-ld=lld', *map(str, objects), *[str(directory / 'module.o') for directory in modules.values()],

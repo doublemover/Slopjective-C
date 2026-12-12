@@ -67,8 +67,18 @@ module, and SPI grants apply only to their explicit locks. Paths are
 relative to the workspace. The report hashes those manifests and gives the plan
 its own SHA-256. The subsequent build records that SHA-256, including on a warm
 parallel run. Lock failures identify the importing node, relative manifest and
-expected identity. Cycle diagnostics list the complete cycle. Planning needs no
-SDK or output directory.
+expected identity. A mismatched identity also shows the declared identity,
+visibility and provider manifest. Cycle diagnostics list the complete cycle
+and identify the manifest, package and visibility of each import. Planning
+needs no SDK or output directory.
+
+Build failures print the native diagnostic and the path to the full log.
+For a missing header, look in `lookup.log` for the preprocessing command.
+For an invalid import, `compile.log` contains the compiler output and
+`compile-result.json` records the command and exit status. Parallel builds
+report errors from the other compilers already running in stable module
+order. The builder skips dependent work after a failed compile. Relocatable
+links write `combine.log` and application links write `link.log`.
 
 The v4 manifests require every mode field and reject earlier versions. Supported modes are:
 
