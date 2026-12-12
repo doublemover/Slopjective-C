@@ -590,3 +590,22 @@ def test_concurrent_preview_cache_acquisition_downloads_once(tmp_path, monkeypat
     assert {source for _, source in results} == {'cache', 'download'}
     assert len(transfers) == 1
     assert all(path.read_bytes() == data for path, _ in results)
+
+
+@pytest.mark.parametrize('stage', ['source', 'pch'])
+def test_c17_pr_requires_both_complete_execution_traces(tmp_path, stage):
+    from scripts.objc3c_toolchain.qualify_native_async_packages import OWNED_TRACE
+
+    raw = {'status': 'PASS', 'sdk_seal': 'seal', 'modules': {'fixture.CFrame': {}},
+           'installation': {'optimization': 'O2'}, 'nodes': {'@application': {}, 'fixture.CFrame': {}}}
+    (tmp_path / 'build-report.json').write_text(json.dumps(raw))
+    record = {'commands': [{'name': 'package', 'exit_code': 0, 'timed_out': False}]}
+    for name in ('source', 'pch'):
+        (tmp_path / (name + '.log')).write_text(OWNED_TRACE)
+    log = tmp_path / (stage + '.log')
+    log.write_text(OWNED_TRACE.replace('DROP_ERROR\n', ''))
+    with pytest.raises(ValueError, match='lifecycle trace'):
+        pr_installed._verify_case('async-c-frame-packages', tmp_path, record, 'seal')
+    log.write_text(OWNED_TRACE)
+    with pytest.raises(ValueError, match='C17 frame PR replay'):
+        pr_installed._verify_case('async-c-frame-packages', tmp_path, record, 'seal')

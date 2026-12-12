@@ -1,6 +1,12 @@
 #include <assert.h>
 #include <objc3c/runtime/objc3_runtime_services.h>
 #include <string.h>
+#ifdef C_FRAME_TRACE
+#include <stdio.h>
+#endif
+#ifdef NDEBUG
+#error "C frame qualification requires active lifecycle assertions"
+#endif
 #if !__has_feature(objc_arc)
 #include <objc/runtime.h>
 #include <objc/objc-arc.h>
@@ -23,6 +29,10 @@ enum owned_route {
   DESTROY_WHILE_SUSPENDED,
   RETURN_OWNED,
   THROW_OWNED,
+  DROP_RESULT,
+  DROP_ERROR,
+  COPY_RESULT_TWICE,
+  RETAIN_ERROR_TWICE,
 };
 
 static objc3_async_frame make_owned_frame(int fail, const void **identity) {
@@ -46,10 +56,13 @@ static void exercise_owned_frame(enum owned_route route) {
   const unsigned entered = C_FRAME_API(c_frame_owned_entered)();
   const unsigned cleaned = C_FRAME_API(c_frame_owned_cleaned)();
   const void *identity;
-  void *result = 0;
-  objc3_error_t *error = 0;
+  const int returns = route == RETURN_OWNED || route == DROP_RESULT || route == COPY_RESULT_TWICE;
+  const int throws_error = route == THROW_OWNED || route == DROP_ERROR || route == RETAIN_ERROR_TWICE;
+  const objc3_value_ops *ops = objc3_async_reference_ops(OBJC3_ASYNC_OBJECT);
+  void *result = 0, *second_result = 0;
+  objc3_error_t *error = 0, *second_error = 0;
   @autoreleasepool {
-    objc3_async_frame frame = make_owned_frame(route == THROW_OWNED, &identity);
+    objc3_async_frame frame = make_owned_frame(throws_error, &identity);
     assert(C_FRAME_API(c_frame_owned_destroyed)(0) == receiver);
     assert(C_FRAME_API(c_frame_owned_destroyed)(1) == argument);
     assert(C_FRAME_API(c_frame_owned_entered)() == entered);
@@ -66,6 +79,12 @@ static void exercise_owned_frame(enum owned_route route) {
       assert(objc3_async_frame_start(&frame, actor ? 0 : executor, actor, &task) ==
              OBJC3_SERVICE_OK);
       assert(!frame.context);
+      const objc3_async_result_type *type = 0;
+      assert(objc3_task_get_result_type(task, &type) == OBJC3_SERVICE_OK);
+      assert(type->kind == OBJC3_ASYNC_OBJECT);
+      void *untouched = &identity;
+      assert(objc3_task_copy_result(task, type, ops, &untouched) == OBJC3_SERVICE_NOT_READY);
+      assert(untouched == &identity);
       uint32_t count = 0;
       if (route != CANCEL_BEFORE_ENTRY) {
         assert(objc3_executor_pump(executor, 1, &count) == OBJC3_SERVICE_OK);
@@ -77,6 +96,8 @@ static void exercise_owned_frame(enum owned_route route) {
         objc3_completion pending = {0};
         assert(objc3_task_get_completion(task, &pending) ==
                OBJC3_SERVICE_NOT_READY);
+        assert(objc3_task_copy_result(task, type, ops, &untouched) == OBJC3_SERVICE_NOT_READY);
+        assert(untouched == &identity);
       }
       if (actor) {
         // Reject the cancelled frame's resume so destruction runs in place.
@@ -92,25 +113,39 @@ static void exercise_owned_frame(enum owned_route route) {
       assert(objc3_executor_pump(executor, 100, &count) == OBJC3_SERVICE_OK);
       objc3_completion completion = {0};
       assert(objc3_task_get_completion(task, &completion) == OBJC3_SERVICE_OK);
-      if (route == RETURN_OWNED) {
+      // Late cancellation must preserve the published completion and its payload.
+      objc3_task_request_cancel(task);
+      objc3_completion again = {0};
+      assert(objc3_task_get_completion(task, &again) == OBJC3_SERVICE_OK);
+      assert(again.kind == completion.kind && again.error == completion.error &&
+             again.payload == completion.payload);
+      if (returns) {
         assert(completion.kind == OBJC3_COMPLETION_SUCCESS);
         assert(completion.has_payload && !completion.error);
-        const objc3_async_result_type *type = 0;
-        assert(objc3_task_get_result_type(task, &type) == OBJC3_SERVICE_OK);
-        assert(type->kind == OBJC3_ASYNC_OBJECT);
-        assert(objc3_task_copy_result(task, type,
-            objc3_async_reference_ops(OBJC3_ASYNC_OBJECT), &result) ==
-            OBJC3_SERVICE_OK);
-        assert(result == identity);
-      } else if (route == THROW_OWNED) {
+        if (route != DROP_RESULT) {
+          assert(objc3_task_copy_result(task, type, ops, &result) == OBJC3_SERVICE_OK);
+          assert(result == identity);
+          if (route == COPY_RESULT_TWICE) {
+            assert(objc3_task_copy_result(task, type, ops, &second_result) == OBJC3_SERVICE_OK);
+            assert(second_result == identity);
+          }
+        }
+      } else if (throws_error) {
         assert(completion.kind == OBJC3_COMPLETION_ERROR);
         assert(completion.error && !completion.has_payload);
-        error = objc3_error_retain(completion.error);
-        assert(__objc3_task_error_object(error) == identity);
+        assert(objc3_task_copy_result(task, type, ops, &untouched) == OBJC3_SERVICE_FAILED);
+        if (route != DROP_ERROR) {
+          error = objc3_error_retain(completion.error);
+          assert(__objc3_task_error_object(error) == identity);
+          if (route == RETAIN_ERROR_TWICE)
+            second_error = objc3_error_retain(completion.error);
+        }
       } else {
         assert(completion.kind == OBJC3_COMPLETION_CANCELLED);
-        assert(!completion.has_payload);
+        assert(!completion.has_payload && !completion.error);
+        assert(objc3_task_copy_result(task, type, ops, &untouched) == OBJC3_SERVICE_CANCELLED);
       }
+      assert(untouched == &identity);
       objc3_task_release(task);
       if (actor) {
         assert(objc3_actor_join(actor) == OBJC3_SERVICE_OK);
@@ -124,15 +159,24 @@ static void exercise_owned_frame(enum owned_route route) {
   assert(C_FRAME_API(c_frame_owned_cleaned)() == cleaned + ran);
   assert(C_FRAME_API(c_frame_owned_destroyed)(0) == receiver + 1);
   assert(C_FRAME_API(c_frame_owned_destroyed)(1) ==
-         argument + (route != RETURN_OWNED && route != THROW_OWNED));
+         argument + (!result && !error));
   if (result) {
     assert([(__bridge Owned *)result identity] == 1);
-    objc3_async_reference_ops(OBJC3_ASYNC_OBJECT)->destroy(&result);
+    ops->destroy(&result);
   }
   if (error) {
     void *object = __objc3_task_error_object(error);
     assert(object == identity && [(__bridge Owned *)object identity] == 1);
     objc3_error_release(error);
+  }
+  if (route == COPY_RESULT_TWICE || route == RETAIN_ERROR_TWICE) {
+    assert(C_FRAME_API(c_frame_owned_destroyed)(1) == argument);
+    void *survivor = second_result ? second_result : __objc3_task_error_object(second_error);
+    assert(survivor == identity && [(__bridge Owned *)survivor identity] == 1);
+    if (second_result)
+      ops->destroy(&second_result);
+    else
+      objc3_error_release(second_error);
   }
   assert(C_FRAME_API(c_frame_owned_destroyed)(1) == argument + 1);
 }
@@ -196,12 +240,22 @@ static void exercise_scalar_frames(void) {
 #endif
 
 int main(void) {
-  exercise_owned_frame(DISPOSE_UNSTARTED);
-  exercise_owned_frame(CANCEL_BEFORE_ENTRY);
-  exercise_owned_frame(CANCEL_WHILE_SUSPENDED);
-  exercise_owned_frame(DESTROY_WHILE_SUSPENDED);
-  exercise_owned_frame(RETURN_OWNED);
-  exercise_owned_frame(THROW_OWNED);
+#ifdef C_FRAME_TRACE
+#define CHECK_ROUTE(route) do { exercise_owned_frame(route); puts(#route); } while (0)
+#else
+#define CHECK_ROUTE(route) exercise_owned_frame(route)
+#endif
+  CHECK_ROUTE(DISPOSE_UNSTARTED);
+  CHECK_ROUTE(CANCEL_BEFORE_ENTRY);
+  CHECK_ROUTE(CANCEL_WHILE_SUSPENDED);
+  CHECK_ROUTE(DESTROY_WHILE_SUSPENDED);
+  CHECK_ROUTE(RETURN_OWNED);
+  CHECK_ROUTE(THROW_OWNED);
+  CHECK_ROUTE(DROP_RESULT);
+  CHECK_ROUTE(DROP_ERROR);
+  CHECK_ROUTE(COPY_RESULT_TWICE);
+  CHECK_ROUTE(RETAIN_ERROR_TWICE);
+#undef CHECK_ROUTE
 #ifndef C_FRAME_HEADER_REPLAY
   exercise_scalar_frames();
 #endif

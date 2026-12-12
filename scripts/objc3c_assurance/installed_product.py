@@ -41,6 +41,57 @@ def _product(release: dict) -> dict:
             'archive_sha256': release['archive_sha256'], 'host_environment': {'target_triple': release['target']}}
 
 
+def valid_c17_replay(phase, target, ownership, optimization):
+    if not isinstance(phase, dict) or phase.get('status') != 'PASS':
+        return False
+    for field in ('pch_sha256', 'provider_object_sha256', 'consumer_object_sha256', 'executable_sha256'):
+        if not isinstance(phase.get(field), str) or not SHA256.fullmatch(phase[field]):
+            return False
+    commands = phase.get('commands', [])
+    if (phase.get('provider_inputs_removed') is not True or not isinstance(commands, list)
+            or len(commands) != 5 or not all(isinstance(cmd, list) and cmd
+            and all(isinstance(arg, str) for arg in cmd) for cmd in commands)):
+        return False
+    provider, header, client, link, execute = commands
+    arc = '-fobjc-arc' if ownership == 'arc' else '-fno-objc-arc'
+    required = {arc, '-std=c17', '-' + optimization, '--target=' + target,
+                '-fobjc-version=3', '-fobjc-runtime=gnustep-2.2'}
+    for command in (provider, header, client):
+        flags = [arg for arg in command if arg.startswith(('-std=', '--target=', '-O', '-fobjc-version=',
+                                                           '-fobjc-runtime=', '-fobjc-arc', '-fno-objc-arc'))]
+        if sorted(flags) != sorted(required) or command[-2] != '-o':
+            return False
+    if client.count('-include-pch') != 1:
+        return False
+    pch_index = client.index('-include-pch') + 1
+    return ('-fmodules-embed-all-files' in header and 'objective-c-header' in header
+            and '-DC_FRAME_HEADER_REPLAY' in client and pch_index < len(client) and client[pch_index] == header[-1]
+            and len(link) >= 3 and link[-2] == '-o' and execute == [link[-1]]
+            and provider[-1] in link and client[-1] in link and provider[-1] != client[-1])
+
+
+def _c17_lifetimes(row, seal):
+    routes = ['DISPOSE_UNSTARTED', 'CANCEL_BEFORE_ENTRY', 'CANCEL_WHILE_SUSPENDED',
+              'DESTROY_WHILE_SUSPENDED', 'RETURN_OWNED', 'THROW_OWNED', 'DROP_RESULT',
+              'DROP_ERROR', 'COPY_RESULT_TWICE', 'RETAIN_ERROR_TWICE']
+    if row.get('owned_traces') != {stage: routes for stage in ('cold', 'warm', 'pch', 'package')}:
+        return False
+    for key, reused in [('source_graph', False), ('reused_graph', True)]:
+        graph = row.get(key, {})
+        nodes = graph.get('nodes', {})
+        mode = {key: row[key] for key in ('language', 'standard', 'ownership')}
+        if (graph.get('status') != 'PASS' or graph.get('sdk_seal') != seal
+                or graph.get('tests', {}).get('count') != 1
+                or graph.get('installation', {}).get('optimization') != row['optimization']
+                or graph['installation'].get('application_mode') != mode
+                or graph.get('applications', {}).get('@application', {}).get('executed') is not True
+                or set(nodes) != {'fixture.CFrame', '@application'}
+                or any(node.get('reused') is not reused for node in nodes.values())):
+            return False
+    return (row['source_graph'].get('executable_sha256') == row['reused_graph'].get('executable_sha256')
+            and bool(SHA256.fullmatch(row['source_graph'].get('executable_sha256') or '')))
+
+
 def _c17(root: Path, product: dict) -> dict:
     report = _read(root, 'native-c17-frames/qualification.json')
     seal = product['seal_sha256']
@@ -54,18 +105,16 @@ def _c17(root: Path, product: dict) -> dict:
         raise ValueError('installed C17 frame modes or SDK identity are incomplete')
     for row in cases:
         phase = row.get('owned_pch', {})
-        commands = phase.get('commands', [])
         consumer = row.get('consumer', {})
         if (row.get('language') != 'objective-c' or row.get('standard') != 'c17' or
                 row.get('provider_source_removed') is not True or
-                row.get('provider_compilations') != 0 or phase.get('status') != 'PASS' or len(commands) != 5 or
-                '-include-pch' not in commands[2] or '-DC_FRAME_HEADER_REPLAY' not in commands[2] or
-                not all(isinstance(phase.get(name), str) and SHA256.fullmatch(phase[name]) for name in
-                        ('pch_sha256', 'provider_object_sha256', 'consumer_object_sha256', 'executable_sha256')) or
+                row.get('provider_compilations') != 0 or
+                not valid_c17_replay(phase, report['target'], row['ownership'], row['optimization']) or
+                not _c17_lifetimes(row, seal) or consumer.get('executed') is not True or
                 consumer.get('status') != 'PASS' or consumer.get('sdk_seal') != seal or
                 consumer.get('provider_compilations') != 0 or consumer.get('modules') != ['fixture.CFrame'] or
                 consumer.get('package_content_sha256') != row.get('package_sha256')):
-            raise ValueError('installed C17 frame evidence omitted PCH execution or source-free replay')
+            raise ValueError('installed C17 frame evidence omitted lifecycle checks, PCH execution or source-free replay')
     return {'modes': [list(mode) for mode in sorted(expected)],
             'receipt': artifact(root, root / 'native-c17-frames/qualification.json')}
 

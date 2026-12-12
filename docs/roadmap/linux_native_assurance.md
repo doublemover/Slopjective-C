@@ -67,6 +67,12 @@ and SDK seal. This mode covers the installed witnesses for issues #8350,
 8358 and 8359. Release distribution qualification and extended native assurance
 have their own gates.
 
+For [owned C17 frames](linux_public_async_syntax.md), the receipt retains the
+ordered lifecycle traces for cold and warm source builds, PCH replay and the
+relocated package consumer. The verifier checks all four modes, source reuse,
+the PCH and object paths passed between commands, provider input removal and
+execution of the linked binary. A missing or repeated route fails verification.
+
 ```sh
 gh workflow run native-assurance.yml --ref feat/objc3-issue-closeout \
   -f linux_host=linux-aarch64 -f installed_product_only=true
