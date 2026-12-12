@@ -495,15 +495,23 @@ def qualify_parallel(sdk: Path, output: Path) -> dict:
 
         def invoke(label, jobs):
             command = [str(sdk / 'bin/objc3c-build'), '--workspace', str(sources / 'workspace.json'),
-                       '--output-dir', str(build), '--optimization', 'O2', '--jobs', str(jobs)]
+                       '--output-dir', str(build), '--optimization', 'O2', '--jobs', str(jobs), '--explain']
             result = subprocess.run(command, cwd=root, capture_output=True, text=True, errors='replace')
             (output / f'{label}.log').write_text(result.stdout + result.stderr)
             return result
 
         def run(label, jobs=2):
-            invoke(label, jobs).check_returncode()
+            process = invoke(label, jobs)
+            process.check_returncode()
             shutil.copyfile(report_path, output / f'{label}.json')
             report = json.loads(report_path.read_text())
+            timing = report['timing']
+            if (json.loads(process.stdout)['timing'] != timing or timing['phases']['validate'] < 0
+                    or timing['critical_path_seconds'] > timing['worker_seconds']
+                    or timing['critical_path'] not in [
+                        ['fixture.Leaf', branch, 'fixture.Top', '@application']
+                        for branch in ('fixture.Left', 'fixture.Right')]):
+                raise ValueError(f'{label}: installed builder reported an inconsistent compilation path')
             if (report['jobs'] != jobs or report['order'] != LOCKED_DIAMOND or
                     set(report['nodes']) != {*LOCKED_DIAMOND, '@application'}):
                 raise ValueError(f'{label}: installed builder lost its worker budget or canonical node order')

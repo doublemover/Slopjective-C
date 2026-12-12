@@ -212,7 +212,10 @@ parallel. The default is one worker. A provider starts once its direct
 dependencies have produced their interfaces. Shared providers build once, and
 the report and linker use the same dependency order at every worker count.
 A failing provider prevents dependent compilation and linking. Running workers
-finish before the builder releases the output directory lock.
+finish before the builder releases the output directory lock. Among ready
+modules, workers prioritize those blocking the deepest chain of consumers.
+The same worker limit applies to the final header and artifact checks, after
+all compilations and links have finished.
 
 Compilation reuse checks SDK seal, recipe, command, source contents and directory
 membership, dependency locks, native interface contents, Clang depfiles and every
@@ -386,6 +389,17 @@ summary. Each entry reports whether the builder compiled a file, staged an
 installed module or reused an earlier result. For a multi-file owner,
 `combine` separately records whether the builder relinked its relocatable
 object. A private helper edit can leave the primary file unchanged.
+
+The `timing` object in the report and `--explain` output separates SDK
+verification, preparation, compilation, object combination, linking and
+execution, and final input validation. All phase durations are wall-clock
+seconds. Test cases have their own timings in `tests.json`.
+
+Use `critical_path` to find the dependency chain with the largest sum of
+measured compilation or staging times. Node durations include header lookup
+and reuse checks. `critical_path_seconds` excludes time waiting for workers.
+`worker_seconds` adds all node durations, including overlapping work. Neither
+measure includes the final link or validation.
 
 On a compile miss, `changed` lists the input groups whose fingerprints
 changed. If the inputs still match, the builder identifies missing or altered

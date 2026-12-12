@@ -1149,3 +1149,29 @@ def test_deep_source_and_binary_chains_share_order_and_cycle_diagnostics(tmp_pat
     assert exc.value.args[0].count('package.json imports') == 3
     with pytest.raises(ValueError, match=cycle):
         binary_packages.closure(rows, roots)
+
+
+def test_scheduler_prioritizes_longest_blocked_chain_without_changing_product_order():
+    from scripts.objc3c_toolchain.source_graph import compile_timing
+    deps = {'App': ['Top'], 'Idle': [], 'Top': ['Left', 'Right'], 'Right': ['Leaf'],
+            'Left': ['Leaf'], 'Leaf': []}
+    configs = {name: {'dependencies': [{'name': dep} for dep in edges]} for name, edges in deps.items()}
+    starts = []
+
+    def compile_node(name, config, imports):
+        starts.append(name)
+        assert set(imports) == set(deps[name])
+        return {}, name, None
+
+    result = _build_nodes(configs, compile_node, 1)
+    assert list(result) == list(configs)
+    assert starts == ['Leaf', 'Left', 'Right', 'Top', 'App', 'Idle']
+    nodes = {name: {'elapsed_seconds': 0.125} for name in configs}
+    nodes['Right']['elapsed_seconds'] = 0.5
+    timing = compile_timing(configs, nodes)
+    assert timing == {'critical_path': ['Leaf', 'Right', 'Top', 'App'],
+                      'critical_path_seconds': 0.875, 'worker_seconds': 1.125}
+    nodes['Left']['elapsed_seconds'] = 0.5
+    assert compile_timing(configs, nodes)['critical_path'] == ['Leaf', 'Left', 'Top', 'App']
+    nodes['Idle']['elapsed_seconds'] = 1
+    assert compile_timing(configs, nodes)['critical_path'] == ['Idle']

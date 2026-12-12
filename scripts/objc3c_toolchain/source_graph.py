@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import argparse
-from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 from graphlib import TopologicalSorter
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -1006,17 +1006,46 @@ def _workspace_plan(graph: dict) -> dict:
         json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest()}
 
 
+def downstream_depths(dependencies):
+    """Prioritize providers that still block a long chain of compilations."""
+    depths = dict.fromkeys(dependencies, 0)
+    for name in reversed(list(TopologicalSorter(dependencies).static_order())):
+        for provider in dependencies[name]:
+            depths[provider] = max(depths[provider], depths[name] + 1)
+    return depths
+
+
+def compile_timing(configs, nodes):
+    """Longest measured dependency chain, excluding worker queues and final linking."""
+    dependencies = dependency_graph(configs)
+    cumulative, parents = {}, {}
+    for name in TopologicalSorter(dependencies).static_order():
+        provider = min(dependencies[name], key=lambda key: (-cumulative[key], key), default=None)
+        parents[name] = provider
+        cumulative[name] = round(nodes[name]['elapsed_seconds'] * 1_000_000) + cumulative.get(provider, 0)
+    last = min(cumulative, key=lambda key: (-cumulative[key], key))
+    chain = []
+    current = last
+    while current is not None:
+        chain.append(current)
+        current = parents[current]
+    return {'critical_path': chain[::-1], 'critical_path_seconds': cumulative[last] / 1_000_000,
+            'worker_seconds': round(sum(node['elapsed_seconds'] for node in nodes.values()), 6)}
+
+
 def _build_nodes(configs, compile_node, jobs):
     dependencies = dependency_graph(configs)
     schedule = TopologicalSorter(dependencies)
     schedule.prepare()
-    ready = deque(schedule.get_ready())
+    depths = downstream_depths(dependencies)
+    ready = [(-depths[name], name) for name in schedule.get_ready()]
+    heapq.heapify(ready)
     results = {}
     active = {}
     with ThreadPoolExecutor(max_workers=min(jobs, len(configs))) as workers:
         while ready or active:
             while ready and len(active) < jobs:
-                name = ready.popleft()
+                _, name = heapq.heappop(ready)
                 imports = {module: results[module][1] for module in dependencies[name]}
                 active[workers.submit(compile_node, name, configs[name], imports)] = name
             finished, _ = wait(active, return_when=FIRST_COMPLETED)
@@ -1031,7 +1060,8 @@ def _build_nodes(configs, compile_node, jobs):
                     tool_results(dict(sorted(pending.items())))
                     raise
                 schedule.done(name)
-            ready.extend(schedule.get_ready())
+            for name in schedule.get_ready():
+                heapq.heappush(ready, (-depths[name], name))
     return {name: results[name] for name in configs}
 
 
@@ -1145,7 +1175,15 @@ def build_actions(nodes: dict) -> dict:
 
 
 def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, execute: bool) -> dict:
-    started = time.monotonic()
+    started = boundary = time.monotonic()
+    phases = {}
+
+    def finish_phase(name):
+        nonlocal boundary
+        now = time.monotonic()
+        phases[name] = round(now - boundary, 6)
+        boundary = now
+
     env = environment(sdk)
     env.pop('LD_AUDIT', None)
 
@@ -1153,6 +1191,7 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
         verify_installed_sdk(sdk, env=env)
 
     verify()
+    finish_phase('sdk_before')
     sdk_data = json.loads((sdk / 'objc3-sdk.json').read_text())
     target, seal = sdk_data['target'], sdk_data['seal_sha256']
     report_path = output / 'build-report.json'
@@ -1210,6 +1249,7 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
             directories[name].mkdir(parents=True, exist_ok=True)
 
     def compile_node(name, config, imported_identities):
+        tick = time.monotonic()
         if 'binary_sha256' in config:
             return stage_binary(config, output, previous.get(name, {})), config['module'], None
         directory = directories[name]
@@ -1286,7 +1326,6 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
                         for label, value in components.items()}
         key = hashlib.sha256(json.dumps(fingerprints, sort_keys=True).encode()).hexdigest()
         saved = previous.get(name, {})
-        tick = time.monotonic()
         if reusable(saved, key):
             node = {**saved, 'reused': True, 'changed': [], 'argv': command}
             for field in ('primary_reused', 'combined', 'translation_units'):
@@ -1324,7 +1363,9 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
     inventory_path.unlink(missing_ok=True)
     database_path = output / 'compile_commands.json'
     database_path.unlink(missing_ok=True)
+    finish_phase('prepare')
     built = _build_nodes(configs, compile_node, jobs)
+    finish_phase('compile')
     nodes = {name: row[0] for name, row in built.items()}
     identities = {name: built[name][1] for name in graph['order']}
     def combine(owner):
@@ -1338,17 +1379,21 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
 
     if groups:
         with ThreadPoolExecutor(max_workers=min(jobs, len(groups))) as workers:
-            list(workers.map(combine, groups))
+            tool_results({owner: workers.submit(combine, owner) for owner in groups})
+    finish_phase('combine')
     products = link_applications(sdk, output, directories, graph['link_orders'], target, env, jobs, execute)
+    finish_phase('link_and_run')
     executable = products.get(APP, {}).get('executable')
     if hashes(graph['manifests']) != {str(path): sha for path, sha in graph['manifests'].items()}:
         raise ValueError('workspace/package manifests changed during compilation')
-    for name, config in configs.items():
+
+    def validate_node(name):
+        config = configs[name]
         node, _, lookup = built[name]
         if lookup is None:
             if not reusable(node, config['binary_sha256']):
                 raise ValueError('installed provider changed during compilation: ' + name)
-            continue
+            return
         flags, modules, interfaces = lookup
         if name in groups and digest(directories[name] / 'module.o') != node['combined']['sha256']:
             raise ValueError('combined module changed during build: ' + name)
@@ -1356,6 +1401,11 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
                 or discover_lookup(sdk, config, flags, target, output, directories[name], env, modules, interfaces)
                 != node['header_lookup']):
             raise ValueError(f'package inputs or products changed during compilation: {name}')
+
+    # Every node owns its lookup log and temporary overlay directory. All
+    # imports are immutable here because compilation and linking have joined.
+    with ThreadPoolExecutor(max_workers=min(jobs, len(configs))) as workers:
+        tool_results({name: workers.submit(validate_node, name) for name in configs})
     if graph['installed']:
         current = load_graph(graph['workspace'])
         if current['installed'] != graph['installed'] or current['manifests'] != graph['manifests']:
@@ -1363,7 +1413,9 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
     for key, product in products.items():
         if digest(Path(product['executable'])) != product['executable_sha256']:
             raise ValueError('executable changed during build: ' + key)
+    finish_phase('validate')
     verify()
+    finish_phase('sdk_after')
     # Relocatable installation inventory: identities and direct visibility locks
     # accompany content hashes of each installed object/interface/sidecar.
     inventory = {'schema': 'objc3c.package-installation.v4', 'sdk_seal': seal,
@@ -1388,6 +1440,7 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
               'nodes': nodes, 'order': graph['order'], 'modules': identities,
               'executable': str(executable) if executable else None,
               'executable_sha256': products.get(APP, {}).get('executable_sha256'),
+              'timing': {'phases': phases, **compile_timing(configs, nodes)},
               'installation': inventory, 'jobs': jobs, 'elapsed_seconds': round(time.monotonic() - started, 6)}
     # Keep candidates across product selections. Every reactivated node still
     # passes fresh lookup discovery and the usual input and output hash checks.
@@ -1489,7 +1542,7 @@ def run_workspace(args):
                          test_suite=args.test_suite, cases=tuple(args.case), test_shard=args.test_shard)
     return {'status': report['status'], 'report': str(args.output_dir / 'build-report.json'),
             **({'applications': report['applications']} if 'applications' in report else {}),
-            **({'actions': build_actions(report['nodes'])} if args.explain else {}),
+            **({'actions': build_actions(report['nodes']), 'timing': report['timing']} if args.explain else {}),
             **({'tests': report['tests']} if 'tests' in report else {}),
             'reused': [name for name, node in report['nodes'].items() if node['reused']]}
 
