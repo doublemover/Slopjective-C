@@ -21,11 +21,11 @@ import zlib
 
 if __package__:
     from .sdk_example import diagnostic_log, tool_results, coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, dependencies, digest, environment, hashes, verify_installed_sdk, write_json
-    from .source_graph import NAME, fields, implementation_sources, locks, source_inputs, unit_dependencies, validate_mode, validate_provider, validate_exports, within
+    from .source_graph import NAME, dependency_order, fields, implementation_sources, locks, source_inputs, unit_dependencies, validate_mode, validate_provider, validate_exports, within
 else:
     sys.dont_write_bytecode = True
     from sdk_example import diagnostic_log, tool_results, coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, dependencies, digest, environment, hashes, verify_installed_sdk, write_json
-    from build import NAME, fields, implementation_sources, locks, source_inputs, unit_dependencies, validate_mode, validate_provider, validate_exports, within
+    from build import NAME, dependency_order, fields, implementation_sources, locks, source_inputs, unit_dependencies, validate_mode, validate_provider, validate_exports, within
 
 SCHEMA = 'objc3c.binary-package.v3'
 CONSUMER = 'objc3c.binary-consumer.v3'
@@ -161,30 +161,19 @@ def package_rows(manifest: dict) -> dict:
 
 
 def closure(rows: dict, roots: list[str]) -> list[str]:
-    active, visited, order = set(), set(), []
-
-    def visit(name):
-        if name in active:
-            raise ValueError('cyclic binary package dependency')
-        if name in visited:
-            return
+    def children(name):
         if name not in rows:
-            raise ValueError('unresolved binary package dependency')
-        active.add(name)
+            raise ValueError('unresolved binary package dependency: ' + name)
         row = rows[name]
         for edge in row['dependencies']:
             dependency = rows.get(edge['name'])
             if (dependency is None or dependency['module']['package_identity'] != edge['package'] or
                     any(dependency[key] != row[key] for key in MODE)):
-                raise ValueError('binary package dependency identity or mode lock differs')
-            visit(edge['name'])
-        active.remove(name)
-        visited.add(name)
-        order.append(name)
+                raise ValueError(f'binary package dependency identity or mode lock differs: '
+                                 f'{name} -> {edge["name"]} ({edge["package"]}, {edge["visibility"]})')
+            yield edge['name']
 
-    for name in roots:
-        visit(name)
-    return order
+    return dependency_order(roots, children, kind='binary package')
 
 
 def artifacts(manifest: dict) -> dict:

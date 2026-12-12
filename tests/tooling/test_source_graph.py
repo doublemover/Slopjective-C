@@ -1121,3 +1121,31 @@ def test_preprocessor_failure_only_echoes_current_diagnostics(tmp_path):
     assert 'signal 6' in message and 'file.m:3:1: fatal error: missing header' in message
     assert 'old interface' not in message and 'long-flags' not in message
     assert b'long-flags' in log.read_bytes() and b'\xff' in log.read_bytes()
+
+
+def test_deep_source_and_binary_chains_share_order_and_cycle_diagnostics(tmp_path):
+    from scripts.objc3c_toolchain import binary_packages, source_graph
+    names = [f'Node{i:05}' for i in range(4096)]
+
+    def edge(name):
+        return {'name': name, 'package': name, 'visibility': 'private'}
+
+    rows = {name: {'language': 'objective-c', 'ownership': 'arc', 'standard': 'c17',
+                   'module': {'package_identity': name}, 'package': name,
+                   'manifest': tmp_path / name / 'package.json',
+                   'dependencies': [edge(names[i + 1])] if i + 1 < len(names) else []}
+            for i, name in enumerate(names)}
+    workspace = tmp_path / 'workspace.json'
+    source_graph.validate_source_edges(workspace, rows, {})
+    expected = names[::-1]
+    # Direct and transitive imports of the same node share one link input.
+    roots = [names[0], names[-1]]
+    assert source_graph.import_order(rows, list(map(edge, roots))) == expected
+    assert binary_packages.closure(rows, roots) == expected
+    rows[names[-1]]['dependencies'] = [edge(names[-3])]
+    cycle = ' -> '.join([*names[-3:], names[-3]])
+    with pytest.raises(ValueError, match=cycle) as exc:
+        source_graph.validate_source_edges(workspace, rows, {})
+    assert exc.value.args[0].count('package.json imports') == 3
+    with pytest.raises(ValueError, match=cycle):
+        binary_packages.closure(rows, roots)

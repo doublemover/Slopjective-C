@@ -1538,6 +1538,8 @@ def test_shared_lock_rejects_conflicting_builds_before_resolution(shared_workspa
         next(row for row in viewer['dependencies'] if row['name'] == 'fixture.Top')[field] = value
     else:
         viewer[field] = value
+        # Isolate the shared hosted import from local mode checks.
+        viewer['dependencies'] = [row for row in viewer['dependencies'] if row['name'] != 'Local']
     workspace.write_text(json.dumps(data))
     old = json.loads(lock.read_text())
     with pytest.raises(ValueError, match='conflicting workspace'):
@@ -1599,4 +1601,27 @@ def test_shared_lock_store_constraints_checked_before_download(shared_workspace)
     workspace.write_text(json.dumps(config))
     with pytest.raises(ValueError, match='only binary_packages'):
         graph.load_graph(workspace)
+    assert not calls
+
+
+@pytest.mark.parametrize('damage,error', [('cycle', 'cyclic source-package dependency: Local -> Local'),
+                                          ('mode', 'ownership lock differs across package edge')])
+def test_local_graph_rejected_before_any_registry_request(shared_workspace, damage, error):
+    sdk, workspace, calls, lock, _ = shared_workspace
+    if damage == 'cycle':
+        manifest = workspace.parent / 'local/package.json'
+        data = json.loads(manifest.read_text())
+        data['dependencies'].append({'name': 'Local', 'package': 'local-v1', 'visibility': 'private'})
+    else:
+        manifest = workspace
+        data = json.loads(workspace.read_text())
+        data['applications']['Viewer']['ownership'] = 'mrc'
+    manifest.write_text(json.dumps(data))
+    pin = json.loads(lock.read_text())
+    for operation in [lambda: registry.check_workspace_lock(workspace),
+                      lambda: registry.make_lock(workspace, pin['index_url'], pin['index_sha256'], [],
+                                                 workspace=True, resolve=True),
+                      lambda: registry.restore_workspace(sdk, workspace)]:
+        with pytest.raises(ValueError, match=error):
+            operation()
     assert not calls

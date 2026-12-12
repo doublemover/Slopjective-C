@@ -397,6 +397,69 @@ def check_contracts(contracts, applications, packages):
             raise ValueError('registry contract differs from workspace consumer: ' + name)
 
 
+def dependency_order(roots, children, *, kind, describe_cycle=None):
+    """Depth-first postorder with one iterator per active module, independent of Python stack depth."""
+    active, ordered = {}, {}
+    stack = [(None, iter(roots))]
+    while stack:
+        owner, edges = stack[-1]
+        try:
+            name = next(edges)
+        except StopIteration:
+            stack.pop()
+            if owner is not None:
+                del active[owner]
+                ordered[owner] = None
+            continue
+        if name in ordered:
+            continue
+        if name in active:
+            chain = [node for node, _ in stack[active[name]:]] + [name]
+            details = describe_cycle(chain) if describe_cycle else ''
+            raise ValueError(f'cyclic {kind} dependency: ' + ' -> '.join(chain) + details)
+        active[name] = len(stack)
+        stack.append((name, iter(children(name))))
+    return list(ordered)
+
+
+def validate_source_edges(workspace, packages, applications, *, allow_external=False):
+    """Validate all local declarations, including unused roots, before scheduling builds."""
+    root = workspace.parent
+
+    def children(owner):
+        config = packages[owner] if owner in packages else applications[owner]
+        manifest = config.get('manifest', workspace).relative_to(root).as_posix()
+        for dependency in config['dependencies']:
+            name, expected = dependency['name'], dependency['package']
+            selected = packages.get(name)
+            if selected is None and allow_external:
+                continue
+            edge = f'{owner} -> {name} ({manifest})'
+            if selected is None:
+                raise ValueError(f'package identity lock cannot be resolved: {edge}, missing package {expected!r}')
+            for key in ('package', 'language', 'standard', 'ownership'):
+                wanted = expected if key == 'package' else config[key]
+                if selected[key] != wanted:
+                    provider = selected['manifest'].relative_to(root).as_posix()
+                    issue = ('package identity lock cannot be resolved' if key == 'package'
+                             else f'{key} lock differs across package edge')
+                    raise ValueError(f'{issue}: {edge}, expected {wanted!r}, declared {selected[key]!r} '
+                                     f'[{dependency["visibility"]}, provider {provider}]')
+            yield name
+
+    def describe_cycle(chain):
+        details = []
+        for owner, target in zip(chain, chain[1:]):
+            config = packages[owner]
+            manifest = config['manifest'].relative_to(root).as_posix()
+            edge = next(dep for dep in config['dependencies'] if dep['name'] == target)
+            details.append(f'{manifest} imports {target} ({edge["package"]}, {edge["visibility"]})')
+        return '\n' + '\n'.join(details)
+
+    dependency_order([*sorted(packages), *applications], children,
+                     kind='source-package', describe_cycle=describe_cycle)
+
+
 def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
     workspace = workspace.resolve(strict=True)
     root = workspace.parent
@@ -434,72 +497,23 @@ def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
         for module, signature in lock['providers'].items():
             if signature not in packages.get(module, {}).get('binary_owners', set()):
                 raise ValueError('registry provider does not contain the locked module: ' + module)
-    ordered, active, visited = [], {}, set()
-
-    def visit_edges(owner, config):
-        manifest = config.get('manifest', workspace).relative_to(root).as_posix()
-        for dependency in config['dependencies']:
-            name, expected = dependency['name'], dependency['package']
-            selected = packages.get(name)
-            edge = f'{owner} -> {name} ({manifest})'
-            if selected is None:
-                raise ValueError(f'package identity lock cannot be resolved: {edge}, missing package {expected!r}')
-            if selected['package'] != expected:
-                provider = selected['manifest'].relative_to(root).as_posix()
-                raise ValueError(f'package identity lock cannot be resolved: {edge}, '
-                                 f'expected {expected!r}, declared {selected["package"]!r} '
-                                 f'[{dependency["visibility"]}, provider {provider}]')
-            for mode in ('language', 'standard', 'ownership'):
-                if selected[mode] != config[mode]:
-                    provider = selected['manifest'].relative_to(root).as_posix()
-                    raise ValueError(f'{mode} lock differs across package edge: {edge}, '
-                                     f'expected {config[mode]!r}, declared {selected[mode]!r} '
-                                     f'[{dependency["visibility"]}, provider {provider}]')
-            visit(name)
-
-    def visit(name):
-        if name in active:
-            chain = [*list(active)[active[name]:], name]
-            cycle = ' -> '.join(chain)
-            details = []
-            for owner, target in zip(chain, chain[1:]):
-                config = packages[owner]
-                manifest = config['manifest'].relative_to(root).as_posix()
-                edge = next(dep for dep in config['dependencies'] if dep['name'] == target)
-                details.append(f'{manifest} imports {target} ({edge["package"]}, {edge["visibility"]})')
-            raise ValueError(f'cyclic source-package dependency: {cycle}\n' + '\n'.join(details))
-        if name not in visited:
-            active[name] = len(active)
-            visit_edges(name, packages[name])
-            del active[name]
-            visited.add(name)
-            ordered.append(name)
-
-    # Validate even unused declarations and build only the requested closure.
-    for name in sorted(packages):
-        visit(name)
+    validate_source_edges(workspace, packages, applications)
     # Preserve each executable's own link order. A sibling's private dependencies
     # must never become available to the linker for this product.
     selected, orders, union = {}, {}, {}
     for key, app in applications.items():
-        ordered.clear()
-        visited.clear()
-        visit_edges(key, app)
         if not products or key.removeprefix(APP + '.') in products:
             selected[key] = app
-            orders[key] = list(ordered)
-            union.update(dict.fromkeys(ordered))
+            orders[key] = import_order(packages, app['dependencies'])
+            union.update(dict.fromkeys(orders[key]))
     declared_nodes = set(packages) | set(applications)
     for owner, config in {**packages, **applications}.items():
         declared_nodes.update(unit_name(owner, config, source) for source in config.get('units', []))
     libraries = {name: libraries[name] for name in sorted(libraries) if not products or name in products}
     library_orders = {}
     for name in libraries:
-        ordered.clear()
-        visited.clear()
-        visit(name)
-        library_orders[name] = list(ordered)
-        union.update(dict.fromkeys(ordered))
+        library_orders[name] = import_order(packages, [{'name': name}])
+        union.update(dict.fromkeys(library_orders[name]))
     return {'workspace': workspace, 'libraries': libraries, 'packages': packages,
             'application': selected.get(APP), 'applications': selected, 'link_orders': orders,
             'library_orders': library_orders,
@@ -848,17 +862,9 @@ def build_graph(sdk: Path, workspace: Path, output: Path, optimization='O2', *, 
 
 def import_order(packages: dict, direct: list[dict]) -> list[str]:
     """Keep compiler search paths stable when sibling products change selection."""
-    ordered = {}
-
-    def visit(edges):
-        for edge in edges:
-            name = edge['name']
-            if name not in ordered:
-                visit(packages[name]['dependencies'])
-                ordered[name] = None
-
-    visit(direct)
-    return list(ordered)
+    return dependency_order((edge['name'] for edge in direct),
+                            lambda name: (edge['name'] for edge in packages[name]['dependencies']),
+                            kind='source-package')
 
 
 def dependency_graph(configs: dict) -> dict:

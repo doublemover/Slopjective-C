@@ -482,6 +482,7 @@ def check_module_inventory(entries, local):
 def check_workspace_lock(workspace, index_file=None):
     workspace = workspace.resolve(strict=True)
     data, _, manifests, local, applications, roots = graph.workspace_sources(workspace)
+    graph.validate_source_edges(workspace, local, applications, allow_external=True)
     entries = data.get('binary_packages')
     if (not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict)
             or 'workspace_lock' not in entries[0]):
@@ -517,6 +518,7 @@ def make_lock(application: Path, url: str, pin: str, providers: list, *, resolve
         packages.check_hash(sdk_seal)
     if workspace or consumer is not None:
         _, _, _, local, applications, _ = graph.workspace_sources(application)
+        graph.validate_source_edges(application.resolve(), local, applications, allow_external=True)
     if workspace and consumer is None:
         contracts, direct = workspace_contracts(local, applications)
     elif consumer is not None:
@@ -562,6 +564,7 @@ def restore_workspace(sdk: Path, workspace: Path, *, offline: bool = False, jobs
         raise ValueError('jobs must be a positive integer')
     workspace = workspace.resolve(strict=True)
     data, _, manifests, local, applications, roots = graph.workspace_sources(workspace)
+    graph.validate_source_edges(workspace, local, applications, allow_external=True)
     _, contracts, stores = graph.workspace_installs(
         workspace.parent, data.get('binary_packages', []), manifests, local, applications, restoring=True)
     if not contracts:
