@@ -1655,6 +1655,114 @@ void test_task_dependency_cycle_rejection() {
   }
 }
 
+void test_shared_join_membership_and_independent_retirement() {
+  using namespace objc3::services;
+  auto *executor = manual_executor();
+  auto *member_executor = manual_executor();
+  TaskGroup *group = nullptr;
+  TaskGroup *nested = nullptr;
+  assert(task_group_create(nullptr, &group) == OBJC3_SERVICE_OK);
+  assert(task_group_create(group, &nested) == OBJC3_SERVICE_OK);
+  struct Join {
+    TaskGroup *group;
+    bool cleanup;
+    objc3_service_status result{OBJC3_SERVICE_NOT_READY};
+    unsigned resumes{};
+  };
+  Join joins[] = {{group, false}, {group, true}, {group, false}, {group, false}};
+  std::array<objc3_task_t *, 4> parents{};
+  objc3_task_start_options options{};
+  options.struct_size = sizeof(options);
+  options.version = OBJC3_SERVICE_ABI_VERSION;
+  options.executor = executor;
+  options.destroy = [](void *) {};
+  options.resume = [](objc3_task_t *task, void *opaque) {
+    auto &join = *static_cast<Join *>(opaque);
+    if (++join.resumes == 1) {
+      auto await = join.cleanup ? task_group_await_cleanup : task_group_await;
+      assert(await(join.group, task, &join.result) == OBJC3_SERVICE_OK);
+      return;
+    }
+    const objc3_completion done{sizeof(done), OBJC3_SERVICE_ABI_VERSION,
+        OBJC3_COMPLETION_SUCCESS, 0, nullptr, nullptr, nullptr, nullptr};
+    assert(objc3_task_complete(task, &done) == OBJC3_SERVICE_OK);
+  };
+  for (size_t i = 0; i < parents.size(); ++i) {
+    options.frame = &joins[i];
+    assert(objc3_task_start(&options, &parents[i]) == OBJC3_SERVICE_OK);
+  }
+  struct Member {
+    std::array<objc3_task_t *, 4> &parents;
+    unsigned resumes{};
+  } member{parents};
+  options.executor = member_executor;
+  options.frame = &member;
+  options.resume = [](objc3_task_t *task, void *opaque) {
+    auto &state = *static_cast<Member *>(opaque);
+    if (++state.resumes == 1) {
+      // Both live joins depend on this nested member. The cancelled ordinary
+      // join has retired, so awaiting that parent is now acyclic.
+      for (size_t i : {1U, 2U})
+        assert(objc3_task_await(task, state.parents[i]) == OBJC3_SERVICE_INVALID_ARGUMENT);
+      assert(objc3_task_await(task, state.parents[0]) == OBJC3_SERVICE_OK);
+      return;
+    }
+    const objc3_completion done{sizeof(done), OBJC3_SERVICE_ABI_VERSION,
+        OBJC3_COMPLETION_SUCCESS, 0, nullptr, nullptr, nullptr, nullptr};
+    assert(objc3_task_complete(task, &done) == OBJC3_SERVICE_OK);
+  };
+  objc3_task_t *child = nullptr;
+  assert(objc3_task_start(&options, &child) == OBJC3_SERVICE_OK);
+  // Hold observer installation open after the nested membership becomes
+  // visible. Only the first join sees this provisional registration.
+  std::unique_lock<std::mutex> pause(child->mutex);
+  std::thread add([&] {
+    assert(task_group_add_task(nested, child) == OBJC3_SERVICE_OK);
+  });
+  while (!task_group_contains_target(nested, child->await_target))
+    std::this_thread::yield();
+  assert(task_group_close(group) == OBJC3_SERVICE_OK);
+  uint32_t work = 0;
+  assert(objc3_executor_pump(executor, 1, &work) == OBJC3_SERVICE_OK && work == 1);
+  pause.unlock();
+  add.join();
+  auto drain = [](objc3_executor_t *queue, uint32_t expected) {
+    uint32_t work = 0;
+    assert(objc3_executor_pump(queue, UINT32_MAX, &work) == OBJC3_SERVICE_OK);
+    assert(work == expected);
+  };
+  drain(executor, 3);
+  std::weak_ptr<const ObjC3JoinMembers> provisional = parents[0]->await_edges->members;
+  std::weak_ptr<const ObjC3JoinMembers> snapshot = parents[1]->await_edges->members;
+  assert(provisional.lock() != snapshot.lock());
+  for (auto *parent : parents) {
+    if (parent != parents[0]) assert(parent->await_edges->members == snapshot.lock());
+    assert(parent->await_edges->members->size() == 1);
+    assert(parent->await_edges->members->front() == child->await_target);
+  }
+  objc3_task_request_cancel(parents[0]);
+  objc3_task_request_cancel(parents[1]);
+  objc3_task_request_cancel(parents[3]);
+  assert(provisional.expired() && !snapshot.expired());
+  assert(joins[3].result == OBJC3_SERVICE_CANCELLED);
+  assert(joins[0].result == OBJC3_SERVICE_CANCELLED);
+  assert(joins[1].result == OBJC3_SERVICE_NOT_READY);
+  drain(member_executor, 1);
+  drain(executor, 2);
+  drain(member_executor, 1);
+  assert(snapshot.expired());
+  drain(executor, 2);
+  assert(joins[1].result == OBJC3_SERVICE_OK && joins[2].result == OBJC3_SERVICE_OK);
+  for (const auto &join : joins) assert(join.resumes == 2);
+  assert(member.resumes == 2);
+  for (auto *parent : parents) objc3_task_release(parent);
+  objc3_task_release(child);
+  task_group_release(nested);
+  task_group_release(group);
+  objc3_executor_release(member_executor);
+  objc3_executor_release(executor);
+}
+
 void test_cross_group_dependency_cycles() {
   enum Scenario { DirectClosesCycle, JoinClosesCycle, TwoClosedGroups, Simultaneous,
                   CancelledJoin, RetiredJoin };
@@ -2495,6 +2603,7 @@ int main() {
   test_interrupted_group_waiters_release_registration();
   test_interrupted_dependency_waiters_release_registration();
   test_task_dependency_cycle_rejection();
+  test_shared_join_membership_and_independent_retirement();
   test_cross_group_dependency_cycles();
   test_structured_registration_during_cancellation();
   test_scope_registration_compaction_preserves_cycles();

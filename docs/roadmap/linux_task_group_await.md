@@ -41,6 +41,20 @@ Callbacks registered after that observation do not invalidate a stored join
 result. Persistent weak notifications also cover callbacks registered after a
 task's earlier terminal completion.
 
+In the development runtime, overlapping joins share one membership snapshot
+once registration has settled throughout the closed tree. A join that arrives
+while a nested registration can still fail uses its own snapshot. Each join
+checks for cycles against the current dependencies and retires independently.
+Cancelling an ordinary waiter leaves cleanup waits and other joins intact.
+The group holds only a weak reference to the snapshot, so the last waiter
+can release its storage even if the caller keeps the group handle.
+
+For a stable group with N member entries and W suspended joins, the membership
+and waiter records together use O(N + W) space. Each admission still examines
+the dependency graph. Independent members need no extra traversal storage.
+While both ordinary and cleanup joins remain pending, a member notification
+can skip the entire waiter queue.
+
 Closed groups also provide typed asynchronous result iteration:
 
 ```cpp

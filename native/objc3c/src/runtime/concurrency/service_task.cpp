@@ -120,36 +120,53 @@ void make_registration_room(std::vector<std::weak_ptr<T>> &links,
   links.resize(kept);
 }
 
-bool branching_dependencies_reach(std::vector<std::shared_ptr<AwaitTarget>> pending,
+bool branching_dependencies_reach(const ObjC3JoinMembers &roots,
                                   const AwaitTarget *target) {
+  ObjC3JoinMembers pending;
   std::unordered_set<const AwaitTarget *> visited;
+  // Admission holds task_dependency_graph. Edges may retire during the
+  // walk, but a leaf cannot gain a dependency. Visit leaves in place so
+  // joining a wide group of independent tasks needs no traversal storage.
+  auto enqueue = [&](const std::shared_ptr<AwaitTarget> &node) {
+    if (node.get() == target) return true;
+    if ((!node->scope_dependencies.empty() || !node->waiting_dependencies.expired()) &&
+        visited.insert(node.get()).second)
+      pending.push_back(node);
+    return false;
+  };
+  for (const auto &root : roots)
+    if (enqueue(root)) return true;
   while (!pending.empty()) {
     auto node = std::move(pending.back());
     pending.pop_back();
-    if (node.get() == target) return true;
-    if (!visited.insert(node.get()).second) continue;
     // Tickets have no ordering contract. Retire holes while walking so
     // later cycle checks visit only the obligations still in force.
     auto &tickets = node->scope_dependencies;
+    bool reaches_target = false;
     for (size_t i = 0; i < tickets.size();) {
       if (auto registration = tickets[i].lock()) {
-        pending.push_back(registration->member);
+        reaches_target = reaches_target || enqueue(registration->member);
         ++i;
       } else {
         if (i + 1 != tickets.size()) tickets[i] = std::move(tickets.back());
         tickets.pop_back();
       }
     }
+    if (reaches_target) return true;
     const auto edges = node->waiting_dependencies.lock();
     if (!edges || !edges->active.load(std::memory_order_acquire)) continue;
-    if (edges->direct) pending.push_back(edges->direct);
-    else pending.insert(pending.end(), edges->members.begin(), edges->members.end());
+    if (edges->direct) {
+      if (enqueue(edges->direct)) return true;
+    } else {
+      for (const auto &member : *edges->members)
+        if (enqueue(member)) return true;
+    }
   }
   return false;
 }
 
 bool dependency_reaches(const ObjC3TaskAwaitEdges &start, const AwaitTarget *target) {
-  if (!start.direct) return branching_dependencies_reach(start.members, target);
+  if (!start.direct) return branching_dependencies_reach(*start.members, target);
   // Ordinary chains stay allocation-free until a group obligation branches.
   for (auto node = start.direct;;) {
     if (node.get() == target) return true;
@@ -159,7 +176,7 @@ bool dependency_reaches(const ObjC3TaskAwaitEdges &start, const AwaitTarget *tar
     if (!tickets.empty()) return branching_dependencies_reach({node}, target);
     const auto edges = node->waiting_dependencies.lock();
     if (!edges || !edges->active.load(std::memory_order_acquire)) return false;
-    if (!edges->direct) return branching_dependencies_reach(edges->members, target);
+    if (!edges->direct) return branching_dependencies_reach(*edges->members, target);
     node = edges->direct;
   }
 }

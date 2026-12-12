@@ -1,6 +1,5 @@
 #include "service_group.h"
 
-#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -102,7 +101,10 @@ struct TaskGroup final {
   }
 
   std::vector<TaskGroup *> children;
+  std::weak_ptr<const ObjC3JoinMembers> join_members;
   std::list<JoinWaiter> join_waiters;
+  // Cleanup waits are shielded and leave the queue only on notification.
+  size_t cleanup_waiters{0};
   std::list<NextWaiter> next_waiters;
   uint32_t registrations_inflight{0};
   uint32_t child_closures_inflight{0};
@@ -324,13 +326,26 @@ bool closed_tree_locked(const TaskGroup *group) {
   return true;
 }
 
-void snapshot_join_dependencies_locked(const TaskGroup *group, ObjC3TaskAwaitEdges &edges) {
+// A closed tree can still lose a member if observer registration fails.
+// An in-flight snapshot is valid for this admission only. A stable snapshot
+// remains reusable until the last overlapping suspension retires.
+bool collect_join_members_locked(const TaskGroup *group, ObjC3JoinMembers &members) {
+  bool stable = !group->registrations_inflight;
   for (const auto &entry : group->tasks)
-    edges.members.push_back(entry.task->await_target);
+    members.push_back(entry.task->await_target);
   for (auto *child : group->children) {
     std::lock_guard<std::mutex> lock(child->mutex);
-    snapshot_join_dependencies_locked(child, edges);
+    if (!collect_join_members_locked(child, members)) stable = false;
   }
+  return stable;
+}
+
+std::shared_ptr<const ObjC3JoinMembers> join_members_locked(TaskGroup *group) {
+  if (auto snapshot = group->join_members.lock()) return snapshot;
+  auto snapshot = std::make_shared<ObjC3JoinMembers>();
+  snapshot->reserve(group->tasks.size());
+  if (collect_join_members_locked(group, *snapshot)) group->join_members = snapshot;
+  return snapshot;
 }
 
 // Avoid taking every task lock on every notification while members are
@@ -485,21 +500,17 @@ std::shared_ptr<GroupParentLink> take_join_notifications(
   std::lock_guard<std::mutex> lock(group->mutex);
   take_next_notifications_locked(group, next);
   if (!group->join_waiters.empty()) {
-    const bool ordinary_waiters = std::any_of(
-        group->join_waiters.begin(), group->join_waiters.end(),
-        [](const auto &waiter) { return !waiter.cleanup; });
-    const bool cleanup_waiters = std::any_of(
-        group->join_waiters.begin(), group->join_waiters.end(),
-        [](const auto &waiter) { return waiter.cleanup; });
-    const auto ordinary = ordinary_waiters ? join_state_locked(group)
-                                           : JoinState::Pending;
-    const auto cleanup = cleanup_waiters ? cleanup_join_state_locked(group)
-                                         : JoinState::Pending;
-    for (auto iterator = group->join_waiters.begin();
-         iterator != group->join_waiters.end();) {
-      auto current = iterator++;
-      const auto state = current->cleanup ? cleanup : ordinary;
-      if (state != JoinState::Pending) {
+    const auto ordinary = group->join_waiters.size() > group->cleanup_waiters
+                              ? join_state_locked(group) : JoinState::Pending;
+    const auto cleanup = group->cleanup_waiters ? cleanup_join_state_locked(group)
+                                                : JoinState::Pending;
+    if (ordinary != JoinState::Pending || cleanup != JoinState::Pending) {
+      for (auto iterator = group->join_waiters.begin();
+           iterator != group->join_waiters.end();) {
+        auto current = iterator++;
+        const auto state = current->cleanup ? cleanup : ordinary;
+        if (state == JoinState::Pending) continue;
+        if (current->cleanup) --group->cleanup_waiters;
         current->status = state == JoinState::Failed ? OBJC3_SERVICE_NOT_READY
                                                     : OBJC3_SERVICE_OK;
         if (current->retirement) current->retirement->linked = false;
@@ -1073,7 +1084,7 @@ objc3_service_status await_group(TaskGroup *group, objc3_task_t *parent,
     if (state == JoinState::Pending && (cleanup || !objc3_task_is_cancel_requested(parent))) {
       try {
         edges = std::make_shared<ObjC3TaskAwaitEdges>();
-        snapshot_join_dependencies_locked(group, *edges);
+        edges->members = join_members_locked(group);
       } catch (...) {
         return OBJC3_SERVICE_OUT_OF_MEMORY;
       }
@@ -1090,6 +1101,7 @@ objc3_service_status await_group(TaskGroup *group, objc3_task_t *parent,
              state != JoinState::Pending;
     if (!notify) {
       if (waiter.retirement) waiter.retirement->linked = true;
+      if (cleanup) ++group->cleanup_waiters;
       group->join_waiters.splice(group->join_waiters.end(), registration);
     }
   }
@@ -1203,10 +1215,11 @@ void register_scope_join(const std::shared_ptr<ObjC3TaskGroupScope> &scope,
   {
     std::lock_guard<std::mutex> lock(scope->group->mutex);
     const auto state = cleanup_join_state_locked(scope->group);
-    if (state == JoinState::Pending)
+    if (state == JoinState::Pending) {
+      ++scope->group->cleanup_waiters;
       scope->group->join_waiters.splice(scope->group->join_waiters.end(),
                                         scope->reservation);
-    else {
+    } else {
       waiter.status = state == JoinState::Failed ? OBJC3_SERVICE_NOT_READY
                                                 : OBJC3_SERVICE_OK;
       ready.splice(ready.end(), scope->reservation);
