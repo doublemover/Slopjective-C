@@ -24,6 +24,10 @@ int objc3_runtime_stdlib_text_v2_create_utf8_record_checked(
 int objc3_runtime_stdlib_text_v2_retain_checked(objc3_text_v2_t text,
                                                  objc3_text_v2_t *out_text);
 int objc3_runtime_stdlib_text_v2_release_checked(objc3_text_v2_t text);
+// Exact lexicographic Unicode scalar ordering (-1, 0, 1). Embedded NUL
+// participates. No normalization, case folding or locale comparison.
+int objc3_runtime_stdlib_text_v2_compare(
+    objc3_text_v2_t left, objc3_text_v2_t right, int *out_order);
 int objc3_runtime_stdlib_text_v2_byte_count_checked(objc3_text_v2_t text,
                                                      uint64_t *out_count);
 int objc3_runtime_stdlib_text_v2_byte_at_checked(objc3_text_v2_t text,

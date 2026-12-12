@@ -1,3 +1,4 @@
+#include "runtime/public/generic_associative_service.h"
 #include "runtime/stdlib/stdlib_service_contract.h"
 
 #include <algorithm>
@@ -392,6 +393,47 @@ void TextPatterns() {
   for (auto handle : {text, needle, empty, one})
     assert(objc3_runtime_stdlib_text_v2_release_checked(handle) == 0);
 }
+void TextOwners() {
+  const auto *ops = objc3_generic_text_value_ops();
+  const auto *map = objc3_generic_text_map_descriptor();
+  const auto *set = objc3_generic_text_set_descriptor();
+  assert(map->key_ops.copy_init == ops->copy_init && map->value_ops.destroy == ops->destroy);
+  assert(set->hash == map->hash && set->equal == map->equal);
+  using namespace std::string_view_literals;
+  for (auto input : {""sv, "a\0b"sv, "é"sv, "🙂"sv}) {
+    objc3_text_v2_t a = nullptr, b = nullptr, copied = nullptr, moved = nullptr;
+    assert(objc3_runtime_stdlib_text_v2_create_utf8_checked(input.data(), input.size(), &a) == 0);
+    assert(objc3_runtime_stdlib_text_v2_create_utf8_checked(input.data(), input.size(), &b) == 0 && a != b);
+    int equal = 0;
+    uint64_t x = 0, y = 0;
+    assert(map->equal(&a, &b, &equal) == OBJC3_SERVICE_OK && equal);
+    assert(map->hash(&a, &x) == OBJC3_SERVICE_OK && set->hash(&b, &y) == OBJC3_SERVICE_OK && x == y);
+    assert(ops->copy_init(&copied, &a) == OBJC3_SERVICE_OK && copied == a);
+    const auto old = a;
+    ops->destroy(&a);
+    assert(!a && ops->move_init(&moved, &copied) == OBJC3_SERVICE_OK && !copied);
+    ops->destroy(&copied);
+    assert(map->equal(&moved, &b, &equal) == OBJC3_SERVICE_OK && equal);
+    ops->destroy(&moved);
+    assert(ops->copy_init(&copied, &old) == OBJC3_SERVICE_INVALID_ARGUMENT && !copied);
+    assert(set->hash(&old, &x) == OBJC3_SERVICE_INVALID_ARGUMENT);
+    assert(set->equal(&b, &old, &equal) == OBJC3_SERVICE_INVALID_ARGUMENT);
+    ops->destroy(&b);
+  }
+  const std::string_view ordered[] = {""sv, "a"sv, "a\0"sv, "a\0b"sv, "e\u0301"sv, "é"sv, "🙂"sv};
+  for (auto left : ordered) for (auto right : ordered) {
+    objc3_text_v2_t a = nullptr, b = nullptr;
+    assert(objc3_runtime_stdlib_text_v2_create_utf8_checked(left.data(), left.size(), &a) == 0);
+    assert(objc3_runtime_stdlib_text_v2_create_utf8_checked(right.data(), right.size(), &b) == 0);
+    int order = 99, equal = -1;
+    assert(objc3_runtime_stdlib_text_v2_compare(a, b, &order) == 0);
+    assert(order == (left > right) - (left < right));
+    assert(set->equal(&a, &b, &equal) == OBJC3_SERVICE_OK && equal == (left == right));
+    ops->destroy(&a);
+    ops->destroy(&b);
+  }
+}
+
 void RecordRanges() {
   auto make = [](std::string_view bytes) {
     objc3_text_v2_t text = nullptr;
@@ -485,6 +527,7 @@ int main() {
   ScalarRanges();
   TextPatterns();
   RecordRanges();
+  TextOwners();
 #ifdef OBJC3_TEXT_CONSTRUCTION_TESTING
   RawInputRejection();
   ConstructionTransactions();

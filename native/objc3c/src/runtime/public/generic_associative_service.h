@@ -39,6 +39,14 @@ typedef struct objc3_generic_set_descriptor {
 
 #define OBJC3_GENERIC_ASSOCIATIVE_DESCRIPTOR_VERSION 1u
 
+/* Runtime-owned immutable descriptors for nonnull objc3_text_v2_t slots.
+ * Pass addresses of handles. Copies retain, moves transfer, destruction
+ * releases. Keys compare exact UTF-8 contents. Hashes are for lookup only.
+ * Use the map descriptor by value to substitute a different value_ops. */
+const objc3_value_ops *objc3_generic_text_value_ops(void);
+const objc3_generic_map_descriptor *objc3_generic_text_map_descriptor(void);
+const objc3_generic_set_descriptor *objc3_generic_text_set_descriptor(void);
+
 /* Independent results share immutable payloads. Both input descriptors must
  * use the same layout and callbacks, including hash and equality. Preserve
  * surviving left keys in order, then append right-only keys in order for

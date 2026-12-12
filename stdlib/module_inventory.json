@@ -59,6 +59,7 @@
       "status": "implemented",
       "implemented": [
         "checked UTF-8 construction",
+        "exact Unicode scalar ordering including embedded NUL",
         "byte/scalar counts",
         "scalar prefixes, suffixes, slices and clamped drops",
         "scalar lookup and UTF-8 byte boundary conversion",
@@ -84,6 +85,7 @@
       "status": "implemented",
       "implemented": [
         "typed i32 arrays/maps/sets",
+        "runtime text ownership descriptors and content-based keys",
         "atomic array range edits and ordered bulk snapshots",
         "transactional map and set insertion and removal batches",
         "ordered set union, intersection, difference and symmetric difference",

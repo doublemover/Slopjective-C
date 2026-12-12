@@ -33,6 +33,8 @@ PORTABLE_SERVICES = {
     'text-scalar-boundary': ('text_service', 'text_scalar_boundary_test'),
 }
 PORTABLE_HEADERS = (
+    'src/runtime/public/generic_associative_service.h',
+    'src/runtime/public/generic_collection_service.h', 'src/runtime/public/objc3_runtime_services.h',
     'src/runtime/public/objc3_collections.h', 'src/runtime/public/objc3_stdlib_status.h',
     'src/runtime/public/objc3_text.h', 'src/runtime/stdlib/opaque_service_storage.h',
     'src/runtime/stdlib/stdlib_service_contract.h', 'src/runtime/stdlib/text_utf8_decode.h',

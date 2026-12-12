@@ -1,3 +1,4 @@
+#include "runtime/public/generic_associative_service.h"
 #include "runtime/stdlib/opaque_service_storage.h"
 #include "runtime/stdlib/stdlib_service_contract.h"
 #include "runtime/stdlib/text_utf8_decode.h"
@@ -405,7 +406,8 @@ extern "C" int objc3_runtime_stdlib_text_v2_retain_checked(
   if (out_text == nullptr) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
   *out_text = nullptr;
   if (TextV2Storage().Retain(text, kTextV2Kind) == nullptr) {
-    return TextV2RegistryStatus(TextV2Storage().Inspect(text, kTextV2Kind));
+    const auto status = TextV2RegistryStatus(TextV2Storage().Inspect(text, kTextV2Kind));
+    return status == OBJC3_STDLIB_V2_OK ? OBJC3_STDLIB_V2_CAPACITY_EXCEEDED : status;
   }
   *out_text = text;
   return OBJC3_STDLIB_V2_OK;
@@ -417,6 +419,88 @@ extern "C" int objc3_runtime_stdlib_text_v2_release_checked(
     return TextV2RegistryStatus(TextV2Storage().Inspect(text, kTextV2Kind));
   }
   return OBJC3_STDLIB_V2_OK;
+}
+
+extern "C" int objc3_runtime_stdlib_text_v2_compare(
+    objc3_text_v2_t left, objc3_text_v2_t right, int *out_order) {
+  if (!out_order) return OBJC3_STDLIB_V2_INVALID_ARGUMENT;
+  *out_order = 0;
+  return WithText(left, [&](const TextV2Value &a) {
+    return WithText(right, [&](const TextV2Value &b) {
+      // Valid UTF-8 preserves scalar order in unsigned byte order.
+      const auto prefix = std::min(a.bytes.size(), b.bytes.size());
+      const int cmp = prefix && &a != &b ? std::memcmp(a.bytes.data(), b.bytes.data(), prefix) : 0;
+      *out_order = cmp ? (cmp < 0 ? -1 : 1) :
+          (a.bytes.size() > b.bytes.size()) - (a.bytes.size() < b.bytes.size());
+      return OBJC3_STDLIB_V2_OK;
+    });
+  });
+}
+
+namespace {
+using Text = objc3_text_v2_t;
+
+objc3_service_status CopyTextOwner(void *out, const void *input) {
+  if (!out || !input || out == input) return OBJC3_SERVICE_INVALID_ARGUMENT;
+  Text retained = nullptr;
+  const int status = objc3_runtime_stdlib_text_v2_retain_checked(
+      *static_cast<const Text *>(input), &retained);
+  if (status != OBJC3_STDLIB_V2_OK) return OBJC3_SERVICE_INVALID_ARGUMENT;
+  *static_cast<Text *>(out) = retained;
+  return OBJC3_SERVICE_OK;
+}
+
+objc3_service_status MoveTextOwner(void *out, void *input) {
+  if (!out || !input || out == input) return OBJC3_SERVICE_INVALID_ARGUMENT;
+  auto &source = *static_cast<Text *>(input);
+  if (TextV2RegistryStatus(TextV2Storage().Inspect(source, kTextV2Kind)) != OBJC3_STDLIB_V2_OK)
+    return OBJC3_SERVICE_INVALID_ARGUMENT;
+  *static_cast<Text *>(out) = std::exchange(source, nullptr);
+  return OBJC3_SERVICE_OK;
+}
+
+void DestroyTextOwner(void *slot) {
+  if (!slot) return;
+  if (auto text = std::exchange(*static_cast<Text *>(slot), nullptr))
+    objc3_runtime_stdlib_text_v2_release_checked(text);
+}
+
+objc3_service_status HashTextOwner(const void *input, uint64_t *out) {
+  if (!input || !out) return OBJC3_SERVICE_INVALID_ARGUMENT;
+  const int status = WithText(*static_cast<const Text *>(input), [&](const TextV2Value &value) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (const auto byte : value.bytes)
+      hash = (hash ^ byte) * UINT64_C(1099511628211);
+    *out = hash;
+    return OBJC3_STDLIB_V2_OK;
+  });
+  return status == OBJC3_STDLIB_V2_OK ? OBJC3_SERVICE_OK : OBJC3_SERVICE_INVALID_ARGUMENT;
+}
+
+objc3_service_status EqualTextOwners(const void *a, const void *b, int *out) {
+  if (!a || !b || !out) return OBJC3_SERVICE_INVALID_ARGUMENT;
+  int order = 0;
+  if (objc3_runtime_stdlib_text_v2_compare(*static_cast<const Text *>(a),
+          *static_cast<const Text *>(b), &order) != OBJC3_STDLIB_V2_OK)
+    return OBJC3_SERVICE_INVALID_ARGUMENT;
+  *out = order == 0;
+  return OBJC3_SERVICE_OK;
+}
+
+constexpr objc3_value_ops kTextOps = {sizeof(objc3_value_ops), OBJC3_VALUE_OPS_VERSION,
+    sizeof(Text), alignof(Text), CopyTextOwner, MoveTextOwner, DestroyTextOwner};
+constexpr objc3_generic_map_descriptor kTextMap = {sizeof(objc3_generic_map_descriptor),
+    OBJC3_GENERIC_ASSOCIATIVE_DESCRIPTOR_VERSION, kTextOps, kTextOps, HashTextOwner, EqualTextOwners};
+constexpr objc3_generic_set_descriptor kTextSet = {sizeof(objc3_generic_set_descriptor),
+    OBJC3_GENERIC_ASSOCIATIVE_DESCRIPTOR_VERSION, kTextOps, HashTextOwner, EqualTextOwners};
+}  // namespace
+
+extern "C" const objc3_value_ops *objc3_generic_text_value_ops() { return &kTextOps; }
+extern "C" const objc3_generic_map_descriptor *objc3_generic_text_map_descriptor() {
+  return &kTextMap;
+}
+extern "C" const objc3_generic_set_descriptor *objc3_generic_text_set_descriptor() {
+  return &kTextSet;
 }
 
 extern "C" int objc3_runtime_stdlib_text_v2_byte_count_checked(

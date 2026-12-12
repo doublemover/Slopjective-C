@@ -72,6 +72,29 @@ append right-only elements after the surviving left elements. Intersection
 and difference keep left-hand order. Release each result with
 `objc3_runtime_stdlib_set_i32_v2_release`.
 
+### Text keys and values
+
+Import `objc3.text` and `objc3.collections` to store text handles in generic
+collections. Use `objc3_generic_text_value_ops()` for arrays,
+`objc3_generic_text_set_descriptor()` for sets and
+`objc3_generic_text_map_descriptor()` for text-to-text maps. These descriptors
+belong to the runtime. Each stored copy retains its handle. A successful
+lookup produces another owned handle that the caller must release.
+
+```c
+int make_dictionary(objc3_text_v2_t key, objc3_text_v2_t value,
+                    objc3_generic_map_t *out) {
+  return objc3_generic_map_create(objc3_generic_text_map_descriptor(),
+                                  &key, &value, 1, out);
+}
+```
+
+A separately constructed key with identical UTF-8 bytes finds the same entry.
+Embedded NULs participate in comparison. Precomposed and decomposed spellings
+remain distinct. `objc3_runtime_stdlib_text_v2_compare` returns the ordering
+through its last argument as −1, 0 or 1 in Unicode scalar order. The hash
+callback is for in-memory lookup. Persist the text itself as the key.
+
 ### Generic maps and sets
 
 Use `objc3_generic_map_snapshot` or `objc3_generic_set_snapshot` for an

@@ -18,52 +18,30 @@ int stdlib_throwing(Optional(int) value, id<Error> (^factory)(void))
   return tryValue(orThrow(value, factory));
 }
 
-static objc3_service_status copy_text(void *out, const void *input) {
-  objc3_text_v2_t text = *(const objc3_text_v2_t *)input;
-  return objc3_runtime_stdlib_text_v2_retain_checked(text, (objc3_text_v2_t *)out) == 0
-      ? OBJC3_SERVICE_OK : OBJC3_SERVICE_INVALID_ARGUMENT;
-}
-
-static objc3_service_status move_text(void *out, void *input) {
-  *(objc3_text_v2_t *)out = *(objc3_text_v2_t *)input;
-  *(objc3_text_v2_t *)input = 0;
-  return OBJC3_SERVICE_OK;
-}
-
-static void destroy_text(void *value) {
-  assert(objc3_runtime_stdlib_text_v2_release_checked(*(objc3_text_v2_t *)value) == 0);
-}
-
-// These keys identify owners, so two equal strings can have different keys.
-static objc3_service_status text_identity_hash(const void *key, uint64_t *out) {
-  *out = (uintptr_t)*(const objc3_text_v2_t *)key;
-  return OBJC3_SERVICE_OK;
-}
-
-static objc3_service_status text_identity_equal(const void *a, const void *b, int *out) {
-  *out = *(const objc3_text_v2_t *)a == *(const objc3_text_v2_t *)b;
-  return OBJC3_SERVICE_OK;
-}
-
 static void text_array_snapshot(void) {
-  const objc3_value_ops ops = {sizeof(objc3_value_ops), OBJC3_VALUE_OPS_VERSION,
-      sizeof(objc3_text_v2_t), __alignof__(objc3_text_v2_t), copy_text, move_text, destroy_text};
+  const objc3_value_ops *ops = objc3_generic_text_value_ops();
   objc3_text_v2_t words[2] = {0, 0};
   assert(objc3_text_from_utf8_record("left", 4, 4, &words[0]) == 0);
   assert(objc3_text_from_utf8_record("right", 5, 5, &words[1]) == 0);
   objc3_generic_array_t array = 0, snapshot = 0;
-  assert(objc3_generic_array_create(&ops, 0, 0, &array) == 0);
+  assert(objc3_generic_array_create(ops, 0, 0, &array) == 0);
   assert(objc3_generic_array_append_many(array, words, 2) == 0);
   assert(objc3_generic_array_snapshot(array, &snapshot) == 0);
   assert(objc3_generic_array_replace_range(array, 0, 2, &words[1], 1) == 0);
-  const objc3_generic_map_descriptor map_ops = {
-      sizeof(objc3_generic_map_descriptor), OBJC3_GENERIC_ASSOCIATIVE_DESCRIPTOR_VERSION,
-      ops, ops, text_identity_hash, text_identity_equal};
+  objc3_text_v2_t duplicate = 0;
+  assert(objc3_text_from_utf8_record("left", 4, 4, &duplicate) == 0 && duplicate != words[0]);
+  int order = 0;
+  assert(objc3_runtime_stdlib_text_v2_compare(words[0], duplicate, &order) == 0 && order == 0);
+  objc3_generic_set_t set = 0;
+  assert(objc3_generic_set_create(objc3_generic_text_set_descriptor(), words, 2, &set) == 0);
+  int inserted = 1;
+  assert(objc3_generic_set_insert(set, &duplicate, &inserted) == 0 && !inserted);
+  assert(objc3_generic_set_release(set) == 0);
   objc3_generic_map_t left = 0, right = 0, merged = 0;
   uint64_t changed = 0;
-  assert(objc3_generic_map_create(&map_ops, words, words, 1, &left) == 0);
+  assert(objc3_generic_map_create(objc3_generic_text_map_descriptor(), words, words, 1, &left) == 0);
   assert(objc3_generic_map_snapshot(left, &right) == 0);
-  assert(objc3_generic_map_insert_many(right, words, words + 1, 1, &changed) == 0 && !changed);
+  assert(objc3_generic_map_insert_many(right, &duplicate, words + 1, 1, &changed) == 0 && !changed);
   assert(objc3_generic_map_merge(left, right, &merged) == 0);
   assert(objc3_generic_map_remove_many(right, words, 1, &changed) == 0 && changed == 1);
   assert(objc3_generic_map_release(left) == 0);
@@ -74,8 +52,9 @@ static void text_array_snapshot(void) {
   assert(objc3_generic_array_append_array(joined, suffix) == 0);
   assert(objc3_generic_array_replace_from(joined, 0, 1, joined, 1, 2) == 0);
   assert(objc3_generic_array_release(suffix) == 0);
-  destroy_text(&words[0]);
-  destroy_text(&words[1]);
+  const objc3_text_v2_t original[2] = {words[0], words[1]};
+  ops->destroy(&words[0]);
+  ops->destroy(&words[1]);
   assert(objc3_generic_array_release(array) == 0);
   objc3_text_v2_t retained = 0;
   assert(objc3_generic_array_get(snapshot, 0, &retained) == 0);
@@ -85,18 +64,19 @@ static void text_array_snapshot(void) {
   objc3_text_v2_t first = 0;
   assert(objc3_generic_array_get(joined, 0, &first) == 0 && first == retained);
   assert(objc3_generic_array_release(joined) == 0);
-  destroy_text(&first);
+  ops->destroy(&first);
   uint64_t size = 0;
   assert(objc3_runtime_stdlib_text_v2_byte_count_checked(retained, &size) == 0 && size == 4);
   objc3_text_v2_t found = 0;
   int has = 0;
-  assert(objc3_generic_map_lookup(merged, &retained, &has, &found) == 0 && has);
+  assert(objc3_generic_map_lookup(merged, &duplicate, &has, &found) == 0 && has);
   assert(objc3_generic_map_release(merged) == 0);
   assert(objc3_runtime_stdlib_text_v2_byte_count_checked(found, &size) == 0 && size == 5);
-  destroy_text(&found);
-  destroy_text(&retained);
-  assert(objc3_runtime_stdlib_text_v2_byte_count_checked(words[0], &size) == OBJC3_STDLIB_V2_STALE_HANDLE);
-  assert(objc3_runtime_stdlib_text_v2_byte_count_checked(words[1], &size) == OBJC3_STDLIB_V2_STALE_HANDLE);
+  ops->destroy(&found);
+  ops->destroy(&retained);
+  ops->destroy(&duplicate);
+  assert(objc3_runtime_stdlib_text_v2_byte_count_checked(original[0], &size) == OBJC3_STDLIB_V2_STALE_HANDLE);
+  assert(objc3_runtime_stdlib_text_v2_byte_count_checked(original[1], &size) == OBJC3_STDLIB_V2_STALE_HANDLE);
 }
 
 int stdlib_records(void) {

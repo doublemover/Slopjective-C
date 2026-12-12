@@ -39,7 +39,7 @@ def collection_scaling_inputs(repo):
             repo / 'scripts/objc3c_toolchain/collection_scaling.py',
             *(runtime / 'stdlib' / name for name in DIAGNOSTIC_UNITS),
             *(runtime / directory / name for directory, name in (
-                ('stdlib', 'collection_value_ops.h'),
+                ('stdlib', 'collection_value_ops.h'), ('public', 'generic_associative_service.h'),
                 ('stdlib', 'opaque_service_storage.h'), ('stdlib', 'stdlib_service_contract.h'),
                 ('stdlib', 'text_utf8_decode.h'), ('public', 'generic_collection_service.h'),
                 ('public', 'objc3_runtime_services.h'), ('public', 'objc3_text.h'),
