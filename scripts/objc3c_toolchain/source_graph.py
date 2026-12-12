@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+from threading import Lock
 import subprocess
 import sys
 import time
@@ -1248,6 +1249,18 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
             directories[name] = directories[owner] / 'units' / hashlib.sha256(name.encode()).hexdigest()
             directories[name].mkdir(parents=True, exist_ok=True)
 
+    diagnostics = {}
+    diagnostics_lock = Lock()
+    diagnostic_path = output / 'build-diagnostics.json'
+
+    def record_diagnostics(name, payload, success, reused):
+        if (not isinstance(payload, dict) or payload.get('contract_id') != 'objc3c.native-diagnostics.v1'
+                or payload.get('success') is not success or not isinstance(payload.get('diagnostics'), list)
+                or not isinstance(payload.get('interface_diagnostics'), list)):
+            raise ValueError('invalid native diagnostic record for ' + name)
+        with diagnostics_lock:
+            diagnostics[name] = {'source': str(configs[name]['input']), 'reused': reused, 'native': payload}
+
     def compile_node(name, config, imported_identities):
         tick = time.monotonic()
         if 'binary_sha256' in config:
@@ -1256,7 +1269,7 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
         obj = directory / ('primary.o' if name in groups else 'module.o')
         depfile = directory / 'module.d'
         command = [str(sdk / 'bin/objc3c'), str(config['input']),
-                   '--target', target, '--emit-object', str(obj)]
+                   '--target', target, '--emit-object', str(obj), '--diagnostics-json']
         provider_language = config.get('provider_language', config['language'])
         if provider_language != 'c++':
             command += ['--objc3', '--runtime', 'gnustep-2.2']
@@ -1326,7 +1339,8 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
                         for label, value in components.items()}
         key = hashlib.sha256(json.dumps(fingerprints, sort_keys=True).encode()).hexdigest()
         saved = previous.get(name, {})
-        if reusable(saved, key):
+        if reusable(saved, key) and 'diagnostics' in saved:
+            record_diagnostics(name, saved['diagnostics'], True, True)
             node = {**saved, 'reused': True, 'changed': [], 'argv': command}
             for field in ('primary_reused', 'combined', 'translation_units'):
                 node.pop(field, None)
@@ -1336,13 +1350,21 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
             outcome = directory / 'compile-result.json'
             outcome.unlink(missing_ok=True)
             with diagnostic_log(f'compiling {name}', log) as stream:
-                completed = subprocess.run(command, cwd=output, env=env, stdout=stream,
-                                           stderr=subprocess.STDOUT, check=False)
+                completed = subprocess.run(command, cwd=output, env=env, stdout=subprocess.PIPE,
+                                           stderr=stream, check=False)
                 outcome.write_text(json.dumps({'argv': command, 'exit_code': completed.returncode}) + '\n')
+                try:
+                    payload = json.loads(completed.stdout)
+                    record_diagnostics(name, payload, completed.returncode == 0, False)
+                except ValueError:
+                    # Preserve the process failure and its log when no JSON was emitted.
+                    completed.check_returncode()
+                    raise
                 completed.check_returncode()
             tracked = dependencies(depfile, output) + list(map(Path, inputs[name])) + imported_inputs
             node = {'key': key, 'reused': False, 'argv': command,
                     'header_lookup': lookup_inputs, 'fingerprints': fingerprints, 'changed': changed,
+                    'diagnostics': payload,
                     'outputs': hashes(products), 'dependencies': hashes(tracked)}
         node['elapsed_seconds'] = round(time.monotonic() - tick, 6)
         identity = None
@@ -1364,7 +1386,18 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
     database_path = output / 'compile_commands.json'
     database_path.unlink(missing_ok=True)
     finish_phase('prepare')
-    built = _build_nodes(configs, compile_node, jobs)
+    diagnostic_path.unlink(missing_ok=True)
+    compiled = False
+    try:
+        built = _build_nodes(configs, compile_node, jobs)
+        compiled = True
+    finally:
+        # _build_nodes joins every worker before returning or propagating a failure.
+        sources = {name for name, config in configs.items() if 'binary_sha256' not in config}
+        write_json(diagnostic_path, {
+            'schema': 'objc3c.workspace-diagnostics.v1', 'workspace': str(graph['workspace']),
+            'sdk_seal': seal, 'compile_success': compiled, 'units': diagnostics,
+            'without_diagnostics': sorted(sources - diagnostics.keys())}, compact=True)
     finish_phase('compile')
     nodes = {name: row[0] for name, row in built.items()}
     identities = {name: built[name][1] for name in graph['order']}
@@ -1440,6 +1473,7 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
               'nodes': nodes, 'order': graph['order'], 'modules': identities,
               'executable': str(executable) if executable else None,
               'executable_sha256': products.get(APP, {}).get('executable_sha256'),
+              'diagnostic_report': {'path': str(diagnostic_path), 'sha256': digest(diagnostic_path)},
               'timing': {'phases': phases, **compile_timing(configs, nodes)},
               'installation': inventory, 'jobs': jobs, 'elapsed_seconds': round(time.monotonic() - started, 6)}
     # Keep candidates across product selections. Every reactivated node still
@@ -1465,6 +1499,8 @@ def add_build_arguments(parser):
     action.add_argument('--output-dir', type=Path)
     action.add_argument('--impact', nargs='+', metavar='PATH', help='show products affected by workspace-relative paths')
     action.add_argument('--why-module', nargs='+', metavar='NAME', help='trace reverse imports to application and library roots')
+    action.add_argument('--preview-fixes', type=Path, metavar='BUILD_DIR',
+                        help='show source-checked compiler edits without modifying files')
     action.add_argument('--test-plan', action='store_true', help='list tests and uncovered applications offline')
     parser.add_argument('--failed-from', action='append', type=Path, default=[], metavar='DIR',
                         help='rerun failed tests from a worker report directory, repeatable')
@@ -1489,6 +1525,16 @@ def add_build_arguments(parser):
 
 def run_workspace(args):
     affected = args.changed or args.changed_module
+    if args.preview_fixes:
+        if (affected or args.failed_from or args.test_suite or args.case or args.test_shard or
+                args.explain or args.build_only or args.product):
+            raise ValueError('--preview-fixes reads an existing compilation without selecting products or tests')
+        if __package__:
+            from .workspace_diagnostics import preview
+        else:
+            from workspace_diagnostics import preview
+        report, _ = _read_manifest(args.preview_fixes / 'build-diagnostics.json')
+        return preview(args.workspace, report)
     if args.failed_from:
         if not args.test_suite or args.case or affected:
             raise ValueError('--failed-from requires a suite and cannot be combined with another selector')
@@ -1543,6 +1589,7 @@ def run_workspace(args):
     return {'status': report['status'], 'report': str(args.output_dir / 'build-report.json'),
             **({'applications': report['applications']} if 'applications' in report else {}),
             **({'actions': build_actions(report['nodes']), 'timing': report['timing']} if args.explain else {}),
+            'diagnostic_report': report['diagnostic_report'],
             **({'tests': report['tests']} if 'tests' in report else {}),
             'reused': [name for name, node in report['nodes'].items() if node['reused']]}
 

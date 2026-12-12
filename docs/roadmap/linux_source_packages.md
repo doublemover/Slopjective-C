@@ -382,6 +382,37 @@ and executable digests, and `tests/` for raw output. The build report
 records compilation and linking independently so a test failure can reuse
 successful compilation on the next run.
 
+## Preview compiler fixes
+
+After a compilation attempt, inspect the compiler's suggested edits without
+modifying any files. The second command needs only the builder, the workspace
+and the build directory. It works offline without loading the SDK.
+
+```sh
+objc3c-build --workspace showcase/parcel-quotes/workspace.json --output-dir out/quotes --jobs 4
+objc3c-build --workspace showcase/parcel-quotes/workspace.json --preview-fixes out/quotes
+```
+
+The builder replaces `build-diagnostics.json` when compilation finishes, even
+if a worker fails. The report includes [native diagnostics](linux_native_diagnostic_edits.md)
+from each reporting unit, including reused units. Check `without_diagnostics`
+for units that never produced a record, such as dependents of a failed provider.
+`compile_success` covers compilation only. A later link or test can still fail.
+A build that stops before compilation leaves the previous report in place.
+
+The preview checks that the report belongs to this workspace. Each entry in
+`actions` contains a complete diagnostic's edits in `edit.changes`, keyed by
+physical file URI with zero-based UTF-16 positions. If any edit is stale,
+outside the workspace or invalid, the whole suggestion goes into `skipped`
+with a reason. Diagnostics without suggestions need no action.
+
+Use `combined` for a single editor operation across the available actions.
+It counts identical edits to a shared header once. If suggestions overlap
+or compete at one insertion point, `conflicts` lists the affected file URIs
+and `combined` is null. Individual actions remain available. Before applying
+any operation, compare every buffer's exact bytes against its `source_sha256`
+entry. Rebuild after editing to refresh the suggestions.
+
 ## Inspect incremental builds
 
 Pass `--explain` when building to include an `actions` object in the JSON

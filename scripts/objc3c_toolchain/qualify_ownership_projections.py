@@ -147,7 +147,8 @@ def check_consumer_abi(sdk: Path, build: Path, app_node: dict, module: dict, log
     lock = argv.index('--import-module') + 1
     if argv[lock:lock + 3] != [module['canonical_name'], module['semantic_fingerprint'], module['package_identity']]:
         raise ValueError('consumer ABI probe requires the verified provider lock')
-    argv.insert(argv.index('--'), '--diagnostics-json')
+    if '--diagnostics-json' not in argv[:argv.index('--')]:
+        argv.insert(argv.index('--'), '--diagnostics-json')
     rejected = subprocess.run([*argv, '-fshort-wchar'], cwd=build, env=environment(sdk),
                               capture_output=True, text=True, errors='replace')
     transcript = rejected.stdout + rejected.stderr

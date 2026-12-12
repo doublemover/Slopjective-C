@@ -63,7 +63,7 @@ def test_qualification_preserves_compiler_worker_budget(tmp_path, jobs):
 
 
 @pytest.mark.parametrize('fault', [
-    None, 'stale-fingerprint', 'wrong-package', 'wrong-module', 'publication', 'wrong-code',
+    None, 'recorded-diagnostics', 'stale-fingerprint', 'wrong-package', 'wrong-module', 'publication', 'wrong-code',
     'missing-diagnostic', 'success', 'crash', 'overwritten-object',
 ])
 def test_consumer_abi_rejection_requires_exact_import_lock(tmp_path, monkeypatch, fault):
@@ -74,6 +74,9 @@ def test_consumer_abi_rejection_requires_exact_import_lock(tmp_path, monkeypatch
     obj.write_bytes(b'original')
     argv = ['objc3c', 'main.mm', '--source-imports', '--import-module', module['canonical_name'],
             module['semantic_fingerprint'], module['package_identity'], '--', '-std=c++20']
+    if fault == 'recorded-diagnostics':
+        argv.insert(7, '--diagnostics-json')
+        fault = None
     node = {'argv': argv, 'outputs': {str(obj): qualification.packages.digest(obj)}}
     if fault == 'stale-fingerprint':
         argv[5] = 'b' * 64

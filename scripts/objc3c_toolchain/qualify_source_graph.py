@@ -505,6 +505,14 @@ def qualify_parallel(sdk: Path, output: Path) -> dict:
             process.check_returncode()
             shutil.copyfile(report_path, output / f'{label}.json')
             report = json.loads(report_path.read_text())
+            diagnostic_path = build / 'build-diagnostics.json'
+            diagnostics = json.loads(diagnostic_path.read_bytes())
+            if (report['diagnostic_report']['sha256'] != digest(diagnostic_path)
+                    or not diagnostics['compile_success'] or diagnostics['without_diagnostics']
+                    or set(diagnostics['units']) != set(report['nodes'])
+                    or any(row['reused'] != report['nodes'][name]['reused']
+                           for name, row in diagnostics['units'].items())):
+                raise ValueError(f'{label}: native diagnostics do not describe the current compilation')
             timing = report['timing']
             if (json.loads(process.stdout)['timing'] != timing or timing['phases']['validate'] < 0
                     or timing['critical_path_seconds'] > timing['worker_seconds']
@@ -539,7 +547,8 @@ def qualify_parallel(sdk: Path, output: Path) -> dict:
 
         right = sources / 'right/module.m'
         valid_source = right.read_bytes()
-        right.write_bytes(valid_source + b'\nint injected_failure = ;\n')
+        broken = '/* 🍐 */ int injected_failure = 1'
+        right.write_bytes(valid_source + b'\n' + broken.encode() + b'\n')
         provider = build / 'modules/fixture.Right'
         blocked_paths = [build / 'modules/fixture.Top/lookup.log', build / 'application/lookup.log',
                          build / 'application.bin']
@@ -550,16 +559,34 @@ def qualify_parallel(sdk: Path, output: Path) -> dict:
         shutil.copyfile(provider / 'compile.log', log)
         require_diagnostic_exit(failure.returncode, failure.stdout + failure.stderr, 'package build failed:')
         outcome = json.loads((provider / 'compile-result.json').read_text())
-        require_diagnostic_exit(outcome['exit_code'], log.read_text(errors='replace'), 'expected expression')
+        require_diagnostic_exit(outcome['exit_code'], log.read_text(errors='replace'), "expected ';'")
+        preview = [str(sdk / 'bin/objc3c-build'), '--workspace', str(sources / 'workspace.json'),
+                   '--preview-fixes', str(build)]
+        def fixes():
+            return json.loads(subprocess.check_output(preview, cwd=root))
+
+        failed = json.loads((build / 'build-diagnostics.json').read_bytes())
+        actions = fixes()['actions']
+        expected = {'line': valid_source.count(b'\n') + 1, 'character': len(broken.encode('utf-16-le')) // 2}
+        if (failed['compile_success'] or not {'fixture.Top', '@application'} <= set(failed['without_diagnostics'])
+                or len(actions) != 1 or actions[0]['unit'] != 'fixture.Right'
+                or actions[0]['source_sha256'] != {right.as_uri(): digest(right)}
+                or actions[0]['edit']['changes'] != {right.as_uri(): [
+                    {'range': {'start': expected, 'end': expected}, 'newText': ';'}]}):
+            raise ValueError('failed workspace compiler did not retain the exact physical repair')
+        write_json(output / 'parallel-repair.json', actions)
         if report_path.exists() or installation_path.exists() or any(path.stat().st_mtime_ns for path in blocked_paths):
             raise ValueError('a failed ready provider allowed dependent work, linking or a successful build record')
         retained = next(row['artifacts'] for row in edited['installation']['packages']
                         if row['module']['canonical_name'] == 'fixture.Right')
-        for name, digest in retained.items():
-            if hashlib.sha256((build / name).read_bytes()).hexdigest() != digest:
+        for name, expected_digest in retained.items():
+            if hashlib.sha256((build / name).read_bytes()).hexdigest() != expected_digest:
                 raise ValueError('a rejected provider replaced a previously verified product')
 
         right.write_bytes(valid_source)
+        stale = fixes()
+        if stale['actions'] or not any(item['unit'] == 'fixture.Right' for item in stale['skipped']):
+            raise ValueError('stale compiler edit survived a source change')
         retry = run('parallel-retry')
         if any(node['reused'] for node in retry['nodes'].values()) or products(retry) != products(edited):
             raise ValueError('retry after provider failure did not reproduce the verified products')

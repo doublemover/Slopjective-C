@@ -60,7 +60,8 @@ def prepare(repo: Path, prefix: Path, *, facade: Path, services: Path, objc_runt
             link(source, prefix / 'bin' / name)
     builder = prefix / 'share/objc3c/source-build'
     builder.mkdir(parents=True)
-    for source, name in (('source_graph.py', 'build.py'), ('sdk_example.py', 'sdk_example.py')):
+    for source, name in (('source_graph.py', 'build.py'), ('sdk_example.py', 'sdk_example.py'),
+                         ('workspace_diagnostics.py', 'workspace_diagnostics.py')):
         shutil.copyfile(Path(__file__).with_name(source), builder / name)
     shutil.copyfile(Path(__file__).with_name('package.py'), prefix / 'share/objc3c/verify-sdk.py')
     shutil.copytree(repo / 'tests/clang_foundation/source_graph', prefix / 'share/objc3c/examples/packages')
