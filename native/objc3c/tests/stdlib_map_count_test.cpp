@@ -153,6 +153,19 @@ static void index_capacity() {
     check(objc3_runtime_stdlib_map_i32_i32_v2_insert_count(map, key, key, &count) ==
           OBJC3_STDLIB_V2_OK && count == static_cast<uint64_t>(key + 1));
   }
+  // Make room for only the first new key. Neither that insertion nor the
+  // replacement of an existing key may be observable after capacity failure.
+  int removed = 0;
+  check(objc3_runtime_stdlib_map_i32_i32_v2_remove(map, capacity - 1, &removed) == 0 && removed);
+  const objc3_map_entry_i32_i32_v2_t batch[] = {{0, -5}, {capacity, 8}, {capacity + 1, 9}};
+  check(objc3_runtime_stdlib_map_i32_i32_v2_insert_many(map, batch, 3, &count) ==
+        OBJC3_STDLIB_V2_CAPACITY_EXCEEDED && !count);
+  int present = 0;
+  int32_t unchanged = -1;
+  check(objc3_runtime_stdlib_map_i32_i32_v2_get(map, 0, &present, &unchanged) == 0 && present && !unchanged);
+  check(objc3_runtime_stdlib_map_i32_i32_v2_contains(map, capacity, &present) == 0 && !present);
+  check(objc3_runtime_stdlib_map_i32_i32_v2_insert_count(map, capacity - 1, capacity - 1, &count) == 0 &&
+        count == capacity);
   objc3_iterator_i32_v2_t iterator = nullptr;
   check(objc3_runtime_stdlib_map_i32_i32_v2_iterator(map, &iterator) == OBJC3_STDLIB_V2_OK);
   check(objc3_runtime_stdlib_map_i32_i32_v2_insert_count(map, capacity, -1, &count) ==
@@ -308,6 +321,43 @@ static void bulk_arrays() {
         OBJC3_STDLIB_V2_STALE_HANDLE && !count);
 }
 
+static void concurrent_batches() {
+  objc3_array_i32_v2_t array = nullptr;
+  check(objc3_runtime_stdlib_array_i32_v2_create(nullptr, 0, &array) == 0);
+  constexpr int workers = 4, batches = 64, width = 8, total = workers * batches;
+  std::array<uint64_t, total> counts{};
+  std::atomic<bool> ready{false};
+  std::vector<std::thread> threads;
+  for (int worker = 0; worker < workers; ++worker) {
+    threads.emplace_back([&, worker] {
+      while (!ready.load()) std::this_thread::yield();
+      for (int n = 0; n < batches; ++n) {
+        const int id = worker * batches + n;
+        std::array<int32_t, width> batch;
+        batch.fill(id);
+        check(objc3_runtime_stdlib_array_i32_v2_append_many(array, batch.data(), width, &counts[id]) == 0);
+      }
+    });
+  }
+  std::array<int32_t, total * width> values{};
+  ready = true;
+  auto read = [&] {
+    uint64_t count = 0;
+    check(objc3_runtime_stdlib_array_i32_v2_copy(array, values.data(), values.size(), &count) == 0);
+    check(count % width == 0 && count <= values.size());
+    for (uint64_t i = 0; i < count; ++i) check(values[i] == values[i - i % width]);
+    return count;
+  };
+  for (int i = 0; i < batches; ++i) read();
+  for (auto &thread : threads) thread.join();
+  check(read() == values.size());
+  for (std::size_t i = 0; i < values.size(); i += width) {
+    check(values[i] >= 0 && values[i] < total);
+    check(counts[values[i]] == i + width);
+  }
+  check(objc3_runtime_stdlib_array_i32_v2_release(array) == 0);
+}
+
 static void bulk_maps() {
   objc3_map_i32_i32_v2_t map = nullptr;
   check(objc3_runtime_stdlib_map_i32_i32_v2_create(&map) == 0);
@@ -401,6 +451,7 @@ static void bulk_rollback() {
 
 int main() {
   bulk_arrays();
+  concurrent_batches();
   bulk_maps();
   ordered_sets();
   ordered_index_oracle();
