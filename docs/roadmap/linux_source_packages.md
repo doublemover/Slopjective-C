@@ -411,3 +411,41 @@ immutable package for each selected library, including its private dependencies.
 The JSON result maps each product to its identity, digest, modules and directory.
 Application-only dependencies stay out of these packages. Use `--module` for
 an explicit group of modules in a single package.
+
+## Split a test suite across CI workers
+
+From `showcase/parcel-quotes`, generate a GitHub Actions matrix without an
+installed SDK. Each row lists the products and cases assigned to one worker.
+
+```sh
+objc3c-build --workspace workspace.json --test-suite tests.json --test-matrix 2
+```
+
+Pass the JSON object to the job's `strategy.matrix` using `fromJSON`. On
+each worker, set `INDEX` and `COUNT` from the matching matrix fields.
+
+```sh
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --test-shard "$INDEX" "$COUNT" --jobs 4 --output-dir "worker-$INDEX"
+```
+
+Keep each worker's `tests.json`, `tests.xml` and `tests/` together. Download
+the artifacts into separate directories on the final worker and run the
+following command against the same checkout.
+
+```sh
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --check-reports worker-1 worker-2
+```
+
+The final worker requires every selected case exactly once and checks the
+product, exit status, raw stream files, SDK seal agreement, optimization,
+suite and workspace inputs. Use the same `--case` selection on all workers.
+Pass the same `--optimization` to execution and verification. The default
+is `O2`. The checker reads logs relative to each downloaded directory.
+
+List data files read at runtime in the suite's optional `fixtures` array,
+as in [log-summary](../../showcase/log-summary/tests.json). Paths are relative
+to the suite file. Fixture bytes contribute to the suite digest. The runner
+checks them before and after execution. Undeclared external inputs are outside
+this check.

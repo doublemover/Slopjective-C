@@ -498,9 +498,28 @@ def source_inputs(root: Path) -> dict:
     return hashes(selected)
 
 
-def read_suite(path: Path, selection: tuple[str, ...], shard=()) -> tuple[dict, str]:
+def suite_document(path: Path):
     data, signature = _read_manifest(path)
-    fields(data, {'schema', 'cases'}, 'test suite')
+    optional = {'fixtures'} if isinstance(data, dict) and 'fixtures' in data else set()
+    fields(data, {'schema', 'cases'} | optional, 'test suite')
+    files = {}
+    if optional:
+        fixtures = data['fixtures']
+        if not isinstance(fixtures, list) or not fixtures:
+            raise ValueError('test fixtures require a nonempty list of relative file names')
+        root = path.resolve(strict=True).parent
+        for name in fixtures:
+            fixture = within(root, name, 'test fixture')
+            if fixture in files or fixture == path.resolve() or fixture.relative_to(root).as_posix() != name:
+                raise ValueError('duplicate or noncanonical test fixture: ' + name)
+            files[fixture] = digest(fixture)
+        inventory = {key.relative_to(root).as_posix(): value for key, value in files.items()}
+        signature = hashlib.sha256(json.dumps([signature, inventory], sort_keys=True).encode()).hexdigest()
+    return data, signature, files
+
+
+def read_suite(path: Path, selection: tuple[str, ...], shard=()) -> tuple[dict, str]:
+    data, signature, _ = suite_document(path)
     cases = data['cases']
     if data['schema'] != 'objc3c.workspace-tests.v1' or not isinstance(cases, dict) or not cases:
         raise ValueError('expected a nonempty objc3c.workspace-tests.v1 suite')
@@ -522,6 +541,10 @@ def read_suite(path: Path, selection: tuple[str, ...], shard=()) -> tuple[dict, 
             arg.encode()
     if len(selection) != len(set(selection)) or set(selection) - cases.keys():
         raise ValueError('unknown or duplicate test selection')
+    return select_cases(cases, selection, shard), signature
+
+
+def select_cases(cases, selection, shard):
     names = sorted(selection or cases)
     if shard:
         index, count = shard
@@ -531,10 +554,82 @@ def read_suite(path: Path, selection: tuple[str, ...], shard=()) -> tuple[dict, 
         names.sort(key=lambda name: cases[name]['product'])
         begin = (index - 1) * len(names) // count
         names = sorted(names[begin:index * len(names) // count])
-    return {name: cases[name] for name in names}, signature
+    return {name: cases[name] for name in names}
 
 
-def run_cases(sdk, root, output, report, cases, signature, jobs):
+def suite_inputs(graph):
+    """Bind a sharded run to the same checkout even when workers live at different paths."""
+    root = graph['workspace'].parent
+    inputs = {path.relative_to(root).as_posix(): digest(path) for path in graph['manifests']}
+    for directory in graph['source_roots']:
+        if directory not in graph['installed']:
+            inputs.update({Path(path).relative_to(root).as_posix(): sha
+                           for path, sha in source_inputs(directory).items()})
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
+def suite_matrix(workspace, suite, count, selection=()):
+    cases, _ = read_suite(suite, selection)
+    graph = load_graph(workspace)
+    products = {key.removeprefix(APP + '.') for key in graph['applications']}
+    unknown = {case['product'] for case in cases.values()} - products
+    if unknown:
+        raise ValueError('unknown test applications: ' + ', '.join(sorted(unknown)))
+    if not 1 <= count <= len(cases):
+        raise ValueError('matrix size must be between one and the number of selected cases')
+    rows = []
+    for index in range(1, count + 1):
+        group = select_cases(cases, (), (index, count))
+        rows.append({'index': index, 'count': count, 'cases': list(group),
+                     'products': sorted({case['product'] for case in group.values()})})
+    return {'include': rows}
+
+
+def check_reports(workspace, suite, directories, optimization, selection=()):
+    """Recheck portable reports against local manifests, source files and exact stream bytes."""
+    cases, signature = read_suite(suite, selection)
+    graph = load_graph(workspace)
+    inputs = suite_inputs(graph)
+    applications = {key.removeprefix(APP + '.') for key in graph['applications']}
+    seen, seals = set(), set()
+    for directory in directories:
+        result, _ = _read_manifest(directory / 'tests.json')
+        if (not isinstance(result, dict) or result.get('schema') != 'objc3c.workspace-test-report.v1'
+                or result.get('suite_sha256') != signature or result.get('inputs_sha256') != inputs
+                or result.get('optimization') != optimization or result.get('status') != 'PASS'
+                or result.get('failed') != 0 or not isinstance(result.get('cases'), dict)
+                or not result['cases']):
+            raise ValueError(f'stale, incomplete or failed test report: {directory}')
+        seal = result.get('sdk_seal')
+        if not isinstance(seal, str) or not re.fullmatch('[0-9a-f]{64}', seal):
+            raise ValueError('invalid SDK seal in test report')
+        seals.add(seal)
+        for name, row in result['cases'].items():
+            if name not in cases or name in seen:
+                raise ValueError('unexpected or duplicate test case: ' + name)
+            seen.add(name)
+            expected = cases[name]
+            if (not isinstance(row, dict) or row.get('product') != expected['product']
+                    or expected['product'] not in applications or type(row.get('exit')) is not int
+                    or row['exit'] != expected['exit'] or row.get('errors') != []
+                    or not isinstance(row.get('executable_sha256'), str)
+                    or not re.fullmatch('[0-9a-f]{64}', row['executable_sha256'])):
+                raise ValueError('test result differs from suite: ' + name)
+            for key in ('stdout', 'stderr'):
+                sha = hashlib.sha256(expected[key].encode()).hexdigest()
+                if (not isinstance(row.get(key), dict) or row[key].get('sha256') != sha
+                        or digest(directory / 'tests' / (name + '.' + key)) != sha):
+                    raise ValueError(f'{name} {key} differs from the expected bytes')
+    if seen != cases.keys():
+        raise ValueError('missing test cases: ' + ', '.join(sorted(cases.keys() - seen)))
+    if len(seals) != 1:
+        raise ValueError('test reports were produced by different SDKs')
+    return {'status': 'PASS', 'suite_sha256': signature, 'inputs_sha256': inputs, 'sdk_seal': seals.pop(),
+            'optimization': optimization, 'cases': sorted(seen), 'reports': len(directories)}
+
+
+def run_cases(sdk, graph, output, report, cases, signature, jobs, inputs, optimization, suite_path):
+    root = graph['workspace'].parent
     env = environment(sdk)
     env.pop('LD_LIBRARY_PATH', None)
     logs = output / 'tests'
@@ -566,6 +661,8 @@ def run_cases(sdk, root, output, report, cases, signature, jobs):
 
     with ThreadPoolExecutor(max_workers=min(jobs, len(cases))) as workers:
         rows = dict(zip(cases, workers.map(run, cases), strict=True))
+    if suite_inputs(graph) != inputs or suite_document(suite_path)[1] != signature:
+        raise ValueError('workspace inputs changed during testing')
     failed = sum(bool(row['errors']) for row in rows.values())
     suite = ET.Element('testsuite', name='objc3c', tests=str(len(rows)), failures=str(failed))
     for name, row in rows.items():
@@ -574,6 +671,7 @@ def run_cases(sdk, root, output, report, cases, signature, jobs):
             ET.SubElement(case, 'failure', message=', '.join(row['errors']))
     ET.ElementTree(suite).write(output / 'tests.xml', encoding='utf-8', xml_declaration=True)
     result = {'schema': 'objc3c.workspace-test-report.v1', 'status': 'FAIL' if failed else 'PASS',
+              'inputs_sha256': inputs, 'optimization': optimization,
               'suite_sha256': signature, 'workspace_plan_sha256': report['workspace_plan_sha256'],
               'sdk_seal': report['sdk_seal'], 'failed': failed, 'cases': rows}
     path = output / 'tests.json'
@@ -610,6 +708,7 @@ def build_graph(sdk: Path, workspace: Path, output: Path, optimization='O2', *, 
     protected = [sdk, *graph['source_roots'], *graph['manifests']]
     if test_suite:
         protected.append(test_suite)
+        protected.extend(suite_document(test_suite)[2])
     for source in protected:
         if output.is_relative_to(source) or source.is_relative_to(output):
             raise ValueError('build output must be separate from the SDK and every source root')
@@ -620,10 +719,11 @@ def build_graph(sdk: Path, workspace: Path, output: Path, optimization='O2', *, 
             return _build(sdk, graph, output, optimization, jobs, execute)
         for name in ('tests.json', 'tests.xml'):
             (output / name).unlink(missing_ok=True)
+        inputs = suite_inputs(graph)
         report = _build(sdk, graph, output, optimization, jobs, False)
-        if digest(test_suite) != signature:
+        if suite_document(test_suite)[1] != signature:
             raise ValueError('test suite changed during compilation')
-        report['tests'] = run_cases(sdk, graph['workspace'].parent, output, report, tests, signature, jobs)
+        report['tests'] = run_cases(sdk, graph, output, report, tests, signature, jobs, inputs, optimization, test_suite)
         for product in report['applications'].values():
             product['executed'] = True
         return report
@@ -1133,6 +1233,9 @@ def add_build_arguments(parser):
     parser.add_argument('--workspace', type=Path, required=True)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--output-dir', type=Path)
+    action.add_argument('--test-matrix', type=int, metavar='COUNT', help='print a GitHub Actions test matrix')
+    action.add_argument('--check-reports', type=Path, nargs='+', metavar='DIR',
+                        help='verify complete, disjoint test results from relocated worker directories')
     action.add_argument('--plan', action='store_true', help='validate and print the locked graph without building')
     parser.add_argument('--optimization', choices=('O0', 'O2'), default='O2')
     parser.add_argument('--jobs', type=int, default=1, help='maximum concurrent compiler or linker workers')
@@ -1146,6 +1249,12 @@ def add_build_arguments(parser):
 
 
 def run_workspace(args):
+    if args.test_matrix is not None or args.check_reports:
+        if not args.test_suite or args.test_shard or args.product or args.build_only or args.explain:
+            raise ValueError('matrix planning and report checks require --test-suite and select their own products')
+        if args.check_reports:
+            return check_reports(args.workspace, args.test_suite, args.check_reports, args.optimization, args.case)
+        return suite_matrix(args.workspace, args.test_suite, args.test_matrix, args.case)
     if (args.case or args.test_shard) and not args.test_suite:
         raise ValueError('--case and --test-shard require --test-suite')
     if args.test_suite and (args.plan or args.build_only or args.product):

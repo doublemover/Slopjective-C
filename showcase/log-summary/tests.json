@@ -1,5 +1,6 @@
 {
   "schema": "objc3c.workspace-tests.v1",
+  "fixtures": ["sample.log", "invalid.log"],
   "cases": {
     "sample": {
       "product": "@application",

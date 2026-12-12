@@ -13,12 +13,12 @@ import tempfile
 
 if __package__:
     from . import binary_packages as packages
-    from .source_graph import build_graph
+    from .source_graph import build_graph, check_reports, suite_matrix
     from .diagnostic_termination import require_diagnostic_exit
     from .sdk_example import dependencies, digest, environment, runtime_link_flags, write_json
 else:
     import binary_packages as packages
-    from build import build_graph
+    from build import build_graph, check_reports, suite_matrix
     from diagnostic_termination import require_diagnostic_exit
     from sdk_example import dependencies, digest, environment, runtime_link_flags, write_json
 
@@ -413,10 +413,13 @@ def qualify_applications(sdk: Path, output: Path) -> dict:
         applications['Right'].update(implementation_sources=['check.m'], unit_imports={'main.m': []})
         implementation = '@unit:@application.Right:check.m'
         data['applications'] = applications
+        data['libraries'] = [{'name': 'fixture.Top', 'package': 'top-v1'}]
         write_json(workspace, data)
         build = root / 'build'
         cold = build_graph(sdk, workspace, build, jobs=2)
-        expected = {'fixture.Leaf', 'fixture.Left', 'fixture.Right', '@application.Left', '@application.Right', implementation}
+        expected = {*LOCKED_DIAMOND, '@application.Left', '@application.Right', implementation}
+        if cold['library_modules'] != {'fixture.Top': LOCKED_DIAMOND}:
+            raise ValueError('mixed workspace library product lost its dependency closure')
         if set(cold['nodes']) != expected or set(cold['applications']) != set(applications):
             raise ValueError('named products did not share exactly one leaf provider')
         for side, product in cold['applications'].items():
@@ -436,9 +439,36 @@ def qualify_applications(sdk: Path, output: Path) -> dict:
                          if not node.get('primary_reused', node['reused']))
         if rebuilt != [implementation] or warm['nodes']['@application.Right']['combined']['reused']:
             raise ValueError('a local application edit invalidated sibling products or providers')
+        published = packages.publish(sdk, build, root / 'published', libraries=True)
+        if published['libraries']['fixture.Top']['modules'] != LOCKED_DIAMOND:
+            raise ValueError('mixed library publication differs from its declared closure')
+        suite = sources / 'tests.json'
+        write_json(suite, {'schema': 'objc3c.workspace-tests.v1', 'cases': {
+            name: {'product': name, 'args': [], 'stdin': '', 'stdout': '', 'stderr': '', 'exit': 0}
+            for name in applications}})
+        workers = []
+        for row in suite_matrix(workspace, suite, 2)['include']:
+            run = build_graph(sdk, workspace, build, jobs=2, test_suite=suite,
+                              test_shard=(row['index'], row['count']))
+            if (list(run['applications']) != row['products'] or 'libraries' in run or
+                    not all(node['reused'] for node in run['nodes'].values())):
+                raise ValueError('sharded tests compiled an unrelated product or lost warm reuse')
+            directory = output / ('worker-' + str(row['index']))
+            directory.mkdir(exist_ok=True)
+            for name in ('tests.json', 'tests.xml'):
+                shutil.copyfile(build / name, directory / name)
+            for case in row['cases']:
+                (directory / 'tests').mkdir(exist_ok=True)
+                for stream in ('stdout', 'stderr'):
+                    path = Path('tests') / (case + '.' + stream)
+                    shutil.copyfile(build / path, directory / path)
+            workers.append(directory)
+        verified = check_reports(workspace, suite, workers, 'O2')
+        write_json(output / 'verified.json', verified)
         for phase, report in [('cold', cold), ('selected', selected), ('edited', warm)]:
             write_json(output / (phase + '.json'), report)
         return {'status': 'PASS', 'recompiled': rebuilt, 'selected_without_execution': 'Right',
+                'library_modules': cold['library_modules'], 'tests': verified,
                 'link_orders': {name: row['modules'] for name, row in warm['applications'].items()}}
 
 

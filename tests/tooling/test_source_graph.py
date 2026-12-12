@@ -877,3 +877,78 @@ def test_library_product_cannot_shadow_application(applications):
     edit(applications, collide)
     with pytest.raises(ValueError, match='ambiguous library and application'):
         workspace_plan(applications, products=('Right',))
+
+
+def test_suite_matrix_and_relocated_report_validation(applications, tmp_path, monkeypatch):
+    from scripts.objc3c_toolchain import source_graph as graph
+    suite = write_suite(tmp_path, Alpha={}, Beta={'product': 'Right'}, Gamma={})
+    matrix = graph.suite_matrix(applications, suite, 2)
+    assert matrix['include'] == [
+        {'index': 1, 'count': 2, 'cases': ['Alpha'], 'products': ['Left']},
+        {'index': 2, 'count': 2, 'cases': ['Beta', 'Gamma'], 'products': ['Left', 'Right']}]
+    for count in (0, 4):
+        with pytest.raises(ValueError, match='matrix size'):
+            graph.suite_matrix(applications, suite, count)
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+
+    def build(sdk, selected, output, optimization, jobs, execute):
+        return {'applications': {key.removeprefix(APP + '.'): {'executable': '/bin/true',
+                'executable_sha256': graph.digest(Path('/bin/true'))} for key in selected['applications']},
+                'workspace_plan_sha256': 'a' * 64, 'sdk_seal': 'b' * 64}
+
+    monkeypatch.setattr(graph, '_build', build)
+    directories = []
+    for row in matrix['include']:
+        output = tmp_path / 'worker'
+        build_graph(sdk, applications, output, test_suite=suite, test_shard=(row['index'], row['count']))
+        directories.append(output.rename(tmp_path / str(row['index'])))
+    verify = graph.check_reports
+    first, second = directories
+    assert verify(applications, suite, directories[::-1], 'O2')['cases'] == ['Alpha', 'Beta', 'Gamma']
+    with pytest.raises(ValueError, match='missing test'):
+        verify(applications, suite, [first], 'O2')
+    with pytest.raises(ValueError, match='duplicate test'):
+        verify(applications, suite, [first, first], 'O2')
+    with pytest.raises(ValueError, match='stale'):
+        verify(applications, suite, directories, 'O0')
+    path = second / 'tests.json'
+    original = path.read_bytes()
+    edit(path, lambda data: data.update(sdk_seal='f' * 64))
+    with pytest.raises(ValueError, match='different SDKs'):
+        verify(applications, suite, directories, 'O2')
+    path.write_bytes(original)
+    edit(path, lambda data: data['cases']['Gamma'].update(exit=1))
+    with pytest.raises(ValueError, match='result differs'):
+        verify(applications, suite, directories, 'O2')
+    path.write_bytes(original)
+    stream = first / 'tests/Alpha.stderr'
+    stream.write_bytes(b'extra')
+    with pytest.raises(ValueError, match='stderr differs'):
+        verify(applications, suite, directories, 'O2')
+    stream.write_bytes(b'')
+    moved = tmp_path / 'copy'
+    shutil.copytree(applications.parent, moved)
+    assert verify(moved / applications.name, suite, directories, 'O2')['reports'] == 2
+    (moved / 'clientLeft/main.m').write_text('int main() { return 1; }')
+    with pytest.raises(ValueError, match='stale'):
+        verify(moved / applications.name, suite, directories, 'O2')
+
+
+def test_test_suite_identity_tracks_fixture_bytes_across_relocation(tmp_path):
+    from scripts.objc3c_toolchain.source_graph import read_suite
+    root = tmp_path / 'original'
+    root.mkdir()
+    suite = write_suite(root, Example={})
+    (root / 'input.txt').write_bytes(b'one')
+    edit(suite, lambda data: data.update(fixtures=['input.txt']))
+    _, pin = read_suite(suite, ())
+    moved = tmp_path / 'moved'
+    shutil.copytree(root, moved)
+    assert read_suite(moved / suite.name, ())[1] == pin
+    (root / 'input.txt').write_bytes(b'two')
+    assert read_suite(suite, ())[1] != pin
+    for invalid in ([], 'input.txt', ['input.txt', 'input.txt'], ['suite.json'], ['../moved/input.txt']):
+        edit(suite, lambda data: data.update(fixtures=invalid))
+        with pytest.raises(ValueError):
+            read_suite(suite, ())
