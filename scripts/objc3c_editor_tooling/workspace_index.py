@@ -203,17 +203,20 @@ def showcase_workspace_entries() -> tuple[list[dict[str, Any]], list[dict[str, A
             for path, digest in graph["manifests"].items()
         })
         application = graph["application"]
-        application_source = application["input"].relative_to(ROOT).as_posix()
         mode_keys = ("language", "standard", "ownership")
-        entry.update(
-            source_path=application_source,
-            definition=package_location(application_source, module_name),
-            source_authority=manifest_path,
-            **{key: application[key] for key in mode_keys},
-        )
+        if application is None:
+            entry.update(source_authority=manifest_path, libraries=graph["libraries"])
+        else:
+            application_source = application["input"].relative_to(ROOT).as_posix()
+            entry.update(
+                source_path=application_source,
+                definition=package_location(application_source, module_name),
+                source_authority=manifest_path,
+                **{key: application[key] for key in mode_keys},
+            )
         providers = {name: f"workspace:{example_id}:{name}" for name in sorted(graph["packages"])}
         selected = set(graph["order"])
-        consumers = [(package_id, application)]
+        consumers = [(package_id, application)] if application is not None else []
         for name, provider_id in providers.items():
             provider = graph["packages"][name]
             location = provider["input"].relative_to(ROOT).as_posix()
@@ -221,17 +224,27 @@ def showcase_workspace_entries() -> tuple[list[dict[str, Any]], list[dict[str, A
             entries.append({
                 "package_id": provider_id,
                 "package_kind": "workspace-provider",
+                **({"binary_sha256": provider["binary_sha256"]} if "binary_sha256" in provider else {}),
                 "module_name": name,
                 "source_path": location,
                 "locked_identity": provider["package"],
                 "manifest_path": provider_manifest,
                 "workspace_manifest": manifest_path,
-                "selected_by_application": name in selected,
+                "selected_by_application": application is not None and name in selected,
+                **({"selected_by_library": name in selected} if application is None else {}),
                 "source_authority": provider_manifest,
                 "definition": package_location(location, name),
                 **{key: provider[key] for key in mode_keys},
             })
             consumers.append((provider_id, provider))
+        for name, identity in graph["libraries"].items():
+            edges.append({
+                "from_package_id": package_id,
+                "to_package_id": providers[name],
+                "edge_kind": "library-product",
+                "locked_identity": identity,
+                "source_authority": manifest_path,
+            })
         for consumer_id, consumer in consumers:
             authority = consumer.get("manifest", graph["workspace"]).relative_to(ROOT).as_posix()
             for edge in consumer["dependencies"]:

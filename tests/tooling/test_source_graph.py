@@ -404,7 +404,6 @@ def test_spi_grants_are_canonical_without_mutating_the_lock():
 @pytest.mark.parametrize('case', ['optional', 'shadow', 'include-next'])
 def test_fresh_header_discovery_detects_changes_outside_source_root(tmp_path, case):
     import os
-    import subprocess
     from scripts.objc3c_toolchain.source_graph import discover_lookup
     compiler = shutil.which('clang')
     if not compiler:
@@ -530,3 +529,43 @@ def test_metaprogramming_locks_keep_source_graph_boundaries(workspace, case):
         config['language'] = 'c++'
     with pytest.raises(ValueError):
         metaprogramming_inputs(config, root)
+
+
+def test_library_plan_selects_exact_products_without_an_application(workspace):
+    data = json.loads(workspace.read_text())
+    del data['application']
+    shutil.rmtree(workspace.parent / 'app')
+    data['libraries'] = [{'name': 'fixture.Right', 'package': 'right-v1'},
+                         {'name': 'fixture.Left', 'package': 'left-v1'}]
+    workspace.write_text(json.dumps(data))
+    plan = workspace_plan(workspace)
+    assert plan['application'] is None
+    assert plan['libraries'] == {'fixture.Left': 'left-v1', 'fixture.Right': 'right-v1'}
+    assert plan['selected'] == ['fixture.Leaf', 'fixture.Left', 'fixture.Right']
+    assert plan['unused'] == ['fixture.Top']
+    assert plan['readiness_stages'] == [['fixture.Leaf'], ['fixture.Left', 'fixture.Right']]
+    data['libraries'].reverse()
+    workspace.write_text(json.dumps(data))
+    assert workspace_plan(workspace)['selected'] == plan['selected']
+
+
+@pytest.mark.parametrize('libraries, diagnostic', [
+    ([], 'nonempty'), (None, 'nonempty'), ({}, 'nonempty'),
+    ([{'name': 'fixture.Top'}], 'expected fields'),
+    ([{'name': 'fixture.Top', 'package': 'stale'}], 'identity lock'),
+    ([{'name': 'Absent', 'package': 'absent'}], 'identity lock'),
+    ([{'name': 'fixture.Left', 'package': 'left-v1'}] * 2, 'duplicate library'),
+])
+def test_library_products_reject_partial_or_invalid_roots(workspace, libraries, diagnostic):
+    data = json.loads(workspace.read_text())
+    del data['application']
+    data['libraries'] = libraries
+    workspace.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match=diagnostic):
+        workspace_plan(workspace)
+
+
+def test_library_and_application_roots_are_mutually_exclusive(workspace):
+    edit(workspace, lambda data: data.update(libraries=[{'name': 'fixture.Top', 'package': 'top-v1'}]))
+    with pytest.raises(ValueError, match='expected fields'):
+        workspace_plan(workspace)

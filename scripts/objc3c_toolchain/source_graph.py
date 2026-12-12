@@ -199,7 +199,8 @@ def load_graph(workspace: Path) -> dict:
     workspace = workspace.resolve(strict=True)
     data, workspace_hash = _read_manifest(workspace)
     optional = {'binary_packages'} if isinstance(data, dict) and 'binary_packages' in data else set()
-    fields(data, {'schema', 'packages', 'application'} | optional, 'workspace')
+    product = 'libraries' if isinstance(data, dict) and 'libraries' in data else 'application'
+    fields(data, {'schema', 'packages', product} | optional, 'workspace')
     if data['schema'] != WORKSPACE or not isinstance(data['packages'], list):
         raise ValueError('unsupported source workspace schema')
     root = workspace.parent
@@ -238,15 +239,29 @@ def load_graph(workspace: Path) -> dict:
         metaprogramming_inputs(config, directory)
         packages[module] = {**config, 'root': directory, 'input': source, 'manifest': path}
         manifests[path] = manifest_hash
-    app = data['application']
-    fields(app, {'root', 'source', 'ownership', 'language', 'standard', 'dependencies'} | ({'metaprogramming'} if isinstance(app, dict) and 'metaprogramming' in app else set()), 'application')
-    app_root = within(root, app['root'], 'application root', directory=True)
-    if any(app_root.is_relative_to(other) or other.is_relative_to(app_root) for other in source_roots):
-        raise ValueError('application and package source roots must be separate')
-    app = {**app, 'root': app_root, 'input': within(app_root, app['source'], 'application source'),
-           'dependencies': locks(app['dependencies'], 'application')}
-    validate_mode(app, app['input'])
-    metaprogramming_inputs(app, app_root)
+    libraries = {}
+    app = None
+    if product == 'libraries':
+        if not isinstance(data['libraries'], list) or not data['libraries']:
+            raise ValueError('libraries requires a nonempty array of module and package locks')
+        for item in data['libraries']:
+            fields(item, {'name', 'package'}, 'library root')
+            name = item['name']
+            if not isinstance(name, str) or name not in packages or packages[name]['package'] != item['package']:
+                raise ValueError(f'library identity lock cannot be resolved: {name!r}')
+            if name in libraries:
+                raise ValueError('duplicate library root: ' + name)
+            libraries[name] = item['package']
+    else:
+        app = data['application']
+        fields(app, {'root', 'source', 'ownership', 'language', 'standard', 'dependencies'} | ({'metaprogramming'} if isinstance(app, dict) and 'metaprogramming' in app else set()), 'application')
+        app_root = within(root, app['root'], 'application root', directory=True)
+        if any(app_root.is_relative_to(other) or other.is_relative_to(app_root) for other in source_roots):
+            raise ValueError('application and package source roots must be separate')
+        app = {**app, 'root': app_root, 'input': within(app_root, app['source'], 'application source'),
+               'dependencies': locks(app['dependencies'], 'application')}
+        validate_mode(app, app['input'])
+        metaprogramming_inputs(app, app_root)
     ordered, active, visited = [], {}, set()
 
     def visit_edges(owner, config):
@@ -276,13 +291,17 @@ def load_graph(workspace: Path) -> dict:
             visited.add(name)
             ordered.append(name)
 
-    # Validate even unused declarations; build only the application's closure.
+    # Validate even unused declarations and build only the requested closure.
     for name in sorted(packages):
         visit(name)
     ordered.clear()
     visited.clear()
-    visit_edges(APP, app)
-    return {'workspace': workspace, 'packages': packages, 'application': app,
+    if app is not None:
+        visit_edges(APP, app)
+    else:
+        for name in sorted(libraries):
+            visit(name)
+    return {'workspace': workspace, 'libraries': libraries, 'packages': packages, 'application': app,
             'order': ordered, 'manifests': manifests, 'installed': installed}
 
 
@@ -308,8 +327,9 @@ def build_graph(sdk: Path, workspace: Path, output: Path, optimization='O2', *, 
         raise ValueError('optimization must be O0 or O2')
     # Build directories may live in the workspace, but never inside (or above)
     # a source root. Protect unused packages as well as the selected closure.
-    protected = [sdk, graph['application']['root'], *graph['installed'],
-                 *[config['root'] for config in graph['packages'].values()]]
+    protected = [sdk, *graph['installed'], *[config['root'] for config in graph['packages'].values()]]
+    if graph['application'] is not None:
+        protected.append(graph['application']['root'])
     for source in protected:
         if output.is_relative_to(source) or source.is_relative_to(output):
             raise ValueError('build output must be separate from the SDK and every source root')
@@ -331,7 +351,10 @@ def workspace_plan(workspace: Path) -> dict:
 def _workspace_plan(graph: dict) -> dict:
     configs, order = graph['packages'], graph['order']
     selected = {name: configs[name] for name in order}
-    schedule = TopologicalSorter(dependency_graph({**selected, APP: graph['application']}))
+    scheduled = dict(selected)
+    if graph['application'] is not None:
+        scheduled[APP] = graph['application']
+    schedule = TopologicalSorter(dependency_graph(scheduled))
     schedule.prepare()
     stages = []
     while schedule.is_active():
@@ -357,9 +380,11 @@ def _workspace_plan(graph: dict) -> dict:
     root = workspace.parent
     mode = ('language', 'standard', 'ownership')
     keys = (*mode, 'dependencies')
-    app = {key: graph['application'][key] for key in keys}
-    app['source'] = graph['application']['input'].relative_to(root).as_posix()
-    app['visible_imports'] = visible_imports(app['dependencies'])
+    app = None
+    if graph['application'] is not None:
+        app = {key: graph['application'][key] for key in keys}
+        app['source'] = graph['application']['input'].relative_to(root).as_posix()
+        app['visible_imports'] = visible_imports(app['dependencies'])
     packages = {}
     for name, config in sorted(configs.items()):
         packages[name] = {key: config[key] for key in (*keys, 'package', 'provider_ownership', 'exports')}
@@ -379,6 +404,8 @@ def _workspace_plan(graph: dict) -> dict:
             'readiness_stages': stages,
             'manifests': {path.relative_to(root).as_posix(): signature
                           for path, signature in sorted(graph['manifests'].items())}}
+    if app is None:
+        plan['libraries'] = graph['libraries']
     return {**plan, 'plan_sha256': hashlib.sha256(
         json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest()}
 
@@ -421,7 +448,8 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int) -
     previous = prior.get('nodes', {}) if prior.get('schema') == REPORT else {}
     packages, app = graph['packages'], graph['application']
     configs = {name: packages[name] for name in graph['order']}
-    configs[APP] = app
+    if app is not None:
+        configs[APP] = app
     for name, config in configs.items():
         if 'binary_sha256' in config:
             if config['sdk_seal'] != seal or config['target'] != target:
@@ -435,8 +463,9 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int) -
     paths = {name: directories[name] / (name + '.objc3i') for name in directories}
     for directory in directories.values():
         directory.mkdir(parents=True, exist_ok=True)
-    directories[APP] = output / 'application'
-    directories[APP].mkdir(exist_ok=True)
+    if app is not None:
+        directories[APP] = output / 'application'
+        directories[APP].mkdir(exist_ok=True)
 
     def compile_node(name, config, imported_identities):
         if 'binary_sha256' in config:
@@ -555,16 +584,18 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int) -
     built = _build_nodes(configs, compile_node, jobs)
     nodes = {name: row[0] for name, row in built.items()}
     identities = {name: built[name][1] for name in graph['order']}
-    executable = output / 'application.bin'
-    # System CRT/library selection is refreshed on every invocation.
-    subprocess.run([str(sdk / 'bin/clang++'), '--no-default-config', '--target=' + target,
-                    '-fuse-ld=lld', *[str(directories[name] / 'module.o') for name in graph['order']],
-                    str(directories[APP] / 'module.o'), '-L' + str(sdk / 'lib'), *runtime_link_flags(sdk),
-                    '-Wl,-rpath,' + str(sdk / 'lib'), '-o', str(executable)],
-                   env=env, check=True)
-    run_env = dict(env)
-    run_env.pop('LD_LIBRARY_PATH', None)
-    subprocess.run([str(executable)], env=run_env, check=True, timeout=30)
+    executable = None
+    if app is not None:
+        executable = output / 'application.bin'
+        # System CRT/library selection is refreshed on every invocation.
+        subprocess.run([str(sdk / 'bin/clang++'), '--no-default-config', '--target=' + target,
+                        '-fuse-ld=lld', *[str(directories[name] / 'module.o') for name in graph['order']],
+                        str(directories[APP] / 'module.o'), '-L' + str(sdk / 'lib'), *runtime_link_flags(sdk),
+                        '-Wl,-rpath,' + str(sdk / 'lib'), '-o', str(executable)],
+                       env=env, check=True)
+        run_env = dict(env)
+        run_env.pop('LD_LIBRARY_PATH', None)
+        subprocess.run([str(executable)], env=run_env, check=True, timeout=30)
     if hashes(graph['manifests']) != {str(path): sha for path, sha in graph['manifests'].items()}:
         raise ValueError('workspace/package manifests changed during compilation')
     for name, config in configs.items():
@@ -587,7 +618,8 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int) -
     # accompany content hashes of each installed object/interface/sidecar.
     inventory = {'schema': 'objc3c.package-installation.v4', 'sdk_seal': seal,
                  'target': target, 'optimization': optimization,
-                 'application_mode': {key: app[key] for key in ('language', 'standard', 'ownership')}, 'packages': [
+                 'application_mode': {key: app[key] for key in ('language', 'standard', 'ownership')} if app else None,
+                 'packages': [
                      {'module': identities[name], 'language': packages[name]['language'],
                       'standard': packages[name]['standard'], 'ownership': packages[name]['ownership'],
                       'provider_ownership': packages[name]['provider_ownership'], 'exports': packages[name]['exports'],
@@ -602,8 +634,11 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int) -
               'workspace_plan_sha256': _workspace_plan(graph)['plan_sha256'],
               'workspace_manifests': {str(path): sha for path, sha in graph['manifests'].items()},
               'nodes': nodes, 'order': graph['order'], 'modules': identities,
-              'executable': str(executable), 'executable_sha256': digest(executable),
+              'executable': str(executable) if executable else None,
+              'executable_sha256': digest(executable) if executable else None,
               'installation': inventory, 'jobs': jobs, 'elapsed_seconds': round(time.monotonic() - started, 6)}
+    if app is None:
+        report['libraries'] = graph['libraries']
     write_json(report_path, report)
     return report
 

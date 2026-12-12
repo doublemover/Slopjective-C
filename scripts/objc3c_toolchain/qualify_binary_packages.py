@@ -306,6 +306,14 @@ def qualify_mixed_workspace(sdk: Path, root: Path, providers: list) -> dict:
             not all(node['reused'] for node in warm['nodes'].values()) or
             cold['executable_sha256'] != warm['executable_sha256']):
         raise ValueError('mixed package build did not reuse its verified providers and local compilation')
+    library = {key: value for key, value in config.items() if key != 'application'}
+    library['libraries'] = [{'name': 'fixture.Top', 'package': 'top-v1'}]
+    packages.write_json(workspace, library)
+    shutil.rmtree(output)
+    libraries = build_graph(sdk, workspace, output, 'O2')
+    if (libraries['executable'] is not None or (output / 'application.bin').exists() or
+            '@application' in libraries['nodes'] or libraries['modules'] != cold['modules']):
+        raise ValueError('library-only build ran an application or changed the module interfaces')
     selected = {}
     for side, (_, expected) in zip(('Left', 'Right'), providers, strict=True):
         name = 'fixture.' + side
@@ -326,7 +334,7 @@ def qualify_mixed_workspace(sdk: Path, root: Path, providers: list) -> dict:
         raise ValueError('republished mixed closure lost an installed dependency')
     return {'status': 'PASS', 'binary_modules': imported, 'warm_reuse': sorted(warm['nodes']),
             'content_sha256': published['content_sha256'], 'republished_modules': final['modules'],
-            'selected_publications': selected}
+            'selected_publications': selected, 'libraries': libraries['libraries']}
 
 
 def qualify_composition(sdk: Path, output: Path) -> dict:

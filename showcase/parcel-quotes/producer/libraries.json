@@ -1,0 +1,7 @@
+{
+  "schema": "objc3c.source-workspace.v4",
+  "packages": ["library/package.json"],
+  "libraries": [
+    { "name": "Parcel.Quotes", "package": "parcel-quotes-v1" }
+  ]
+}

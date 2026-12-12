@@ -145,3 +145,21 @@ leaf do not export siblings. Class static members and friend functions belong
 to their class root. Native import regenerates and compares these root identities
 against the parsed source, and semantic fingerprints bind them. Schema 2.1
 interfaces require regeneration for this cutover.
+
+## Publish selected libraries
+
+In the development CLI after Preview 3, repeat `--module NAME PACKAGE` on
+`publish` to select exact roots from a completed build. The publisher verifies
+the entire installation inventory first. It includes every provider needed
+to link those roots, including private dependencies, without changing import
+visibility. Duplicate or unknown locks fail before publication. Selection order
+does not affect the digest.
+
+```sh
+objc3c-package publish --build-dir ./package-build --store ./published \
+  --module fixture.Left left-v1 --module fixture.Right right-v1
+```
+
+The [library workspace guide](linux_source_packages.md#build-libraries-without-an-application)
+shows how to build only the requested libraries, combine local modules with
+installed providers and republish the result.

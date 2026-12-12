@@ -2,8 +2,8 @@
 
 The installed `objc3c-build` command builds an explicit local package graph with
 the qualified native compiler. It resolves exact package identities, builds each
-module once in dependency order, imports locked semantic interfaces, links the
-application and runs it. No dependency is fetched or selected by version range.
+module once in dependency order, imports locked semantic interfaces and produces
+libraries or a linked application. Application builds also run the result. No dependency is fetched or selected by version range.
 
 ```sh
 cp -R "$OBJC3C_SDK_ROOT/share/objc3c/examples/packages" ./packages
@@ -32,7 +32,8 @@ artifact set before testing reuse and invalidation.
 ## Workspace and package contracts
 
 A workspace uses `schema: "objc3c.source-workspace.v4"`, a `packages` array of
-relative package-manifest paths, and an `application` object. The application
+relative package-manifest paths, and either an `application` object or a
+`libraries` array. The application
 specifies a relative `root`, relative `source`, explicit `language`, `standard`,
 `ownership`, and `dependencies`.
 
@@ -51,8 +52,8 @@ A plain C++ provider can specify `"provider_language": "c++"` and
 `"provider_ownership": "none"` to export a checked C ABI to Objective-C++.
 Its dependency-free provider source uses the same C++ standard as the application.
 Unknown fields, duplicate modules/edges, unresolved locks and cycles are errors.
-Unused declarations are validated, but only the application's dependency closure
-is built.
+The planner validates unused declarations and builds the dependencies reachable
+from the requested application or library roots.
 
 Use `objc3c-build --workspace ./packages/workspace.json --plan` or
 `npm run objc3c -- build-packages --workspace ./packages/workspace.json --plan`
@@ -186,3 +187,65 @@ Every package requires an `exports` array. Select native root declaration names
 or use `["*"]` for the complete supported surface. See the
 [public module surface contract](linux_public_module_surfaces.md) for private
 type checks and incremental invalidation rules.
+
+
+## Build libraries without an application
+
+The development builder after Preview 3 accepts a nonempty `libraries` array
+of exact module and package identities. Choose either libraries or an application
+in one workspace. For example, save this manifest beside the installed package
+example's `workspace.json`.
+
+```json
+{
+  "schema": "objc3c.source-workspace.v4",
+  "packages": ["leaf/package.json", "left/package.json", "right/package.json"],
+  "libraries": [
+    {"name": "fixture.Left", "package": "left-v1"},
+    {"name": "fixture.Right", "package": "right-v1"}
+  ]
+}
+```
+
+```sh
+objc3c-build --workspace ./packages/libraries.json --plan
+objc3c-build --workspace ./packages/libraries.json --output-dir ./libraries --jobs 2
+objc3c-package publish --build-dir ./libraries --store ./published \
+  --module fixture.Left left-v1
+```
+
+The scheduler builds Leaf once, then Left and Right can compile concurrently.
+There is no application compile, link or execution step. The report lists the
+library identities and records null executable fields. The last command publishes
+Left and Leaf. Omit `--module` to publish all three modules.
+
+## Import installed packages into local libraries
+
+A workspace can also declare a `binary_packages` array. Install or restore
+packages under the workspace, separate from every source root and build output.
+Each directory is relative to the workspace manifest. Use the full content digest
+from the publisher for both occurrences of `CONTENT_SHA256` below.
+
+```json
+{
+  "schema": "objc3c.source-workspace.v4",
+  "packages": ["right/package.json", "top/package.json"],
+  "binary_packages": [
+    {"directory": "installed/CONTENT_SHA256", "content_sha256": "CONTENT_SHA256"}
+  ],
+  "libraries": [{"name": "fixture.Top", "package": "top-v1"}]
+}
+```
+
+With the Left publication above, Top imports installed Left and local Right.
+Both branches share installed Leaf. Keep the usual dependency declarations,
+visibility and package identities in the local manifests. The selected providers
+must match the SDK seal, target and optimization. Identical modules shared by
+installed packages are staged once. A local module with the same name as an
+installed one is an error.
+
+The plan records interface paths and content digests for installed providers.
+The build verifies each supplied package, stages the selected objects and
+interfaces, and checks them again before publication. Warm builds reuse unchanged
+copies. Publishing Top includes its entire selected dependency graph, so the next
+consumer can use the resulting package without either producer workspace.

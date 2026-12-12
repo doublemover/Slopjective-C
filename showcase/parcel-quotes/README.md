@@ -59,3 +59,19 @@ Inspect `registry-replay/dependencies.lock.json` and
 `registry-replay/build/consumer-report.json` under the output directory.
 The example's URL expires with the server. Keep the relocated cache for
 offline use. For a shared project, [pin a persistent snapshot](../../docs/roadmap/linux_hosted_package_registry.md#lock-and-build-an-application).
+
+## Build just the library
+
+With the SDK activated, run the development commands from the repository root.
+The [library manifest](producer/libraries.json) selects `Parcel.Quotes` directly.
+This path compiles the provider and publishes its artifacts without building
+or running the smoke application.
+
+```sh
+python3 -B -m scripts.objc3c_toolchain build-packages \
+  --workspace showcase/parcel-quotes/producer/libraries.json \
+  --output-dir out/quote-library
+python3 -B -m scripts.objc3c_toolchain packages publish \
+  --build-dir out/quote-library --store out/quote-store \
+  --module Parcel.Quotes parcel-quotes-v1
+```

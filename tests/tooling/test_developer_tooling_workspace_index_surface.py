@@ -376,3 +376,30 @@ def test_debug_payload_publishes_object_model_source_identity_from_manifest() ->
         row["native_line_table_emitted"]
         for row in source_identity["native_line_table_rows"]
     } == {True}
+
+
+def test_library_workspace_exposes_products_without_synthetic_application(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    shutil.copytree(ROOT / "tests/clang_foundation/source_graph", workspace)
+    manifest = workspace / "workspace.json"
+    data = load_json(manifest)
+    del data["application"]
+    data["libraries"] = [{"name": "fixture.Left", "package": "left-v1"}]
+    manifest.write_text(json.dumps(data))
+    portfolio = tmp_path / "portfolio.json"
+    portfolio.write_text(json.dumps({"examples": [{
+        "id": "library", "source": "workspace/left/module.m",
+        "workspace_manifest": "workspace/workspace.json",
+    }]}))
+    monkeypatch.setattr(editor_index, "ROOT", tmp_path)
+    monkeypatch.setattr(editor_index, "SHOWCASE_PORTFOLIO", portfolio)
+    packages, edges, guardrails = editor_index.showcase_workspace_entries()
+    assert guardrails["ok"]
+    assert [row["module_name"] for row in packages if row.get("selected_by_library")] == [
+        "fixture.Leaf", "fixture.Left"
+    ]
+    assert not any(row.get("selected_by_application") for row in packages)
+    products = [edge for edge in edges if edge["from_package_id"] == "showcase:library"]
+    assert len(products) == 1
+    assert products[0]["edge_kind"] == "library-product"
+    assert products[0]["to_package_id"] == "workspace:library:fixture.Left"
