@@ -1,0 +1,26 @@
+{
+  "schema": "objc3c.source-workspace.v4",
+  "packages": ["producer/library/package.json"],
+  "applications": {
+    "Quotes": {
+      "source": "main.mm",
+      "language": "objective-c++",
+      "standard": "c++20",
+      "ownership": "arc",
+      "dependencies": [
+        { "name": "Parcel.Quotes", "package": "parcel-quotes-v1", "visibility": "private" }
+      ],
+      "root": "consumer"
+    },
+    "Smoke": {
+      "root": "producer/smoke",
+      "source": "main.mm",
+      "language": "objective-c++",
+      "standard": "c++20",
+      "ownership": "arc",
+      "dependencies": [
+        { "name": "Parcel.Quotes", "package": "parcel-quotes-v1", "visibility": "private" }
+      ]
+    }
+  }
+}

@@ -856,10 +856,14 @@ def test_registry_lock_online_restore_offline_build_and_recheck(bundle, locked_c
     monkeypatch.setattr(packages.subprocess, 'run', run)
     output = tmp_path / 'build'
     result = registry.build(sdk, lock, relocated, application, output, offline=True)
+    assert result['executed'] and (output / 'execution.log').exists()
     assert result['registry']['lock_sha256'] == packages.digest(lock)
     assert result['registry']['packages'][0]['cache_hit']
     assert result['module_package_content_sha256'] == dict(pins)
     assert json.loads((output / 'consumer-report.json').read_text()) == result
+    linked = registry.build(sdk, lock, relocated, application, output, offline=True, execute=False)
+    assert not linked['executed'] and not (output / 'execution.log').exists()
+    assert linked['executable_sha256'] == result['executable_sha256']
     with pytest.raises(ValueError, match='disjoint'):
         registry.build(sdk, lock, relocated, application, relocated / 'output', offline=True)
     value['contract']['ownership'] = 'mrc'

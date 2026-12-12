@@ -163,3 +163,11 @@ objc3c-package publish --build-dir ./package-build --store ./published \
 The [library workspace guide](linux_source_packages.md#build-libraries-without-an-application)
 shows how to build only the requested libraries, combine local modules with
 installed providers and republish the result.
+
+## Link without running
+
+The development CLI accepts `--build-only` on both `objc3c-package consume`
+and `objc3c-package build`. It compiles and links the client, verifies the
+inputs and records the executable digest with `executed` set to false.
+The output directory contains `application.bin`. The builder clears the
+previous execution log so a link-only build cannot appear to have run.

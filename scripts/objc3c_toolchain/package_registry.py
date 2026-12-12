@@ -328,7 +328,7 @@ def restore(sdk: Path, lock_file: Path, store: Path, *, offline: bool = False,
 
 
 def build(sdk: Path, lock_file: Path, store: Path, application: Path, output: Path,
-          *, offline: bool = False) -> dict:
+          *, offline: bool = False, execute: bool = True) -> dict:
     application = application.resolve(strict=True)
     store, output = store.resolve(), output.resolve()
     packages.disjoint(store, application.parent)
@@ -337,5 +337,5 @@ def build(sdk: Path, lock_file: Path, store: Path, application: Path, output: Pa
     with packages.consumer_output(output) as report_path:
         resolution = restore(sdk, lock_file, store, offline=offline, application=application)
         primary, *additional = [(Path(row['package']), row['content_sha256']) for row in resolution['packages']]
-        return packages.consume(sdk, *primary, application, output, additional=tuple(additional),
+        return packages.consume(sdk, *primary, application, output, additional=tuple(additional), execute=execute,
                                 registry_lock=packages.RegistryBuild(lock_file, resolution, report_path))

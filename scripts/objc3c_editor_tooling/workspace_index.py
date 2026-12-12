@@ -204,8 +204,10 @@ def showcase_workspace_entries() -> tuple[list[dict[str, Any]], list[dict[str, A
         })
         application = graph["application"]
         mode_keys = ("language", "standard", "ownership")
-        if application is None:
+        if graph["libraries"]:
             entry.update(source_authority=manifest_path, libraries=graph["libraries"])
+        elif application is None:
+            entry.update(source_authority=manifest_path, applications=sorted(graph["applications"]))
         else:
             application_source = application["input"].relative_to(ROOT).as_posix()
             entry.update(
@@ -217,6 +219,28 @@ def showcase_workspace_entries() -> tuple[list[dict[str, Any]], list[dict[str, A
         providers = {name: f"workspace:{example_id}:{name}" for name in sorted(graph["packages"])}
         selected = set(graph["order"])
         consumers = [(package_id, application)] if application is not None else []
+        if application is None:
+            for key, config in graph["applications"].items():
+                name = key.removeprefix("@application.")
+                product_id = f"application:{example_id}:{name}"
+                location = config["input"].relative_to(ROOT).as_posix()
+                entries.append({
+                    "package_id": product_id,
+                    "package_kind": "workspace-application",
+                    "module_name": name,
+                    "source_path": location,
+                    "source_authority": manifest_path,
+                    "workspace_manifest": manifest_path,
+                    "definition": package_location(location, name),
+                    **{field: config[field] for field in mode_keys},
+                })
+                edges.append({
+                    "from_package_id": package_id,
+                    "to_package_id": product_id,
+                    "edge_kind": "application-product",
+                    "source_authority": manifest_path,
+                })
+                consumers.append((product_id, config))
         for name, provider_id in providers.items():
             provider = graph["packages"][name]
             location = provider["input"].relative_to(ROOT).as_posix()
@@ -230,8 +254,8 @@ def showcase_workspace_entries() -> tuple[list[dict[str, Any]], list[dict[str, A
                 "locked_identity": provider["package"],
                 "manifest_path": provider_manifest,
                 "workspace_manifest": manifest_path,
-                "selected_by_application": application is not None and name in selected,
-                **({"selected_by_library": name in selected} if application is None else {}),
+                "selected_by_application": bool(graph["applications"]) and name in selected,
+                **({"selected_by_library": name in selected} if graph["libraries"] else {}),
                 "source_authority": provider_manifest,
                 "definition": package_location(location, name),
                 **{key: provider[key] for key in mode_keys},

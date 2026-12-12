@@ -569,3 +569,119 @@ def test_library_and_application_roots_are_mutually_exclusive(workspace):
     edit(workspace, lambda data: data.update(libraries=[{'name': 'fixture.Top', 'package': 'top-v1'}]))
     with pytest.raises(ValueError, match='expected fields'):
         workspace_plan(workspace)
+
+
+@pytest.fixture
+def applications(workspace):
+    data = json.loads(workspace.read_text())
+    app = data.pop('application')
+    data['applications'] = {}
+    for name in ('Right', 'Left'):
+        shutil.copytree(workspace.parent / 'app', workspace.parent / ('client' + name))
+        data['applications'][name] = {
+            **app, 'root': 'client' + name,
+            'dependencies': [{'name': 'fixture.' + name, 'package': name.lower() + '-v1', 'visibility': 'private'}]}
+    workspace.write_text(json.dumps(data))
+    return workspace
+
+
+def test_named_product_plan_separates_links_and_imports(applications):
+    plan = workspace_plan(applications)
+    assert plan['selected'] == ['fixture.Leaf', 'fixture.Left', 'fixture.Right']
+    assert plan['unused'] == ['fixture.Top']
+    assert plan['readiness_stages'] == [['fixture.Leaf'], ['fixture.Left', 'fixture.Right'],
+                                        ['@application.Left', '@application.Right']]
+    assert plan['applications']['Right']['visible_imports'] == ['fixture.Right']
+    assert plan['applications']['Left']['visible_imports'] == ['fixture.Leaf', 'fixture.Left']
+    assert plan['applications']['Right']['link_order'] == ['fixture.Leaf', 'fixture.Right']
+    assert plan == workspace_plan(applications, products=('Right', 'Left'))
+    subset = workspace_plan(applications, products=('Left',))
+    assert list(subset['applications']) == ['Left']
+    assert subset['selected'] == ['fixture.Leaf', 'fixture.Left']
+    assert subset['plan_sha256'] != plan['plan_sha256']
+
+
+@pytest.mark.parametrize('names', [('Left', 'Left'), ('Absent',), ('fixture.Leaf',), ('../app',)])
+def test_product_selection_requires_declared_unique_roots(applications, names):
+    with pytest.raises(ValueError, match='unknown or duplicate product'):
+        workspace_plan(applications, products=names)
+
+
+@pytest.mark.parametrize('name', ['', '.', '..', 'foo/bar', '@application', 'Example..Tool', 'Example.'])
+def test_named_products_require_valid_identifiers(applications, name):
+    edit(applications, lambda data: data['applications'].update({name: data['applications'].pop('Right')}))
+    with pytest.raises(ValueError, match='invalid application product'):
+        load_graph(applications)
+
+
+def test_duplicate_named_products_are_diagnosed_before_json_overwrite(applications):
+    applications.write_text(applications.read_text().replace('"applications": {', '"applications": {"Right": {},'))
+    with pytest.raises(ValueError, match='duplicate manifest key: Right'):
+        workspace_plan(applications)
+
+
+def test_unselected_products_are_validated_and_protected(applications, tmp_path):
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    with pytest.raises(ValueError, match='separate'):
+        build_graph(sdk, applications, applications.parent / 'clientRight/out', products=('Left',))
+    edit(applications, lambda data: data['applications']['Right']['dependencies'][0].update(package='wrong'))
+    with pytest.raises(ValueError, match='@application.Right -> fixture.Right'):
+        workspace_plan(applications, products=('Left',))
+
+
+def test_library_selection_keeps_only_its_transitive_closure(workspace):
+    data = json.loads(workspace.read_text())
+    del data['application']
+    data['libraries'] = [{'name': 'fixture.Left', 'package': 'left-v1'},
+                         {'name': 'fixture.Right', 'package': 'right-v1'}]
+    workspace.write_text(json.dumps(data))
+    plan = workspace_plan(workspace, products=('fixture.Right',))
+    assert plan['libraries'] == {'fixture.Right': 'right-v1'}
+    assert plan['selected'] == ['fixture.Leaf', 'fixture.Right']
+
+
+def test_sibling_link_failure_preserves_previous_executables_and_never_runs(tmp_path, monkeypatch):
+    from scripts.objc3c_toolchain import source_graph
+    keys = ('@application.First', '@application.Second')
+    directories = {name: tmp_path / name for name in (*keys, 'Shared')}
+    for directory in directories.values():
+        directory.mkdir()
+        (directory / 'application.bin').write_bytes(b'prior build')
+    barrier = Barrier(2)
+
+    def link(command, **kwargs):
+        assert '-fuse-ld=lld' in command
+        candidate = Path(command[-1])
+        assert str(directories['Shared'] / 'module.o') in command
+        assert str(directories[candidate.name] / 'module.o') in command
+        barrier.wait(timeout=10)
+        candidate.write_bytes(b'new')
+        return subprocess.CompletedProcess(command, int(candidate.name == keys[1]))
+
+    monkeypatch.setattr(source_graph.subprocess, 'run', link)
+    with pytest.raises(subprocess.CalledProcessError):
+        source_graph.link_applications(tmp_path, tmp_path, directories, {key: ['Shared'] for key in keys},
+                                       'example-target', {}, 2, True)
+    assert not list(tmp_path.glob('.link-*'))
+    for key in keys:
+        assert (directories[key] / 'application.bin').read_bytes() == b'prior build'
+        assert not (directories[key] / 'execution.log').exists()
+
+
+def test_sibling_selection_does_not_change_search_path_order(applications):
+    from scripts.objc3c_toolchain.source_graph import import_order
+    data = json.loads(applications.read_text())
+    apps = data['applications']
+    del apps['Left']
+    apps['Whole'] = {**apps['Right'], 'root': 'app', 'dependencies': [
+        {'name': 'fixture.Top', 'package': 'top-v1', 'visibility': 'private'}]}
+    applications.write_text(json.dumps(data))
+    full = load_graph(applications)
+    selected = load_graph(applications, products=('Whole',))
+    assert full['order'] != selected['order']
+    for graph in (full, selected):
+        imports = graph['applications']['@application.Whole']['dependencies']
+        assert import_order(graph['packages'], imports) == graph['link_orders']['@application.Whole']
+        assert import_order(graph['packages'], graph['packages']['fixture.Top']['dependencies']) == [
+            'fixture.Leaf', 'fixture.Left', 'fixture.Right']

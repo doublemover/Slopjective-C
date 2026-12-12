@@ -32,9 +32,9 @@ artifact set before testing reuse and invalidation.
 ## Workspace and package contracts
 
 A workspace uses `schema: "objc3c.source-workspace.v4"`, a `packages` array of
-relative package-manifest paths, and either an `application` object or a
-`libraries` array. The application
-specifies a relative `root`, relative `source`, explicit `language`, `standard`,
+relative package-manifest paths, and one product declaration. Use `application`
+for one executable, `applications` for named executables or `libraries` for
+library roots. Each application specifies a relative `root`, relative `source`, explicit `language`, `standard`,
 `ownership`, and `dependencies`.
 
 Each package manifest uses `schema: "objc3c.source-package.v4"`, a canonical
@@ -106,6 +106,46 @@ flowchart TD
   Left -->|public| Leaf[fixture.Leaf]
   Right -->|private| Leaf
 ```
+
+## Build several applications together
+
+The development builder after Preview 3 can share modules across executables.
+The [Parcel Quotes workspace](../../showcase/parcel-quotes/workspace.json)
+builds a sample client and a smoke test against one Objective-C++ library.
+From the repository root with the SDK activated, run the following commands.
+
+```sh
+python3 -B -m scripts.objc3c_toolchain build-packages \
+  --workspace showcase/parcel-quotes/workspace.json --plan
+python3 -B -m scripts.objc3c_toolchain build-packages \
+  --workspace showcase/parcel-quotes/workspace.json --output-dir out/quotes --jobs 2
+cat out/quotes/applications/Quotes/execution.log
+```
+
+Each key in `applications` is an ASCII identifier or a sequence of identifiers
+separated by dots. Its value has the same fields as a single application.
+Give each application its own source root. Refer to a named consumer as
+`@application.Quotes` in a workspace registry lock.
+
+Use `--product Smoke` to build just the smoke test. Repeat `--product` to select
+several executables or several declared library roots. The planner validates
+unselected manifests too. The selected products share one compilation of each
+provider. Each executable has its own dependency order and links only its
+transitive providers, including private dependencies needed at link time.
+Inspect `applications` in the plan for visible imports and link order.
+
+The builder runs up to `--jobs` compiler processes, then up to that many
+linkers. All links must succeed before any executable is replaced or run.
+Applications run in name order. Each gets its own `application.bin`,
+`link.log` and `execution.log` under `applications/NAME/`. A failed execution
+stops the build. Pass `--build-only` to skip execution, for example when the
+application needs interactive input. The build report records `executed`
+and the executable digest for each selected application.
+
+When you switch products, the last successful report retains inactive
+compilation records. The builder rechecks those records when you select
+the product again. Inactive modules do not enter the current installation
+inventory or the published package.
 
 ## Reuse and retained records
 

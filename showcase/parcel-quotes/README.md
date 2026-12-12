@@ -75,3 +75,23 @@ python3 -B -m scripts.objc3c_toolchain packages publish \
   --build-dir out/quote-library --store out/quote-store \
   --module Parcel.Quotes parcel-quotes-v1
 ```
+
+## Build both applications in one workspace
+
+The [shared workspace](workspace.json) builds the quote printer and provider
+smoke test with one compilation of `Parcel.Quotes`. From the checkout with the
+SDK active, run both products, then rebuild just the printer without running it.
+
+```sh
+python3 -B -m scripts.objc3c_toolchain build-packages \
+  --workspace showcase/parcel-quotes/workspace.json --jobs 2 --output-dir out/quotes
+cat out/quotes/applications/Quotes/execution.log
+python3 -B -m scripts.objc3c_toolchain build-packages \
+  --workspace showcase/parcel-quotes/workspace.json --output-dir out/quotes \
+  --product Quotes --build-only
+./out/quotes/applications/Quotes/application.bin
+```
+
+`Smoke` checks the price and delivery time for a 500 g shipment. `Quotes` prints
+the four results shown above. The [workspace guide](../../docs/roadmap/linux_source_packages.md#build-several-applications-together)
+explains product selection, output paths and incremental reuse.

@@ -538,12 +538,13 @@ def consumer_output(output: Path):
     with lock(output, '.consumer.lock'):
         report_path = output / 'consumer-report.json'
         report_path.unlink(missing_ok=True)
+        (output / 'execution.log').unlink(missing_ok=True)
         yield report_path
 
 
 def consume(sdk: Path, package: Path, expected: str, application: Path, output: Path,
             *, additional: tuple[tuple[Path, str], ...] = (),
-            registry_lock: RegistryBuild | None = None) -> dict:
+            registry_lock: RegistryBuild | None = None, execute: bool = True) -> dict:
     sdk, application, output = sdk.resolve(strict=True), application.resolve(strict=True), output.resolve()
     verified = [(path.resolve(strict=True), signature, verify_package(path, signature))
                 for path, signature in ((package, expected), *additional)]
@@ -603,10 +604,15 @@ def consume(sdk: Path, package: Path, expected: str, application: Path, output: 
                 subprocess.run(argv, cwd=output, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True)
             if index == 0:
                 tracked = hashes(dependencies(depfile, output))
-        run_env = dict(env)
-        run_env.pop('LD_LIBRARY_PATH', None)
-        with (output / 'execution.log').open('w') as stream:
-            subprocess.run([str(executable)], cwd=output, env=run_env, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=30)
+        executable_sha256 = digest(executable)
+        if execute:
+            run_env = dict(env)
+            run_env.pop('LD_LIBRARY_PATH', None)
+            with (output / 'execution.log').open('w') as stream:
+                subprocess.run([str(executable)], cwd=output, env=run_env, stdout=stream,
+                               stderr=subprocess.STDOUT, check=True)
+            if digest(executable) != executable_sha256:
+                raise ValueError('consumer executable changed during execution')
         for path, signature, _ in verified:
             verify_package(path, signature)
         sdk_identity(sdk)
@@ -618,7 +624,7 @@ def consume(sdk: Path, package: Path, expected: str, application: Path, output: 
                   'package_content_sha256s': sorted({signature for _, signature, _ in verified}),
                   'module_package_content_sha256': {name: owners[name][1] for name in order},
                   'sdk_seal': identity['seal_sha256'], 'modules': order, 'sources': sources, 'dependencies': tracked, 'commands': commands,
-                  'provider_compilations': 0, 'executable_sha256': digest(executable)}
+                  'provider_compilations': 0, 'executable_sha256': executable_sha256, 'executed': execute}
         if registry_lock is not None:
             if digest(registry_lock.lock_file) != resolution['lock_sha256']:
                 raise ValueError('registry lock changed during compilation')
@@ -669,6 +675,8 @@ def main(argv=None):
         command.add_argument('--store', type=Path, required=True)
         command.add_argument('--offline', action='store_true', help='verify the cached index and package without network access')
     installation.add_argument('--store', type=Path, required=True)
+    for command in (consumer, build):
+        command.add_argument('--build-only', action='store_true', help='link without running the application')
     consumer.add_argument('--application', type=Path, required=True)
     consumer.add_argument('--output-dir', type=Path, required=True)
     consumer.add_argument('--add-package', nargs=2, metavar=('DIRECTORY', 'CONTENT_SHA256'),
@@ -704,14 +712,14 @@ def main(argv=None):
                 result = package_registry.restore(sdk, args.lock_file, args.store, offline=args.offline)
             elif args.command == 'build':
                 result = package_registry.build(sdk, args.lock_file, args.store, args.application,
-                                                args.output_dir, offline=args.offline)
+                                                args.output_dir, offline=args.offline, execute=not args.build_only)
             elif args.command == 'fetch':
                 result = package_registry.fetch(sdk, args.index_url, args.index_sha256, args.content_sha256,
                                                 args.module, args.store, offline=args.offline)
             else:
                 additional = tuple((Path(path), signature) for path, signature in args.add_package)
                 result = consume(sdk, args.package, args.content_sha256, args.application, args.output_dir,
-                                 additional=additional)
+                                 additional=additional, execute=not args.build_only)
     except (OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile, zlib.error) as error:
         parser.exit(1, f'binary package {args.command} failed: {error}\n')
     print(json.dumps(result, sort_keys=True))

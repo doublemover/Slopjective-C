@@ -403,3 +403,19 @@ def test_library_workspace_exposes_products_without_synthetic_application(tmp_pa
     assert len(products) == 1
     assert products[0]["edge_kind"] == "library-product"
     assert products[0]["to_package_id"] == "workspace:library:fixture.Left"
+
+
+def test_workspace_index_records_independent_parcel_products(tmp_path, monkeypatch):
+    shutil.copytree(ROOT / 'showcase/parcel-quotes', tmp_path / 'quotes')
+    portfolio = tmp_path / 'portfolio.json'
+    portfolio.write_text(json.dumps({'examples': [{
+        'id': 'parcel', 'source': 'quotes/consumer/main.mm', 'workspace_manifest': 'quotes/workspace.json',
+    }]}))
+    monkeypatch.setattr(editor_index, 'ROOT', tmp_path)
+    monkeypatch.setattr(editor_index, 'SHOWCASE_PORTFOLIO', portfolio)
+    packages, edges, checks = editor_index.showcase_workspace_entries()
+    assert checks['ok']
+    apps = {item['package_id']: item for item in packages if item['package_kind'] == 'workspace-application'}
+    assert set(apps) == {'application:parcel:Smoke', 'application:parcel:Quotes'}
+    assert apps['application:parcel:Smoke']['source_path'] == 'quotes/producer/smoke/main.mm'
+    assert {edge['from_package_id'] for edge in edges if edge['to_package_id'] == 'workspace:parcel:Parcel.Quotes'} == set(apps)

@@ -13,10 +13,12 @@ import tempfile
 
 if __package__:
     from . import binary_packages as packages
+    from .source_graph import build_graph
     from .diagnostic_termination import require_diagnostic_exit
     from .sdk_example import dependencies, digest, environment, runtime_link_flags, write_json
 else:
     import binary_packages as packages
+    from build import build_graph
     from diagnostic_termination import require_diagnostic_exit
     from sdk_example import dependencies, digest, environment, runtime_link_flags, write_json
 
@@ -384,6 +386,55 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
     return records, negatives
 
 
+def qualify_applications(sdk: Path, output: Path) -> dict:
+    """Check shared compilation, independent links and product switching on the native SDK."""
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="objc3 products 'outside checkout ") as temporary:
+        root = Path(temporary)
+        sources = root / 'sources'
+        shutil.copytree(sdk / 'share/objc3c/examples/packages', sources)
+        workspace = sources / 'workspace.json'
+        data = json.loads(workspace.read_text())
+        original = data.pop('application')
+        applications = {}
+        for side, value in (('Left', 41), ('Right', 42)):
+            directory = sources / ('client-' + side)
+            directory.mkdir()
+            name = 'fixture.' + side
+            (directory / 'main.m').write_text(
+                f'@import {name};\nint main(void) {{ return @{name}.{side.lower()}() != {value}; }}\n')
+            applications[side] = {**original, 'root': directory.name, 'source': 'main.m',
+                                  'dependencies': [{'name': name, 'package': side.lower() + '-v1',
+                                                    'visibility': 'private'}]}
+        data['applications'] = applications
+        write_json(workspace, data)
+        build = root / 'build'
+        cold = build_graph(sdk, workspace, build, jobs=2)
+        expected = {'fixture.Leaf', 'fixture.Left', 'fixture.Right', '@application.Left', '@application.Right'}
+        if set(cold['nodes']) != expected or set(cold['applications']) != set(applications):
+            raise ValueError('named products did not share exactly one leaf provider')
+        for side, product in cold['applications'].items():
+            if (product['modules'] != ['fixture.Leaf', 'fixture.' + side] or not product['executed'] or
+                    not Path(product['execution_log']).is_file()):
+                raise ValueError('application link or execution inventory differs: ' + side)
+        selected = build_graph(sdk, workspace, build, jobs=2, products=('Right',), execute=False)
+        if (set(selected['nodes']) != {'fixture.Leaf', 'fixture.Right', '@application.Right'} or
+                not all(node['reused'] for node in selected['nodes'].values()) or
+                selected['applications']['Right']['executed'] or
+                (build / 'applications/Right/execution.log').exists()):
+            raise ValueError('selected build ran a product or lost warm compilation reuse')
+        changed = sources / 'client-Right/main.m'
+        changed.write_text(changed.read_text() + '\n// Local source edit.\n')
+        warm = build_graph(sdk, workspace, build, jobs=2)
+        rebuilt = sorted(name for name, node in warm['nodes'].items() if not node['reused'])
+        if rebuilt != ['@application.Right']:
+            raise ValueError('a local application edit invalidated sibling products or providers')
+        for phase, report in [('cold', cold), ('selected', selected), ('edited', warm)]:
+            write_json(output / (phase + '.json'), report)
+        return {'status': 'PASS', 'recompiled': rebuilt, 'selected_without_execution': 'Right',
+                'link_orders': {name: row['modules'] for name, row in warm['applications'].items()}}
+
+
 def qualify_parallel(sdk: Path, output: Path) -> dict:
     """Run the installed diamond with two workers and compare its retained products."""
     output.mkdir(parents=True, exist_ok=True)
@@ -495,6 +546,7 @@ def qualify(sdk: Path, output: Path, jobs: int = 1) -> dict:
     if jobs >= 2 and not failures:
         try:
             parallel = qualify_parallel(sdk, output / 'parallel-diamond')
+            parallel['applications'] = qualify_applications(sdk, output / 'parallel-applications')
         except Exception as error:
             failures.append({'mode': ['parallel-diamond'], 'error': str(error)})
     if failures:
