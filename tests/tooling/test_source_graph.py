@@ -824,3 +824,30 @@ else:
     assert list(report['applications']) == ['Left']
     assert report['tests']['count'] == 1
     assert ET.parse(output / 'tests.xml').getroot().get('failures') == '0'
+
+
+def test_compile_database_keeps_exact_argument_vectors_and_excludes_installed_and_inactive(tmp_path):
+    from scripts.objc3c_toolchain.source_graph import compilation_database, build_actions
+    argv = ['objc3c', 'name with "quotes".mm', '--emit-object', 'objects/primary.o', '--', '-std=c++20']
+    nodes = {'Installed': {'binary_sha256': 'a' * 64, 'reused': False},
+             'Local': {'argv': argv, 'reused': False, 'primary_reused': True, 'combined': {'reused': False}}}
+    assert compilation_database(nodes, tmp_path) == [
+        {'file': argv[1], 'output': argv[3], 'arguments': argv, 'directory': str(tmp_path)}]
+    assert build_actions(nodes) == {
+        'Installed': {'action': 'stage', 'changed': []},
+        'Local': {'action': 'reuse', 'changed': [], 'combine': 'link'}}
+
+
+def test_explain_distinguishes_recipe_inputs_and_artifacts(tmp_path):
+    from scripts.objc3c_toolchain.source_graph import rebuild_reasons
+    old = {'sources': 'a', 'imports': 'b', 'recipe': 'c'}
+    header = tmp_path / 'header.h'
+    obj = tmp_path / 'module.o'
+    header.write_bytes(b'new')
+    saved = {'fingerprints': old, 'dependencies': {str(header): hashlib.sha256(b'old').hexdigest()},
+             'outputs': {str(obj): hashlib.sha256(b'obj').hexdigest()}}
+    assert rebuild_reasons({}, old) == ['first build']
+    assert rebuild_reasons(saved, {**old, 'imports': 'd', 'recipe': 'e'}) == ['imports', 'recipe']
+    assert rebuild_reasons(saved, old) == [f'outputs: {obj}', f'dependencies: {header}']
+    obj.write_bytes(b'obj')
+    assert rebuild_reasons(saved, old) == [f'dependencies: {header}']

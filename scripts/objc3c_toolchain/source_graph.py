@@ -815,6 +815,51 @@ def link_applications(sdk: Path, output: Path, directories: dict, orders: dict, 
     return products
 
 
+def rebuild_reasons(saved: dict, fingerprints: dict) -> list[str]:
+    """Explain a known cache miss without extra file reads on cache hits."""
+    if not saved:
+        return ['first build']
+    previous = saved.get('fingerprints', {})
+    changes = [label for label, value in fingerprints.items() if previous.get(label) != value]
+    if changes:
+        return changes
+    for group in ('outputs', 'dependencies'):
+        for filename, expected in saved.get(group, {}).items():
+            try:
+                if digest(Path(filename)) == expected:
+                    continue
+            except OSError:
+                pass
+            changes.append(f'{group}: {filename}')
+    return changes or ['incomplete cache record']
+
+
+def compilation_database(nodes: dict, output: Path) -> list[dict]:
+    """Record actual facade commands. Installed modules have no compile invocation."""
+    rows = []
+    for name, node in sorted(nodes.items()):
+        if 'binary_sha256' in node:
+            continue
+        argv = node['argv']
+        rows.append({'directory': str(output), 'file': argv[1], 'arguments': argv,
+                     'output': argv[argv.index('--emit-object') + 1]})
+    return rows
+
+
+def build_actions(nodes: dict) -> dict:
+    actions = {}
+    for name, node in nodes.items():
+        if 'binary_sha256' in node:
+            action = 'reuse' if node['reused'] else 'stage'
+        else:
+            action = 'reuse' if node.get('primary_reused', node['reused']) else 'compile'
+        row = {'action': action, 'changed': node.get('changed', [])}
+        if 'combined' in node:
+            row['combine'] = 'reuse' if node['combined']['reused'] else 'link'
+        actions[name] = row
+    return actions
+
+
 def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, execute: bool) -> dict:
     started = time.monotonic()
     env = environment(sdk)
@@ -951,16 +996,19 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
         # A source implementation edit rebuilds that package. Importers depend
         # on interface contents rather than the implementation object bytes.
         imported_hashes = hashes(imported_inputs)
-        key = hashlib.sha256(json.dumps({'sdk_seal': seal, 'recipe': recipe, 'argv': command,
-              'sources': inputs[name], 'imports': imported_hashes, 'locks': direct,
-              'header_lookup': lookup_inputs}, sort_keys=True).encode()).hexdigest()
+        components = {'sdk_seal': seal, 'recipe': recipe, 'argv': command, 'sources': inputs[name],
+                      'imports': imported_hashes, 'locks': direct, 'header_lookup': lookup_inputs}
+        fingerprints = {label: hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+                        for label, value in components.items()}
+        key = hashlib.sha256(json.dumps(fingerprints, sort_keys=True).encode()).hexdigest()
         saved = previous.get(name, {})
         tick = time.monotonic()
         if reusable(saved, key):
-            node = {**saved, 'reused': True}
+            node = {**saved, 'reused': True, 'changed': [], 'argv': command}
             for field in ('primary_reused', 'combined', 'translation_units'):
                 node.pop(field, None)
         else:
+            changed = rebuild_reasons(saved, fingerprints)
             log = directory / 'compile.log'
             outcome = directory / 'compile-result.json'
             outcome.unlink(missing_ok=True)
@@ -971,7 +1019,7 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
             completed.check_returncode()
             tracked = dependencies(depfile, output) + list(map(Path, inputs[name])) + imported_inputs
             node = {'key': key, 'reused': False, 'argv': command,
-                    'header_lookup': lookup_inputs,
+                    'header_lookup': lookup_inputs, 'fingerprints': fingerprints, 'changed': changed,
                     'outputs': hashes(products), 'dependencies': hashes(tracked)}
         node['elapsed_seconds'] = round(time.monotonic() - tick, 6)
         identity = None
@@ -990,6 +1038,8 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
     inventory_path = output / 'package-installation.json'
     report_path.unlink(missing_ok=True)
     inventory_path.unlink(missing_ok=True)
+    database_path = output / 'compile_commands.json'
+    database_path.unlink(missing_ok=True)
     built = _build_nodes(configs, compile_node, jobs)
     nodes = {name: row[0] for name, row in built.items()}
     identities = {name: built[name][1] for name in graph['order']}
@@ -1062,6 +1112,8 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
         report['applications'] = {key.removeprefix(APP + '.'): value for key, value in products.items()}
     if graph['libraries']:
         report['libraries'] = graph['libraries']
+    write_json(database_path, compilation_database(nodes, output))
+    report['compilation_database'] = {'path': str(database_path), 'sha256': digest(database_path)}
     write_json(report_path, report)
     return report
 
@@ -1075,6 +1127,7 @@ def add_build_arguments(parser):
     parser.add_argument('--optimization', choices=('O0', 'O2'), default='O2')
     parser.add_argument('--jobs', type=int, default=1, help='maximum concurrent compiler or linker workers')
     parser.add_argument('--product', action='append', default=[], help='select a named application or library, repeatable')
+    parser.add_argument('--explain', action='store_true', help='show compilation, staging and object reuse decisions')
     parser.add_argument('--test-suite', type=Path, help='build and check applications against a JSON test suite')
     parser.add_argument('--test-shard', type=int, nargs=2, metavar=('INDEX', 'COUNT'),
                         help='run one balanced partition of selected cases, starting at 1')
@@ -1087,6 +1140,8 @@ def run_workspace(args):
         raise ValueError('--case and --test-shard require --test-suite')
     if args.test_suite and (args.plan or args.build_only or args.product):
         raise ValueError('--test-suite requires --output-dir and selects its own products and execution')
+    if args.plan and args.explain:
+        raise ValueError('--explain requires --output-dir')
     if args.plan and args.build_only:
         raise ValueError('--build-only requires --output-dir')
     if args.plan:
@@ -1101,6 +1156,7 @@ def run_workspace(args):
                          test_suite=args.test_suite, cases=tuple(args.case), test_shard=args.test_shard)
     return {'status': report['status'], 'report': str(args.output_dir / 'build-report.json'),
             **({'applications': report['applications']} if 'applications' in report else {}),
+            **({'actions': build_actions(report['nodes'])} if args.explain else {}),
             **({'tests': report['tests']} if 'tests' in report else {}),
             'reused': [name for name, node in report['nodes'].items() if node['reused']]}
 
