@@ -753,6 +753,52 @@ def workspace_plan(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
     return _workspace_plan(load_graph(workspace, products=products))
 
 
+def dependency_impact(workspace: Path, paths=(), modules=()) -> dict:
+    """Return all declared paths from products to changed providers without enumerating walks."""
+    graph = load_graph(workspace)
+    root = graph['workspace'].parent
+    configs = {**graph['packages'], **graph['applications']}
+    unknown = set(modules) - graph['packages'].keys()
+    if unknown:
+        raise ValueError('unknown workspace modules: ' + ', '.join(sorted(unknown)))
+    direct = set(modules)
+    global_inputs = []
+    owners = {}
+    for value in paths:
+        if not value or Path(value).is_absolute() or '..' in Path(value).parts:
+            raise ValueError('impact paths must be workspace relative')
+        path = (root / value).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError('impact path escapes workspace: ' + value)
+        locations = sorted(name for name, config in configs.items() if path.is_relative_to(config['root']))
+        owners[value] = locations
+        if not locations or path == graph['workspace'] or any(path.is_relative_to(d) for d in graph['installed']):
+            # Unknown files can be shared headers, build configuration or registry metadata.
+            global_inputs.append(value)
+        direct.update(locations)
+    impacted = set(configs) if global_inputs else set(direct)
+    edges = []
+    for owner in TopologicalSorter(dependency_graph(configs)).static_order():
+        config = configs[owner]
+        for edge in config['dependencies']:
+            if edge['name'] not in impacted:
+                continue
+            impacted.add(owner)
+            row = {'consumer': owner, **edge}
+            if 'binary_sha256' not in config:
+                files = [config['input'], *config['units']]
+                row['importing_files'] = [path.relative_to(root).as_posix() for path in files
+                                          if edge in unit_dependencies(config, config['root'], path)]
+            edges.append(row)
+    apps = sorted(key.removeprefix(APP + '.') for key in graph['applications'] if key in impacted)
+    libraries = sorted(graph['libraries'].keys() & impacted)
+    return {'schema': 'objc3c.workspace-impact.v1', 'status': 'PASS', 'owners': owners,
+            'global_inputs': sorted(set(global_inputs)), 'direct': sorted(direct),
+            'affected_modules': sorted(graph['packages'].keys() & impacted),
+            'applications': apps, 'libraries': libraries, 'products': sorted(apps + libraries),
+            'edges': sorted(edges, key=lambda row: (row['consumer'], row['name']))}
+
+
 def _workspace_plan(graph: dict) -> dict:
     configs, order = graph['packages'], graph['order']
     selected = {name: configs[name] for name in order}
@@ -1233,6 +1279,8 @@ def add_build_arguments(parser):
     parser.add_argument('--workspace', type=Path, required=True)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--output-dir', type=Path)
+    action.add_argument('--impact', nargs='+', metavar='PATH', help='show products affected by workspace-relative paths')
+    action.add_argument('--why-module', nargs='+', metavar='NAME', help='trace reverse imports to application and library roots')
     action.add_argument('--test-matrix', type=int, metavar='COUNT', help='print a GitHub Actions test matrix')
     action.add_argument('--check-reports', type=Path, nargs='+', metavar='DIR',
                         help='verify complete, disjoint test results from relocated worker directories')
@@ -1249,6 +1297,10 @@ def add_build_arguments(parser):
 
 
 def run_workspace(args):
+    if args.impact or args.why_module:
+        if args.product or args.explain or args.build_only or args.test_suite or args.test_shard or args.case:
+            raise ValueError('dependency queries inspect the entire workspace without building or running tests')
+        return dependency_impact(args.workspace, args.impact or (), args.why_module or ())
     if args.test_matrix is not None or args.check_reports:
         if not args.test_suite or args.test_shard or args.product or args.build_only or args.explain:
             raise ValueError('matrix planning and report checks require --test-suite and select their own products')

@@ -952,3 +952,33 @@ def test_test_suite_identity_tracks_fixture_bytes_across_relocation(tmp_path):
         edit(suite, lambda data: data.update(fixtures=invalid))
         with pytest.raises(ValueError):
             read_suite(suite, ())
+
+
+def test_dependency_impact_includes_private_edges_and_library_roots(applications):
+    from scripts.objc3c_toolchain.source_graph import dependency_impact
+    edit(applications, lambda data: data.update(libraries=[{'name': 'fixture.Top', 'package': 'top-v1'}]))
+    leaf = dependency_impact(applications, modules=['fixture.Leaf'])
+    assert leaf['products'] == ['Left', 'Right', 'fixture.Top']
+    assert {row['consumer']: row['visibility'] for row in leaf['edges'] if row['name'] == 'fixture.Leaf'} == {
+        'fixture.Left': 'public', 'fixture.Right': 'private'}
+    right = dependency_impact(applications, ['right/deleted-header.h'])
+    assert right['products'] == ['Right', 'fixture.Top']
+    assert right['affected_modules'] == ['fixture.Right', 'fixture.Top']
+    assert dependency_impact(applications, ['clientRight/main.m'])['products'] == ['Right']
+    assert dependency_impact(applications, ['clientLeft/main.m', 'clientRight/main.m'])['libraries'] == []
+    assert dependency_impact(applications, ['workspace.json'])['products'] == leaf['products']
+    assert dependency_impact(applications, ['unknown.h'])['global_inputs'] == ['unknown.h']
+    with pytest.raises(ValueError, match='workspace relative'):
+        dependency_impact(applications, ['../outside'])
+    with pytest.raises(ValueError, match='unknown workspace modules'):
+        dependency_impact(applications, modules=['Missing'])
+
+
+def test_dependency_impact_identifies_actual_importing_translation_units():
+    from scripts.objc3c_toolchain.source_graph import dependency_impact
+    workspace = Path(__file__).resolve().parents[2] / 'showcase/parcel-quotes/workspace.json'
+    impact = dependency_impact(workspace, modules=['Parcel.Quotes'])
+    assert impact['libraries'] == ['Parcel.Quotes']
+    assert impact['applications'] == ['Audit', 'Quotes', 'Smoke']
+    assert next(row for row in impact['edges'] if row['consumer'] == '@application.Audit')['importing_files'] == [
+        'audit/policy.mm']

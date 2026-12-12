@@ -449,3 +449,26 @@ as in [log-summary](../../showcase/log-summary/tests.json). Paths are relative
 to the suite file. Fixture bytes contribute to the suite digest. The runner
 checks them before and after execution. Undeclared external inputs are outside
 this check.
+
+## Trace affected products and dependency paths
+
+Use workspace-relative paths, including paths of removed files, to see which
+products depend on a source root. Use a module name to trace a provider back
+to its consumers. Both commands operate offline without compiling.
+
+```sh
+cd showcase/parcel-quotes
+objc3c-build --workspace workspace.json --impact audit/policy.mm
+objc3c-build --workspace workspace.json --why-module Parcel.Quotes
+```
+
+The first command selects the audit application. The second shows all three
+applications and the library itself. Each edge records the locked identity,
+visibility, SPI grants when present, and the local files allowed to import
+that module. Private edges still propagate changes to downstream linkers.
+The report distinguishes direct owners from transitively affected modules.
+
+Unknown paths and installed package changes conservatively include all
+products. The query models declared dependencies. Use a full build for
+changes to the SDK, compiler flags or headers shared outside the declared
+package graph.
