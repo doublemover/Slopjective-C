@@ -47,6 +47,17 @@ const objc3_value_ops *objc3_generic_text_value_ops(void);
 const objc3_generic_map_descriptor *objc3_generic_text_map_descriptor(void);
 const objc3_generic_set_descriptor *objc3_generic_text_set_descriptor(void);
 
+/* Runtime-owned descriptors for signed integers. Maps initially use the
+ * same type for keys and values. Copy the descriptor and change value_ops
+ * to store a different value type. Built-in integer and text key operations
+ * maintain a hash index alongside insertion order. */
+const objc3_value_ops *objc3_generic_i32_value_ops(void);
+const objc3_generic_map_descriptor *objc3_generic_i32_map_descriptor(void);
+const objc3_generic_set_descriptor *objc3_generic_i32_set_descriptor(void);
+const objc3_value_ops *objc3_generic_i64_value_ops(void);
+const objc3_generic_map_descriptor *objc3_generic_i64_map_descriptor(void);
+const objc3_generic_set_descriptor *objc3_generic_i64_set_descriptor(void);
+
 /* Independent results share immutable payloads. Both input descriptors must
  * use the same layout and callbacks, including hash and equality. Preserve
  * surviving left keys in order, then append right-only keys in order for

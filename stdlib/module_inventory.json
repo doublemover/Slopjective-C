@@ -86,6 +86,7 @@
       "implemented": [
         "typed i32 arrays/maps/sets",
         "runtime text ownership descriptors and content-based keys",
+        "indexed generic text, i32 and i64 keys with ordered snapshot iteration",
         "atomic array range edits and ordered bulk snapshots",
         "transactional map and set insertion and removal batches",
         "ordered set union, intersection, difference and symmetric difference",

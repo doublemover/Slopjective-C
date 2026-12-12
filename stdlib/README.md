@@ -119,8 +119,23 @@ functions `objc3_generic_set_union`, `objc3_generic_set_intersection`,
 use the same ordering as integer sets. Both inputs must have matching layouts
 and callback functions. Each operation reads both versions together and
 shares payloads with the result. Release all three handles independently.
-Checking hash consistency can require comparing every left key with every
-right key. Equality callbacks run outside collection locks.
+Built-in text, signed 32-bit and signed 64-bit keys use a hash index.
+Snapshots share the index. Edits rebuild it alongside the ordered entries.
+Custom key operations still check equality across hashes to catch inconsistent
+descriptors. This can require comparing every left key with every right key.
+Equality callbacks run outside collection locks.
+
+To store 64-bit counts under text keys, copy the map descriptor by value.
+The key operations remain unchanged, so lookup still uses the index.
+
+```c
+objc3_generic_map_descriptor counts = *objc3_generic_text_map_descriptor();
+counts.value_ops = *objc3_generic_i64_value_ops();
+```
+
+Use `objc3_generic_i32_map_descriptor()` or `objc3_generic_i64_map_descriptor()`
+for integer maps and the corresponding `_set_descriptor()` functions for sets.
+Their defaults use the same integer width for keys and values.
 
 ### Generic array ownership
 

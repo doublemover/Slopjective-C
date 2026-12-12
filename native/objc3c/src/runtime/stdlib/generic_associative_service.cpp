@@ -114,12 +114,72 @@ Status CopyOut(const objc3_value_ops &ops, const void *source, void *out) {
   return MapServiceStatus(result);
 }
 
+template <class T>
+struct IntegerOps {
+  static objc3_service_status Copy(void *out, const void *input) {
+    if (!out || !input) return OBJC3_SERVICE_INVALID_ARGUMENT;
+    *static_cast<T *>(out) = *static_cast<const T *>(input);
+    return OBJC3_SERVICE_OK;
+  }
+  static objc3_service_status Move(void *out, void *input) { return Copy(out, input); }
+  static void Destroy(void *) {}
+  static objc3_service_status Hash(const void *input, uint64_t *out) {
+    if (!out || !input) return OBJC3_SERVICE_INVALID_ARGUMENT;
+    *out = static_cast<uint64_t>(*static_cast<const T *>(input));
+    return OBJC3_SERVICE_OK;
+  }
+  static objc3_service_status Equal(const void *a, const void *b, int *out) {
+    if (!a || !b || !out) return OBJC3_SERVICE_INVALID_ARGUMENT;
+    *out = *static_cast<const T *>(a) == *static_cast<const T *>(b);
+    return OBJC3_SERVICE_OK;
+  }
+  static constexpr objc3_value_ops ops = {sizeof(objc3_value_ops), OBJC3_VALUE_OPS_VERSION,
+      sizeof(T), alignof(T), Copy, Move, Destroy};
+  static constexpr objc3_generic_map_descriptor map = {sizeof(objc3_generic_map_descriptor),
+      OBJC3_GENERIC_ASSOCIATIVE_DESCRIPTOR_VERSION, ops, ops, Hash, Equal};
+  static constexpr objc3_generic_set_descriptor set = {sizeof(objc3_generic_set_descriptor),
+      OBJC3_GENERIC_ASSOCIATIVE_DESCRIPTOR_VERSION, ops, Hash, Equal};
+};
+
+#ifdef OBJC3_GENERIC_ASSOCIATIVE_STORAGE_TESTING
+thread_local std::uint64_t key_probes = 0;
+#endif
+
 struct Entry final {
   Owner key;
   Owner value;
   std::uint64_t hash = 0;
 };
-struct Snapshot final { std::vector<Entry> entries; };
+// Slots store one-based positions in insertion order. A private candidate
+// only grows, so it needs no tombstones. Published versions never change.
+struct Snapshot final {
+  explicit Snapshot(bool indexed = false) : indexed(indexed) {}
+  const bool indexed;
+  std::vector<Entry> entries;
+  std::vector<std::uint32_t> slots;
+
+  std::size_t Bucket(std::uint64_t hash) const {
+    // Mix high bits into the low bits for aligned and regularly spaced keys.
+    hash = (hash ^ (hash >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    hash = (hash ^ (hash >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return (hash ^ (hash >> 31)) & (slots.size() - 1);
+  }
+
+  void Place(std::size_t index) {
+    auto slot = Bucket(entries[index].hash);
+    while (slots[slot]) slot = (slot + 1) & (slots.size() - 1);
+    slots[slot] = static_cast<std::uint32_t>(index + 1);
+  }
+
+  void Append(Entry entry) {
+    if (indexed && entries.size() >= slots.size() / 2) {
+      slots.assign(std::max<std::size_t>(8, 2 * slots.size()), 0);
+      for (std::size_t i = 0; i < entries.size(); ++i) Place(i);
+    }
+    entries.push_back(std::move(entry));
+    if (indexed) Place(entries.size() - 1);
+  }
+};
 struct AssociativeRecord final {
   std::mutex mutex;
   std::uint32_t kind = 0;
@@ -255,6 +315,28 @@ Status FindEntry(const AssociativeRecord &record,
                  const std::shared_ptr<Snapshot> &snapshot, const void *key,
                  std::uint64_t hash, std::size_t &index, bool &found) {
   found = false;
+  if (snapshot->indexed) {
+    if (snapshot->slots.empty()) return OBJC3_GENERIC_COLLECTION_OK;
+    auto slot = snapshot->Bucket(hash);
+    while (const auto position = snapshot->slots[slot]) {
+#ifdef OBJC3_GENERIC_ASSOCIATIVE_STORAGE_TESTING
+      ++key_probes;
+#endif
+      const auto &entry = snapshot->entries[position - 1];
+      if (entry.hash == hash) {
+        int equal = 0;
+        const auto status = KeysEqual(record, entry.key->data(), key, equal);
+        if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+        if (equal) {
+          found = true;
+          index = position - 1;
+          break;
+        }
+      }
+      slot = (slot + 1) & (snapshot->slots.size() - 1);
+    }
+    return OBJC3_GENERIC_COLLECTION_OK;
+  }
   const void *query = key;
   void *empty = nullptr;
   const auto &ops = KeyOps(record);
@@ -266,6 +348,9 @@ Status FindEntry(const AssociativeRecord &record,
     query = empty;
   }
   for (std::size_t i = 0; i < snapshot->entries.size(); ++i) {
+#ifdef OBJC3_GENERIC_ASSOCIATIVE_STORAGE_TESTING
+    ++key_probes;
+#endif
     int equal = 0;
     Status status = KeysEqual(record, snapshot->entries[i].key->data(), query,
                               equal);
@@ -334,9 +419,9 @@ Status Insert(AssociativeRecord &record, const void *key, const void *value,
     return OBJC3_GENERIC_COLLECTION_UNSUPPORTED_OPERATION;
   if (!found && before->entries.size() >= kMaxEntries)
     return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
-  auto candidate = std::make_shared<Snapshot>();
+  auto candidate = std::make_shared<Snapshot>(before->indexed);
   candidate->entries.reserve(before->entries.size() + (found ? 0 : 1));
-  candidate->entries.assign(before->entries.begin(), before->entries.end());
+  for (const auto &entry : before->entries) candidate->Append(entry);
   if (found) {
     // The key owner and insertion position survive a replacement. Null is a
     // valid input for a zero-sized value and still requests a fresh copy.
@@ -351,7 +436,7 @@ Status Insert(AssociativeRecord &record, const void *key, const void *value,
       status = CopyPayload(entry.value, value, ValueOps(record));
       if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
     }
-    candidate->entries.push_back(std::move(entry));
+    candidate->Append(std::move(entry));
   }
   status = Commit(record, generation, std::move(candidate));
   if (status == OBJC3_GENERIC_COLLECTION_OK && out_inserted)
@@ -371,10 +456,10 @@ Status Remove(AssociativeRecord &record, const void *key, int *out_removed) {
   bool found = false;
   status = FindEntry(record, before, key, hash, found_index, found);
   if (status != OBJC3_GENERIC_COLLECTION_OK || !found) return status;
-  auto candidate = std::make_shared<Snapshot>();
+  auto candidate = std::make_shared<Snapshot>(before->indexed);
   candidate->entries.reserve(before->entries.size() - 1);
   for (std::size_t i = 0; i < before->entries.size(); ++i)
-    if (i != found_index) candidate->entries.push_back(before->entries[i]);
+    if (i != found_index) candidate->Append(before->entries[i]);
   status = Commit(record, generation, std::move(candidate));
   if (status == OBJC3_GENERIC_COLLECTION_OK && out_removed) *out_removed = 1;
   return status;
@@ -400,7 +485,15 @@ std::unique_ptr<AssociativeRecord> MakeUnpublishedRecord(
     record->set_descriptor = descriptor;
   else
     record->map_descriptor = descriptor;
-  record->snapshot = std::make_shared<Snapshot>();
+  // Arbitrary callbacks must still diagnose equal keys with different
+  // hashes. Only the exact runtime key contracts guarantee coherence.
+  const auto matches = [&](const objc3_generic_set_descriptor &known) {
+    return descriptor.hash == known.hash && descriptor.equal == known.equal &&
+           storage::SameOperations(descriptor.key_ops, known.key_ops);
+  };
+  const bool indexed = matches(IntegerOps<int32_t>::set) || matches(IntegerOps<int64_t>::set) ||
+                       matches(*objc3_generic_text_set_descriptor());
+  record->snapshot = std::make_shared<Snapshot>(indexed);
   return record;
 }
 
@@ -446,7 +539,7 @@ Status BuildUnpublished(AssociativeRecord &record, const void *keys,
       status = CopyPayload(entry.value, value, ValueOps(record));
       if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
     }
-    snapshot->entries.push_back(std::move(entry));
+    snapshot->Append(std::move(entry));
   }
   return OBJC3_GENERIC_COLLECTION_OK;
 }
@@ -511,7 +604,7 @@ Status CombineRecords(AssociativeRecord &left, AssociativeRecord &right,
   CopyDescriptor(*result, left);
   if (a == b) {
     result->snapshot = op == Combination::Difference || op == Combination::SymmetricDifference
-        ? std::make_shared<Snapshot>() : a;
+        ? std::make_shared<Snapshot>(a->indexed) : a;
     return StoreRecord(std::move(result), left.kind, out);
   }
 
@@ -541,19 +634,19 @@ Status CombineRecords(AssociativeRecord &left, AssociativeRecord &right,
                      (keep_left ? a->entries.size() - common : 0) +
                      (keep_right ? b->entries.size() - common : 0);
   if (count > kMaxEntries) return OBJC3_GENERIC_COLLECTION_CAPACITY_EXCEEDED;
-  result->snapshot = std::make_shared<Snapshot>();
+  result->snapshot = std::make_shared<Snapshot>(a->indexed);
   auto &entries = result->snapshot->entries;
   entries.reserve(count);
   for (std::size_t i = 0; i < match.size(); ++i) {
     const bool shared = match[i] != missing;
     if (!(shared ? keep_shared : keep_left)) continue;
-    entries.push_back(a->entries[i]);
+    result->snapshot->Append(a->entries[i]);
     if (shared && op == Combination::Merge)
       entries.back().value = b->entries[match[i]].value;
   }
   if (keep_right) {
     for (std::size_t i = 0; i < consumed.size(); ++i)
-      if (!consumed[i]) entries.push_back(b->entries[i]);
+      if (!consumed[i]) result->snapshot->Append(b->entries[i]);
   }
   return StoreRecord(std::move(result), left.kind, out);
 }
@@ -619,12 +712,12 @@ Status EditBatch(AssociativeRecord &record, const void *keys, const void *values
   // the source, so Commit checks the generation captured before any callback.
   AssociativeRecord candidate;
   CopyDescriptor(candidate, record);
-  candidate.snapshot = std::make_shared<Snapshot>();
+  candidate.snapshot = std::make_shared<Snapshot>(before->indexed);
   auto &entries = candidate.snapshot->entries;
   entries.reserve(remove ? size - removed : std::min<std::size_t>(kMaxEntries, size + count));
   for (std::size_t i = 0; i < size; ++i) {
     if (remove && excluded[i]) continue;
-    entries.push_back(before->entries[i]);
+    candidate.snapshot->Append(before->entries[i]);
   }
   if (!remove) {
     status = BuildUnpublished(candidate, keys, values, count, stride,
@@ -792,6 +885,7 @@ Status RetainRecord(std::uint32_t kind, Handle handle, Handle *out) {
 }  // namespace
 
 #ifdef OBJC3_GENERIC_ASSOCIATIVE_STORAGE_TESTING
+extern "C" std::uint64_t objc3_test_associative_probes() { return key_probes; }
 extern "C" std::size_t objc3_test_associative_token_count() {
   return AssociativeStorage().TokenCount();
 }
@@ -800,6 +894,24 @@ extern "C" std::size_t objc3_test_associative_live_count() {
 }
 #endif
 
+extern "C" const objc3_value_ops *objc3_generic_i32_value_ops() {
+  return &IntegerOps<int32_t>::ops;
+}
+extern "C" const objc3_generic_map_descriptor *objc3_generic_i32_map_descriptor() {
+  return &IntegerOps<int32_t>::map;
+}
+extern "C" const objc3_generic_set_descriptor *objc3_generic_i32_set_descriptor() {
+  return &IntegerOps<int32_t>::set;
+}
+extern "C" const objc3_value_ops *objc3_generic_i64_value_ops() {
+  return &IntegerOps<int64_t>::ops;
+}
+extern "C" const objc3_generic_map_descriptor *objc3_generic_i64_map_descriptor() {
+  return &IntegerOps<int64_t>::map;
+}
+extern "C" const objc3_generic_set_descriptor *objc3_generic_i64_set_descriptor() {
+  return &IntegerOps<int64_t>::set;
+}
 extern "C" Status objc3_generic_set_union(
     objc3_generic_set_t left, objc3_generic_set_t right,
     objc3_generic_set_t *out) {

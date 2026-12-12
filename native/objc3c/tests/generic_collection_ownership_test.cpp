@@ -1,4 +1,6 @@
 #include "owned_payload_ledger.h"
+#include "runtime/public/objc3_text.h"
+#include <string>
 #include "runtime/public/generic_associative_service.h"
 #include "runtime/public/generic_collection_service.h"
 
@@ -37,6 +39,7 @@ extern "C" std::uint64_t objc3_test_array_nodes();
 extern "C" std::uint64_t objc3_test_array_chunks();
 #endif
 #ifdef OBJC3_GENERIC_ASSOCIATIVE_STORAGE_TESTING
+extern "C" std::uint64_t objc3_test_associative_probes();
 extern "C" std::size_t objc3_test_associative_token_count();
 extern "C" std::size_t objc3_test_associative_live_count();
 #endif
@@ -159,6 +162,91 @@ void Rollback() {
     ledger.Balanced();
   }
 }
+
+#ifdef OBJC3_GENERIC_ASSOCIATIVE_STORAGE_TESTING
+void IndexedKeys() {
+  constexpr unsigned n = 2048;
+  std::array<std::int64_t, n> keys{};
+  std::array<std::int32_t, n> values{};
+  for (unsigned i = 0; i < n; ++i) {
+    keys[i] = (static_cast<std::int64_t>(i) - n / 2) * (INT64_C(1) << 32);
+    values[i] = static_cast<std::int32_t>(i);
+  }
+  auto descriptor = *objc3_generic_i64_map_descriptor();
+  descriptor.value_ops = *objc3_generic_i32_value_ops();
+  objc3_generic_map_t map = nullptr, fork = nullptr, merged = nullptr;
+  const auto baseline = objc3_test_associative_probes();
+  assert(objc3_generic_map_create(&descriptor, keys.data(), values.data(), n, &map) == ok);
+  assert(objc3_generic_map_snapshot(map, &fork) == ok);
+  std::uint64_t changed = 0;
+  assert(objc3_generic_map_remove_many(map, keys.data(), n / 2, &changed) == ok && changed == n / 2);
+  assert(objc3_generic_map_insert_many(map, keys.data(), values.data() + n / 2, n / 2, &changed) == ok &&
+         changed == n / 2);
+  assert(objc3_generic_map_merge(fork, map, &merged) == ok);
+  assert(objc3_generic_map_release(map) == ok);
+  for (unsigned i = 0; i < n; ++i) {
+    int has = 0;
+    std::int32_t value = -1;
+    assert(objc3_generic_map_lookup(fork, &keys[i], &has, &value) == ok && has && value == values[i]);
+    assert(objc3_generic_map_lookup(merged, &keys[i], &has, &value) == ok && has &&
+           value == values[i < n / 2 ? i + n / 2 : i]);
+    const auto missing = keys[i] + 1;
+    assert(objc3_generic_map_lookup(merged, &missing, &has, &value) == ok && !has);
+  }
+  const auto probes = objc3_test_associative_probes() - baseline;
+  assert(probes < 32 * n);
+  std::printf("indexed-map-count=%u occupied-slot-probes=%llu\n", n,
+              static_cast<unsigned long long>(probes));
+  assert(objc3_generic_map_release(merged) == ok);
+  assert(objc3_generic_map_release(fork) == ok);
+
+  // Force a resize on the fifth entry. Any allocation failure must keep the
+  // old index usable and the pending entry invisible.
+  objc3_generic_set_t set = nullptr;
+  assert(objc3_generic_set_create(objc3_generic_i32_set_descriptor(), values.data(), 4, &set) == ok);
+  bool completed = false;
+  for (int failure = 0; failure < 24 && !completed; ++failure) {
+    ledger.allocation_failure_position = failure;
+    int inserted = 0;
+    auto status = objc3_generic_set_insert(set, &values[4], &inserted);
+    ledger.allocation_failure_position = -1;
+    completed = status == ok;
+    assert(completed ? inserted == 1 : status == OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY && !inserted);
+    for (unsigned i = 0; i < 5; ++i) {
+      int has = 0;
+      assert(objc3_generic_set_contains(set, &values[i], &has) == ok && has == (i < 4 || completed));
+    }
+  }
+  assert(completed);
+  int removed = 0;
+  assert(objc3_generic_set_remove(set, &values[1], &removed) == ok && removed);
+  int has = 0;
+  assert(objc3_generic_set_contains(set, &values[4], &has) == ok && has);
+  assert(objc3_generic_set_release(set) == ok);
+
+  auto custom = *objc3_generic_i32_set_descriptor();
+  custom.equal = [](const void *, const void *, int *out) {
+    *out = 1;
+    return OBJC3_SERVICE_OK;
+  };
+  assert(objc3_generic_set_create(&custom, values.data(), 2, &set) ==
+         OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT && !set);
+
+  std::array<objc3_text_v2_t, 512> names{};
+  for (unsigned i = 0; i < names.size(); ++i) {
+    const auto name = "item-" + std::to_string(i);
+    assert(objc3_runtime_stdlib_text_v2_create_utf8_checked(name.data(), name.size(), &names[i]) == 0);
+  }
+  const auto start = objc3_test_associative_probes();
+  assert(objc3_generic_set_create(objc3_generic_text_set_descriptor(), names.data(), names.size(), &set) == ok);
+  for (auto name : names) {
+    assert(objc3_generic_set_contains(set, &name, &has) == ok && has);
+    assert(objc3_runtime_stdlib_text_v2_release_checked(name) == 0);
+  }
+  assert(objc3_test_associative_probes() - start < 8 * names.size());
+  assert(objc3_generic_set_release(set) == ok);
+}
+#endif
 
 void BulkCopiesAndOrder() {
   auto map_descriptor = Map(); auto set_descriptor = Set();
@@ -967,6 +1055,9 @@ void Reentry() {
 int main() {
   Rollback();
   BulkCopiesAndOrder();
+#ifdef OBJC3_GENERIC_ASSOCIATIVE_STORAGE_TESTING
+  IndexedKeys();
+#endif
   AssociativeBatches();
   AssociativeCombinations();
   AssociativeReplacementRollback();

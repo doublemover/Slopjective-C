@@ -248,7 +248,7 @@ def test_collection_ownership_ledger_rejects_cleanup_mutants(tmp_path, owner, mu
 
 @pytest.mark.parametrize('mutant', [
     'whole-array-copy', 'lost-range-sharing', 'partial-associative-clone',
-    'associative-prepublication', 'null-replacement-sentinel',
+    'associative-prepublication', 'null-replacement-sentinel', 'lost-key-index',
 ])
 def test_collection_oracle_rejects_construction_mutants(tmp_path, mutant):
     runtime = ROOT / 'native/objc3c/src/runtime'
@@ -276,6 +276,11 @@ def test_collection_oracle_rejects_construction_mutants(tmp_path, mutant):
         assert before in original
         changed = original.replace(before, 'if (false)', 1)
         expected = 'ledger.copies.load() == copies'
+    elif mutant == 'lost-key-index':
+        before = 'std::make_shared<Snapshot>(indexed)'
+        assert before in original
+        changed = original.replace(before, 'std::make_shared<Snapshot>(false)', 1)
+        expected = 'probes < 32 * n'
     elif mutant == 'partial-associative-clone':
         before = '  snapshot->entries.reserve(count);\n  for (std::size_t i = 0; i < count; ++i) {'
         assert before in original
