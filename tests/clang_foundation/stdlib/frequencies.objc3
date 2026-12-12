@@ -1,0 +1,82 @@
+@import objc3.collections;
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static objc3_service_status descending(const void *left, const void *right,
+                                      void *context, int *order) {
+  return objc3_generic_i64_compare(right, left, context, order);
+}
+
+static int print_row(objc3_generic_array_t labels, objc3_generic_array_t counts,
+                     uint64_t index) {
+  int64_t count;
+  objc3_text_v2_t label = NULL;
+  if (objc3_generic_array_get(counts, index, &count) ||
+      objc3_generic_array_get(labels, index, &label)) return 1;
+  defer { objc3_runtime_stdlib_text_v2_release_checked(label); }
+
+  uint64_t bytes, scalars;
+  if (objc3_runtime_stdlib_text_v2_byte_count_checked(label, &bytes) ||
+      objc3_runtime_stdlib_text_v2_scalar_count_checked(label, &scalars)) return 1;
+  char *buffer = malloc(bytes + 1);
+  if (!buffer) return 1;
+  defer { free(buffer); }
+  if (objc3_runtime_stdlib_text_v2_copy_scalars_utf8(
+          label, 0, scalars, buffer, bytes, &bytes)) return 1;
+  buffer[bytes] = '\0';
+  return printf("%" PRId64 "\t%s\n", count, buffer) < 0;
+}
+
+static int rank_labels(objc3_generic_array_t input) {
+  objc3_generic_map_t table = NULL;
+  if (objc3_generic_array_frequencies(objc3_generic_text_set_descriptor(),
+                                      input, &table)) return 1;
+  defer { objc3_generic_map_release(table); }
+
+  objc3_generic_array_t labels = NULL, counts = NULL;
+  if (objc3_generic_map_entries(table, &labels, &counts)) return 1;
+  defer {
+    objc3_generic_array_release(labels);
+    objc3_generic_array_release(counts);
+  }
+
+  uint64_t size;
+  if (objc3_generic_array_count(counts, &size)) return 1;
+  if (!size) return 0;
+  uint64_t *indices = calloc(size, sizeof(*indices));
+  if (!indices) return 1;
+  defer { free(indices); }
+  if (objc3_generic_array_sorted_indices(counts, descending, NULL,
+                                          indices, size, &size)) return 1;
+  for (uint64_t i = 0; i < size; ++i)
+    if (print_row(labels, counts, indices[i])) return 1;
+  return fflush(stdout) != 0;
+}
+
+int main(int argc, char **argv) {
+  if (argc < 2) return 0;
+  objc3_text_v2_t *words = calloc(argc - 1, sizeof(*words));
+  if (!words) return 1;
+  uint64_t initialized = 0;
+  defer {
+    for (uint64_t i = 0; i < initialized; ++i)
+      objc3_runtime_stdlib_text_v2_release_checked(words[i]);
+    free(words);
+  }
+  for (int i = 1; i < argc; ++i) {
+    if (objc3_runtime_stdlib_text_v2_create_utf8_checked(
+            argv[i], strlen(argv[i]), &words[initialized])) {
+      fprintf(stderr, "cannot read argument %d as UTF-8 text\n", i);
+      return 1;
+    }
+    ++initialized;
+  }
+  objc3_generic_array_t input = NULL;
+  if (objc3_generic_array_create(objc3_generic_text_value_ops(), words, initialized, &input))
+    return 1;
+  defer { objc3_generic_array_release(input); }
+  return rank_labels(input);
+}

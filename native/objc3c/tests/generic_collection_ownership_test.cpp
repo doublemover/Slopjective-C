@@ -1239,6 +1239,94 @@ void ReenterUnrelated() {
   Payload key{99}, value{100}; int inserted = 0;
   assert(objc3_generic_map_insert(unrelated, &key, &value, &inserted) == ok);
 }
+void PairedArrays() {
+  ledger.Reset();
+  const auto descriptor = Map();
+  const auto key_descriptor = Set();
+  const Payload keys[] = {{3}, {1}, {3}, {2}, {3}};
+  const Payload values[] = {{30}, {10}, {31}, {20}, {32}};
+  objc3_generic_array_t a = nullptr, b = nullptr, shorter = nullptr;
+  assert(objc3_generic_array_create(&descriptor.key_ops, keys, 5, &a) == ok);
+  assert(objc3_generic_array_create(&descriptor.value_ops, values, 5, &b) == ok);
+  assert(objc3_generic_array_snapshot_range(b, 0, 4, &shorter) == ok);
+  assert(objc3_generic_map_from_arrays(&descriptor, a, shorter, &unrelated) ==
+         OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT && !unrelated);
+  assert(objc3_generic_map_from_arrays(&descriptor, b, a, &unrelated) ==
+         OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT && !unrelated);
+  assert(objc3_generic_array_release(shorter) == ok);
+  const auto live = ledger.Live();
+  for (auto callback : {Callback::Hash, Callback::Equal, Callback::Copy}) {
+    ledger.FailAt(callback, 1, true);
+    assert(objc3_generic_map_from_arrays(&descriptor, a, b, &unrelated) ==
+           OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY && !unrelated && ledger.Live() == live);
+    ledger.FailAt(callback, 1, true);
+    assert(objc3_generic_array_frequencies(&key_descriptor, a, &unrelated) ==
+           OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY && !unrelated && ledger.Live() == live);
+  }
+  ledger.FailAt(Callback::None, -1);
+  const auto before = ledger.key_copies;
+  objc3_generic_set_t distinct = nullptr;
+  assert(objc3_generic_set_from_array(&key_descriptor, a, &distinct) == ok);
+  uint64_t count = 0;
+  assert(objc3_generic_set_count(distinct, &count) == ok && count == 3);
+  assert(ledger.key_copies == before + 3);
+  assert(objc3_generic_set_release(distinct) == ok);
+  objc3_generic_map_t counts = nullptr;
+  assert(objc3_generic_array_frequencies(&key_descriptor, a, &counts) == ok);
+  assert(ledger.key_copies == before + 6);
+  int found = 0;
+  int64_t frequency = 0;
+  assert(objc3_generic_map_lookup(counts, keys, &found, &frequency) == ok && found && frequency == 3);
+  assert(objc3_generic_map_release(counts) == ok);
+
+  // Mutate the values array during the first hash callback. Both input
+  // versions must already be pinned and the appended owner must stay out.
+  reentrant_array = b;
+  reentered_array = false;
+  ledger.on_callback = AppendReentrantly;
+  assert(objc3_generic_map_from_arrays(&descriptor, a, b, &unrelated) == ok && reentered_array);
+  ledger.on_callback = nullptr;
+  reentrant_array = nullptr;
+  assert(objc3_generic_array_count(b, &count) == ok && count == 6);
+  assert(objc3_generic_array_release(a) == ok && objc3_generic_array_release(b) == ok);
+  const auto stored = ledger.Live();
+  for (int i = 0; i < 6; ++i) {
+    ledger.FailAt(Callback::Copy, i, true);
+    assert(objc3_generic_map_entries(unrelated, &a, &b) == OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY);
+    assert(!a && !b && ledger.Live() == stored);
+  }
+  ledger.FailAt(Callback::None, -1);
+  bool success = false;
+  for (int i = 0; i < 64 && !success; ++i) {
+    ledger.allocation_failure_position = i;
+    auto status = objc3_generic_map_entries(unrelated, &a, &b);
+    ledger.allocation_failure_position = -1;
+    success = status == ok;
+    if (!success)
+      assert(status == OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY && !a && !b && ledger.Live() == stored);
+  }
+  assert(success && objc3_generic_array_release(a) == ok && objc3_generic_array_release(b) == ok);
+  entered = false;
+  ledger.on_callback = ReenterUnrelated;
+  assert(objc3_generic_map_entries(unrelated, &a, &b) == ok && entered);
+  ledger.on_callback = nullptr;
+  assert(objc3_generic_map_count(unrelated, &count) == ok && count == 4);
+  assert(objc3_generic_map_release(unrelated) == ok);
+  unrelated = nullptr;
+  assert(objc3_generic_array_count(a, &count) == ok && count == 3);
+  assert(objc3_generic_array_count(b, &count) == ok && count == 3);
+  const int expected_keys[] = {3, 1, 2}, expected_values[] = {32, 10, 20};
+  for (int i = 0; i < 3; ++i) {
+    Payload key{}, value{};
+    assert(objc3_generic_array_get(a, i, &key) == ok && key.value == expected_keys[i]);
+    assert(objc3_generic_array_get(b, i, &value) == ok && value.value == expected_values[i]);
+    Destroy(&key);
+    Destroy(&value);
+  }
+  assert(objc3_generic_array_release(a) == ok && objc3_generic_array_release(b) == ok);
+  ledger.Balanced();
+}
+
 void BulkReads() {
   ledger.Reset();
   auto descriptor = Map();
@@ -1362,6 +1450,7 @@ int main() {
   ArrayOrdering();
   ArrayQueries();
   ArrayReentry();
+  PairedArrays();
   BulkReads();
   Reentry();
   ledger.Balanced();

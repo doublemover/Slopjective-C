@@ -2,6 +2,8 @@
 #define OBJC3_COLLECTIONS_H
 
 #include "core.h"
+#include "errors.h"
+#include "text.h"
 #include <objc3c/runtime/objc3_collections.h>
 
 #define OBJC3_COLLECTIONS_MODULE_SEMVER_MAJOR 2u

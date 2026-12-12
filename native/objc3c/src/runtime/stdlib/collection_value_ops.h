@@ -5,6 +5,13 @@
 #include <span>
 
 namespace objc3c::runtime::stdlib_runtime {
+// Pin both buffers before invoking any user operations.
+using PairVisitor = objc3_generic_collection_status (*)(const void *, const void *, void *);
+objc3_generic_collection_status VisitArrayPairs(
+    objc3_generic_array_t left, const objc3_value_ops &left_ops,
+    objc3_generic_array_t right, const objc3_value_ops &right_ops,
+    PairVisitor visit, void *context);
+
 // The caller pins the sources until this transaction completes.
 objc3_generic_collection_status CopyToArray(const objc3_value_ops &ops,
     std::span<const void *const> sources, objc3_generic_array_t *out);

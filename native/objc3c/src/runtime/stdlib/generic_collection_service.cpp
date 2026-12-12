@@ -890,6 +890,23 @@ Status ArraySnapshot(objc3_generic_array_t handle, objc3_generic_array_t *out,
 } catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
   catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
 
+Status PinPair(Array &array, objc3_generic_array_t target, objc3_generic_array_t donor,
+               std::shared_ptr<Buffer> &before, std::shared_ptr<Buffer> &input,
+               std::uint64_t &generation) {
+  if (target == donor) {
+    auto status = Snapshot(array, before, generation);
+    input = before;
+    return status;
+  }
+  if (!ArrayStorage().With(donor, kArrayKind, [&](Array &other) {
+        std::scoped_lock lock(array.mutex, other.mutex);
+        before = array.buffer;
+        generation = array.generation;
+        input = other.buffer;
+      })) return InspectArray(donor);
+  return before && input ? OBJC3_GENERIC_COLLECTION_OK : OBJC3_GENERIC_COLLECTION_STALE_HANDLE;
+}
+
 enum class ArrayEdit { Replace, Append, Concat };
 
 Status EditFrom(objc3_generic_array_t target, objc3_generic_array_t donor,
@@ -899,20 +916,8 @@ Status EditFrom(objc3_generic_array_t target, objc3_generic_array_t donor,
   if (!ArrayStorage().With(target, kArrayKind, [&](Array &array) {
     std::shared_ptr<Buffer> before, input;
     std::uint64_t generation = 0;
-    if (target == donor) {
-      status = Snapshot(array, before, generation);
-      if (status != OBJC3_GENERIC_COLLECTION_OK) return;
-      input = before;
-    } else if (!ArrayStorage().With(donor, kArrayKind, [&](Array &other) {
-      std::scoped_lock lock(array.mutex, other.mutex);
-      before = array.buffer;
-      generation = array.generation;
-      input = other.buffer;
-    })) {
-      status = InspectArray(donor);
-      return;
-    }
-    if (!before || !input) return;
+    status = PinPair(array, target, donor, before, input, generation);
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return;
     if (edit != ArrayEdit::Replace) {
       start = before->count;
       count = input->count;
@@ -934,6 +939,25 @@ Status EditFrom(objc3_generic_array_t target, objc3_generic_array_t donor,
 } catch (const std::bad_alloc &) { return OBJC3_GENERIC_COLLECTION_OUT_OF_MEMORY; }
   catch (...) { return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT; }
 }  // namespace
+
+Status storage::VisitArrayPairs(objc3_generic_array_t left, const objc3_value_ops &left_ops,
+                                objc3_generic_array_t right, const objc3_value_ops &right_ops,
+                                PairVisitor visit, void *context) {
+  std::shared_ptr<Buffer> a, b;
+  std::uint64_t generation = 0;
+  Status status = OBJC3_GENERIC_COLLECTION_STALE_HANDLE;
+  if (!ArrayStorage().With(left, kArrayKind, [&](Array &array) {
+        status = PinPair(array, left, right, a, b, generation);
+      })) return InspectArray(left);
+  if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  if (a->count != b->count || !SameOperations(a->ops, left_ops) ||
+      !SameOperations(b->ops, right_ops)) return OBJC3_GENERIC_COLLECTION_INVALID_ARGUMENT;
+  for (std::size_t i = 0; i < a->count; ++i) {
+    status = visit(a->At(i), b->At(i), context);
+    if (status != OBJC3_GENERIC_COLLECTION_OK) return status;
+  }
+  return OBJC3_GENERIC_COLLECTION_OK;
+}
 
 Status storage::CopyToArray(const objc3_value_ops &ops,
     std::span<const void *const> sources, objc3_generic_array_t *out) {

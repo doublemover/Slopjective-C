@@ -67,6 +67,25 @@ objc3_service_status objc3_generic_i64_compare(
 objc3_service_status objc3_generic_text_compare(
     const void *left, const void *right, void *context, int *out_order);
 
+/* Read both arrays at one instant. Counts and descriptors must match.
+ * The first occurrence fixes a key's position, the last supplies its value.
+ * Paired extraction returns two independently owned arrays from one map
+ * version. Output slots must be distinct. Failure returns no partial pair. */
+objc3_generic_collection_status objc3_generic_map_from_arrays(
+    const objc3_generic_map_descriptor *descriptor, objc3_generic_array_t keys,
+    objc3_generic_array_t values, objc3_generic_map_t *out_map);
+objc3_generic_collection_status objc3_generic_map_entries(
+    objc3_generic_map_t map, objc3_generic_array_t *out_keys,
+    objc3_generic_array_t *out_values);
+/* Deduplicate or count a pinned array in first-occurrence order. Frequency
+ * maps use the supplied key operations and signed 64-bit counts. */
+objc3_generic_collection_status objc3_generic_set_from_array(
+    const objc3_generic_set_descriptor *descriptor, objc3_generic_array_t array,
+    objc3_generic_set_t *out_set);
+objc3_generic_collection_status objc3_generic_array_frequencies(
+    const objc3_generic_set_descriptor *descriptor, objc3_generic_array_t array,
+    objc3_generic_map_t *out_map);
+
 /* Each read uses one immutable version. Keys, values and set elements
  * follow iteration order. Lookup preserves input order and duplicates.
  * Missing keys return NOT_FOUND without publishing an array. Release each

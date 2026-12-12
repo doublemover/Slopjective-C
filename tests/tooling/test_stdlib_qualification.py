@@ -51,7 +51,7 @@ def test_failed_library_gate_replaces_success_and_reclaims_temporary_files(
     fixture = sdk / 'share/objc3c/examples/stdlib'
     fixture.mkdir(parents=True)
     (sdk / 'objc3-sdk.json').write_text(json.dumps({'seal_sha256': 'a' * 64}))
-    for name in ('provider.h', 'provider.m', 'client.m', 'factory-contract.m', 'system-contract.m'):
+    for name in qualification.STDLIB_SOURCES:
         (fixture / name).write_text('fixture')
     output = tmp_path / 'evidence'
     output.mkdir()
@@ -96,7 +96,7 @@ def test_development_headers_use_only_one_module_map(tmp_path, monkeypatch):
     (sdk / 'objc3-sdk.json').write_text(json.dumps({'seal_sha256': 'a' * 64}))
     (sdk / 'bin/clang').write_text('compiler')
     (sdk / 'lib/libobjc3_runtime_services.a').write_text('library')
-    for name in ('provider.h', 'provider.m', 'client.m', 'factory-contract.m', 'system-contract.m'):
+    for name in qualification.STDLIB_SOURCES:
         (fixture / name).write_text('fixture')
 
     def run(argv, **kwargs):
@@ -108,3 +108,15 @@ def test_development_headers_use_only_one_module_map(tmp_path, monkeypatch):
     monkeypatch.setattr(qualification.subprocess, 'run', run)
     with pytest.raises(ValueError, match='standard library failed'):
         qualification.qualify(sdk, tmp_path / 'results', include_root=includes, fixture=fixture)
+
+@pytest.mark.parametrize('code,stdout,stderr', [
+    (0, b'unexpected', b''), (0, b'', b'warning'), (-11, b'', b''), (1, b'', b''),
+])
+def test_frequency_example_checks_exact_process_result(tmp_path, monkeypatch, code, stdout, stderr):
+    monkeypatch.setattr(qualification.subprocess, 'run', lambda *args, **kwargs:
+                        SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr))
+    commands = []
+    with pytest.raises(ValueError, match='frequency example failed: empty'):
+        qualification.check_frequencies(tmp_path / 'program', tmp_path, {}, commands)
+    assert commands[0]['exit_code'] == code
+    assert (tmp_path / 'frequencies-empty.log').read_bytes() == stdout + stderr

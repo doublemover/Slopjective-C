@@ -69,7 +69,24 @@ static void text_array_snapshot(void) {
   assert(objc3_generic_array_create(ops, query, 3, &labels) == 0);
   assert(objc3_generic_array_gather(labels, order_indices, 3, &reordered) == 0);
   assert(objc3_generic_array_sorted(labels, objc3_generic_text_compare, 0, &sorted) == 0);
+  objc3_generic_set_t distinct = 0;
+  assert(objc3_generic_set_from_array(objc3_generic_text_set_descriptor(), labels, &distinct) == 0);
+  assert(objc3_generic_set_count(distinct, &matches) == 0 && matches == 2);
+  assert(objc3_generic_set_release(distinct) == 0);
+  objc3_generic_map_t histogram = 0, restored = 0;
+  assert(objc3_generic_array_frequencies(objc3_generic_text_set_descriptor(), labels, &histogram) == 0);
   assert(objc3_generic_array_release(labels) == 0);
+  objc3_generic_array_t names = 0, amounts = 0;
+  assert(objc3_generic_map_entries(histogram, &names, &amounts) == 0);
+  assert(objc3_generic_map_release(histogram) == 0);
+  assert(objc3_generic_map_from_arrays(&counts, names, amounts, &restored) == 0);
+  assert(objc3_generic_array_release(names) == 0);
+  assert(objc3_generic_array_release(amounts) == 0);
+  int64_t frequency = 0;
+  int present_key = 0;
+  assert(objc3_generic_map_lookup(restored, words + 1, &present_key, &frequency) == 0 &&
+         present_key && frequency == 2);
+  assert(objc3_generic_map_release(restored) == 0);
   for (int i = 0; i < 3; ++i) {
     objc3_text_v2_t a = 0, b = 0;
     assert(objc3_generic_array_get(reordered, i, &a) == 0);

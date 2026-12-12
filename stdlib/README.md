@@ -153,11 +153,36 @@ buffer stays unchanged.
 
 `objc3_generic_map_keys`, `objc3_generic_map_values` and
 `objc3_generic_set_elements` copy entries in iteration order. Each call
-pins one version even if a callback edits the source. To read matching keys
-and values while another thread is writing, first take a private map
-snapshot and perform both reads on it. Release returned arrays with
-`objc3_generic_array_release`. Their elements remain valid after the map
-or set is released.
+pins one version even if a callback edits the source. Use
+`objc3_generic_map_entries` to read matching keys and values together.
+Both arrays come from the same version and remain valid after the map is
+released. Release each with `objc3_generic_array_release`.
+
+### Building collections from arrays
+
+`objc3_generic_map_from_arrays` pairs keys and values by position. The arrays
+must have equal lengths and their element descriptors must match the map.
+Repeated keys keep their first position and take the last value.
+`objc3_generic_set_from_array` keeps the first occurrence of each element.
+For counts, pass a set descriptor and the input array to
+`objc3_generic_array_frequencies`. The resulting map stores signed 64-bit
+counts in first-seen key order.
+
+The [frequency example](../tests/clang_foundation/stdlib/frequencies.objc3)
+imports only `objc3.collections`. It sorts counts in descending order and
+uses the resulting indices to print labels, preserving input order for ties.
+Build it with a development SDK containing collections 2.1.0.
+
+```sh
+"$OBJC3C_SDK_ROOT/bin/objc3c" \
+  "$OBJC3C_SDK_ROOT/share/objc3c/examples/stdlib/frequencies.objc3" \
+  -fmodules -fmodules-cache-path=./modules -O2 -Wall -Wextra -Werror \
+  "$OBJC3C_SDK_ROOT/lib/libobjc3_runtime_services.a" -lstdc++ -pthread -o frequencies
+./frequencies café 茶 café '🍐' 茶 café
+```
+
+Each output line contains a count, a tab and the original label. The example
+prints three occurrences of café, two of 茶 and one of 🍐.
 
 ### Generic array ownership
 

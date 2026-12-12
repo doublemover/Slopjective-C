@@ -86,6 +86,8 @@
       "implemented": [
         "typed i32 arrays/maps/sets",
         "runtime text ownership descriptors and content-based keys",
+        "paired map reads and construction from parallel arrays",
+        "ordered set construction and frequency counts from arrays",
         "bulk membership, ordered key and value arrays and all-or-nothing lookup",
         "indexed generic text, i32 and i64 keys with ordered snapshot iteration",
         "atomic array range edits and ordered bulk snapshots",
