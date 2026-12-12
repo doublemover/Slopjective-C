@@ -286,6 +286,49 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
             'offline': True, 'stale_identity_rejected': True}
 
 
+def qualify_mixed_workspace(sdk: Path, root: Path, providers: list) -> dict:
+    """Compile a local re-exporter over two relocated providers and republish the closure."""
+    example = sdk / 'share/objc3c/examples/packages'
+    for name in ('app', 'top'):
+        shutil.copytree(example / name, root / name)
+    config = json.loads((example / 'workspace.json').read_bytes())
+    config['packages'] = ['top/package.json']
+    config['binary_packages'] = [{'directory': path.relative_to(root).as_posix(), 'content_sha256': sha}
+                                 for path, sha in providers]
+    workspace = root / 'mixed.json'
+    packages.write_json(workspace, config)
+    output = root / 'mixed build'
+    cold = build_graph(sdk, workspace, output, 'O2')
+    warm = build_graph(sdk, workspace, output, 'O2')
+    imported = sorted(name for name, node in cold['nodes'].items() if 'binary_sha256' in node)
+    if (imported != ['fixture.Leaf', 'fixture.Left', 'fixture.Right'] or
+            any('argv' in cold['nodes'][name] for name in imported) or
+            not all(node['reused'] for node in warm['nodes'].values()) or
+            cold['executable_sha256'] != warm['executable_sha256']):
+        raise ValueError('mixed package build did not reuse its verified providers and local compilation')
+    selected = {}
+    for side, (_, expected) in zip(('Left', 'Right'), providers, strict=True):
+        name = 'fixture.' + side
+        subset = packages.publish(sdk, output, root / 'combined', selections=[(name, side.lower() + '-v1')])
+        if subset['content_sha256'] != expected:
+            raise ValueError('selective publication changed the installed closure: ' + name)
+        selected[name] = expected
+    published = packages.publish(sdk, output, root / 'combined')
+    shutil.rmtree(output)
+    shutil.rmtree(root / 'top')
+    client = root / 'app/application.json'
+    app = dict(config['application'])
+    del app['root']
+    packages.write_json(client, {**app, 'schema': packages.CONSUMER})
+    final = packages.consume(sdk, Path(published['package']), published['content_sha256'], client,
+                             root / 'combined consumer')
+    if final['modules'] != cold['order'] or final['provider_compilations']:
+        raise ValueError('republished mixed closure lost an installed dependency')
+    return {'status': 'PASS', 'binary_modules': imported, 'warm_reuse': sorted(warm['nodes']),
+            'content_sha256': published['content_sha256'], 'republished_modules': final['modules'],
+            'selected_publications': selected}
+
+
 def qualify_composition(sdk: Path, output: Path) -> dict:
     """Build independent publishers and link their shared native provider once."""
     with tempfile.TemporaryDirectory(prefix="objc3 composed 'packages ") as temporary:
@@ -336,6 +379,7 @@ def qualify_composition(sdk: Path, output: Path) -> dict:
                 result['module_package_content_sha256'] != expected or len(objects) != len(expected)):
             raise ValueError('composed consumer did not link the expected unique provider objects')
 
+        mixed = qualify_mixed_workspace(sdk, root, [primary, additional])
         locked = qualify_locked_build(sdk, root, application, [primary, additional], expected)
         # The presence of the left closure cannot expose its public path when
         # the client imports only the right closure's private dependency.
@@ -356,6 +400,7 @@ def qualify_composition(sdk: Path, output: Path) -> dict:
         packages.write_json(output / 'composition-consumer.json', result)
         return {'status': 'PASS', 'packages': result['package_content_sha256s'],
                 'module_packages': expected, 'linked_objects': len(objects), 'locked_build': locked,
+                'mixed_workspace': mixed,
                 'relocated': True, 'producer_sources_removed': True, 'private_visibility_rejected': True}
 
 

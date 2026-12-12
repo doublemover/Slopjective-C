@@ -18,6 +18,7 @@ import pytest
 
 from scripts.objc3c_toolchain import binary_packages as packages
 from scripts.objc3c_toolchain import package_registry as registry
+from scripts.objc3c_toolchain import source_graph as graph
 
 
 def test_installed_shared_library_accepts_one_versioned_soname_without_a_development_link(tmp_path):
@@ -887,3 +888,173 @@ def test_lock_resolution_requires_explicit_choice_for_overlapping_providers(bund
         registry.make_lock(*args, [('fixture.Leaf', signature), ('fixture.Top', alternate)], resolve=True)
     chosen = registry.make_lock(*args, [('fixture.Leaf', alternate)], resolve=True)
     assert chosen['providers'] == {**dict(pins), 'fixture.Leaf': alternate}
+
+
+@pytest.fixture
+def mixed_workspace(bundle, tmp_path):
+    root, _, signature = bundle
+    mode = {'language': 'objective-c++', 'standard': 'c++20', 'ownership': 'arc'}
+    local = tmp_path / 'local'
+    local.mkdir()
+    (local / 'library.mm').write_text('@import fixture.Top;\n')
+    package = {'schema': graph.PACKAGE, 'name': 'Local', 'package': 'local-v1', 'source': 'library.mm',
+               **mode, 'provider_ownership': 'arc', 'exports': ['*'], 'dependencies': [
+                   {'name': 'fixture.Top', 'package': 'top-v1', 'visibility': 'private'}]}
+    (local / 'package.json').write_text(json.dumps(package))
+    client = tmp_path / 'client'
+    client.mkdir()
+    (client / 'main.mm').write_text('@import Local;\nint main() { return 0; }')
+    data = {'schema': graph.WORKSPACE, 'packages': ['local/package.json'],
+            'binary_packages': [{'directory': root.name, 'content_sha256': signature}],
+            'application': {'root': 'client', 'source': 'main.mm', **mode, 'dependencies': [
+                {'name': 'Local', 'package': 'local-v1', 'visibility': 'private'}]}}
+    workspace = tmp_path / 'workspace.json'
+    workspace.write_text(json.dumps(data))
+    return workspace
+
+
+def test_mixed_workspace_plan_keeps_binary_identity_and_import_boundaries(mixed_workspace, bundle, tmp_path):
+    root, _, signature = bundle
+    plan = graph.workspace_plan(mixed_workspace)
+    assert plan['selected'] == ['fixture.Leaf', 'fixture.Top', 'Local']
+    assert plan['packages']['Local']['visible_imports'] == ['fixture.Leaf', 'fixture.Top']
+    assert plan['application']['visible_imports'] == ['Local']
+    top = plan['packages']['fixture.Top']
+    assert top['binary_sha256'] == signature and 'source' not in top
+    assert top['interface'] == f'{root.name}/modules/fixture.Top/fixture.Top.objc3i'
+    assert str(tmp_path) not in json.dumps(plan)
+    moved = tmp_path / 'moved'
+    moved.mkdir()
+    for path in (root, tmp_path / 'local', tmp_path / 'client', mixed_workspace):
+        path.rename(moved / path.name)
+    assert graph.workspace_plan(moved / mixed_workspace.name) == plan
+
+
+@pytest.mark.parametrize('change, diagnostic', [
+    ('missing', 'cannot be resolved'), ('hash', 'identity|content'), ('unknown', 'expected fields'),
+    ('duplicate', 'duplicate'), ('collision', 'duplicate source'), ('mode', 'standard lock'),
+    ('ownership', 'ownership lock'), ('damaged', 'artifact hash'), ('outside', 'relative path'),
+    ('malformed', 'must be an array'), ('extra-file', 'unlisted'), ('symlink', 'symlinked'),
+])
+def test_mixed_workspace_preflight(mixed_workspace, bundle, change, diagnostic):
+    root, _, _ = bundle
+    doc = json.loads(mixed_workspace.read_text())
+    entry = doc['binary_packages'][0]
+    if change == 'missing':
+        doc['binary_packages'] = []
+    elif change == 'hash':
+        entry['content_sha256'] = '0' * 64
+    elif change == 'unknown':
+        entry['override'] = True
+    elif change == 'duplicate':
+        doc['binary_packages'].append(entry)
+    elif change in ('mode', 'ownership', 'collision'):
+        path = mixed_workspace.parent / 'local/package.json'
+        local = json.loads(path.read_text())
+        if change == 'mode':
+            local['standard'] = 'c++23'
+        elif change == 'ownership':
+            local.update(ownership='mrc', provider_ownership='mrc')
+        else:
+            local['name'] = 'fixture.Top'
+        path.write_text(json.dumps(local))
+    elif change == 'damaged':
+        (root / 'modules/fixture.Leaf/module.o').write_bytes(b'changed')
+    elif change == 'outside':
+        entry['directory'] = str(root)
+    elif change == 'malformed':
+        doc['binary_packages'] = entry
+    elif change == 'extra-file':
+        (root / 'extra').touch()
+    elif change == 'symlink':
+        (root.parent / 'alias').symlink_to(root)
+        entry['directory'] = 'alias'
+    mixed_workspace.write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match=diagnostic):
+        graph.workspace_plan(mixed_workspace)
+
+
+def test_mixed_workspace_stages_verified_copies_and_repairs_output(mixed_workspace, bundle, tmp_path):
+    root, _, _ = bundle
+    config = graph.load_graph(mixed_workspace)['packages']['fixture.Leaf']
+    output = tmp_path / 'output'
+    name = 'modules/fixture.Leaf/module.o'
+    (output / name).parent.mkdir(parents=True)
+    cold = graph.stage_binary(config, output, {})
+    assert not cold['reused'] and 'argv' not in cold
+    assert graph.stage_binary(config, output, cold)['reused']
+    (output / name).write_bytes(b'changed')
+    assert not graph.stage_binary(config, output, cold)['reused']
+    assert (output / name).read_bytes() == b'native-object'
+    (root / name).write_bytes(b'changed')
+    with pytest.raises(ValueError, match='changed during staging'):
+        graph.stage_binary(config, output, cold)
+    assert (output / name).read_bytes() == b'native-object'
+
+
+@pytest.mark.parametrize('change', ['target', 'seal_sha256', 'optimization', 'output'])
+def test_mixed_workspace_rejects_incompatible_build_before_compilation(
+        mixed_workspace, bundle, tmp_path, monkeypatch, change):
+    root, manifest, _ = bundle
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    identity = {'target': manifest['target'], 'seal_sha256': manifest['sdk_seal']}
+    if change in identity:
+        identity[change] = 'other'
+    (sdk / 'objc3-sdk.json').write_text(json.dumps(identity))
+    monkeypatch.setattr(graph, 'verify_installed_sdk', lambda *a, **kw: None)
+    monkeypatch.setattr(graph, '_build_nodes', lambda *a, **kw: pytest.fail('unexpected compilation'))
+    output = (root if change == 'output' else tmp_path) / 'build'
+    with pytest.raises(ValueError, match='seal and target|optimization differs|separate'):
+        graph.build_graph(sdk, mixed_workspace, output, 'O0' if change == 'optimization' else 'O2')
+    assert not (output / 'build-report.json').exists()
+
+
+@pytest.fixture
+def publishable_graph(bundle, tmp_path, monkeypatch):
+    root, manifest, _ = bundle
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    monkeypatch.setattr(packages, 'sdk_identity', lambda _: {
+        'target': manifest['target'], 'seal_sha256': manifest['sdk_seal']})
+    build = tmp_path / 'build'
+    shutil.copytree(root / 'modules', build / 'modules')
+    inventory = {**manifest, 'schema': 'objc3c.package-installation.v4',
+                 'application_mode': {key: manifest['packages'][0][key] for key in packages.MODE}}
+    inventory['content_sha256'] = packages.content_hash(inventory)
+    packages.write_json(build / 'package-installation.json', inventory)
+    packages.write_json(build / 'build-report.json', {
+        'schema': graph.REPORT, 'status': 'PASS', 'installation': inventory})
+    return sdk, build, tmp_path / 'published'
+
+
+def test_selective_publication_is_reproducible_and_excludes_unselected_modules(publishable_graph, bundle):
+    leaf, top = ('fixture.Leaf', 'leaf-v1'), ('fixture.Top', 'top-v1')
+    subset = packages.publish(*publishable_graph, selections=[leaf])
+    path = Path(subset['package'])
+    assert not (path / 'modules/fixture.Top').exists()
+    assert list(packages.package_rows(packages.verify_package(path, subset['content_sha256']))) == ['fixture.Leaf']
+    assert packages.publish(*publishable_graph, selections=[leaf]) == subset
+    complete = packages.publish(*publishable_graph)
+    assert complete['content_sha256'] == bundle[2] != subset['content_sha256']
+    for roots in ([top], [top, leaf], [leaf, top]):
+        assert packages.publish(*publishable_graph, selections=roots) == complete
+
+
+@pytest.mark.parametrize('roots, diagnostic', [
+    ([('fixture.Top', 'wrong')], 'identity lock'),
+    ([('Missing', 'leaf-v1')], 'identity lock'),
+    ([('fixture.Top', 'top-v1')] * 2, 'duplicate publication'),
+])
+def test_selective_publication_rejects_unresolved_and_duplicate_roots(publishable_graph, roots, diagnostic):
+    with pytest.raises(ValueError, match=diagnostic):
+        packages.publish(*publishable_graph, selections=roots)
+    assert not publishable_graph[2].exists()
+
+
+def test_selective_publication_checks_the_entire_build_before_filtering(publishable_graph):
+    _, build, store = publishable_graph
+    (build / 'modules/fixture.Top/module.o').write_bytes(b'changed')
+    with pytest.raises(ValueError, match='artifact hash'):
+        packages.publish(*publishable_graph, selections=[('fixture.Leaf', 'leaf-v1')])
+    assert not store.exists()

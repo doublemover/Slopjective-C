@@ -409,26 +409,30 @@ def read_archive(source: Path, expected: str, *, candidate: Path | None = None) 
     return manifest
 
 
+def selected_roots(rows: dict, selections: list[tuple[str, str]], operation: str) -> list[str]:
+    roots = set()
+    for name, package in selections:
+        if name not in rows or rows[name]['module']['package_identity'] != package:
+            raise ValueError(f'{operation} module identity lock cannot be resolved: ' + name)
+        if name in roots:
+            raise ValueError(f'duplicate {operation} module lock: ' + name)
+        roots.add(name)
+    return sorted(roots)
+
+
 def inspect(source: Path, expected: str, selections: list[tuple[str, str]]) -> dict:
     if source.is_symlink():
         raise ValueError('binary package input cannot be a symbolic link')
     manifest = read_archive(source, expected) if source.is_file() else verify_package(source, expected)
     rows = package_rows(manifest)
-    roots = set()
-    for name, package in selections:
-        if name not in rows or rows[name]['module']['package_identity'] != package:
-            raise ValueError('inspection module identity lock cannot be resolved: ' + name)
-        if name in roots:
-            raise ValueError('duplicate inspection module lock: ' + name)
-        roots.add(name)
-    selected = sorted(roots)
+    selected = selected_roots(rows, selections, 'inspection')
     order = closure(rows, selected or sorted(rows))
     return {'schema': 'objc3c.binary-package-inspection.v1', 'status': 'PASS', 'content_sha256': expected,
             'sdk_seal': manifest['sdk_seal'], 'target': manifest['target'], 'optimization': manifest['optimization'],
             'roots': selected, 'modules': [rows[name] for name in order]}
 
 
-def publish(sdk: Path, build: Path, store: Path) -> dict:
+def publish(sdk: Path, build: Path, store: Path, *, selections: list[tuple[str, str]] | None = None) -> dict:
     sdk, build, store = sdk.resolve(strict=True), build.resolve(strict=True), store.resolve()
     disjoint(store, sdk, build)
     identity = sdk_identity(sdk)
@@ -443,10 +447,15 @@ def publish(sdk: Path, build: Path, store: Path) -> dict:
             raise ValueError('publication requires a completed, matching source build inventory')
         manifest = {key: inventory[key] for key in ('sdk_seal', 'target', 'optimization', 'packages')}
         manifest['schema'] = SCHEMA
-        package_rows(manifest)
+        rows = package_rows(manifest)
         if manifest['sdk_seal'] != identity['seal_sha256'] or manifest['target'] != identity['target']:
             raise ValueError('binary publication requires the exact producing SDK')
+        roots = selected_roots(rows, selections or [], 'publication')
         verify_files(build, manifest, exact=False)
+        if roots:
+            # Preserve the verified build order even if callers reverse their root arguments.
+            included = set(closure(rows, roots))
+            manifest['packages'] = [row for name, row in rows.items() if name in included]
         destination = copy_package(build, manifest, store, before_publish=lambda: sdk_identity(sdk))
         return {'status': 'PASS', 'content_sha256': content_hash(manifest), 'package': str(destination)}
 
@@ -624,6 +633,8 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='command', required=True)
     publication = commands.add_parser('publish')
     publication.add_argument('--build-dir', type=Path, required=True)
+    publication.add_argument('--module', nargs=2, metavar=('NAME', 'PACKAGE'), action='append', default=[],
+                             help='publish this module and its dependency closure, repeat for more roots')
     publication.add_argument('--store', type=Path, required=True)
     export = commands.add_parser('export', help='write a deterministic ZIP from a verified package directory')
     inspection = commands.add_parser('inspect', help='show a verified package or a selected module closure')
@@ -685,7 +696,7 @@ def main(argv=None):
                            else Path(__file__).resolve().parents[3])
                 sdk = Path(os.environ.get('OBJC3C_SDK_ROOT') or default)
             if args.command == 'publish':
-                result = publish(sdk, args.build_dir, args.store)
+                result = publish(sdk, args.build_dir, args.store, selections=args.module)
             elif args.command == 'restore':
                 result = package_registry.restore(sdk, args.lock_file, args.store, offline=args.offline)
             elif args.command == 'build':

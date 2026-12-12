@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import tempfile
 import subprocess
 import sys
 import time
@@ -134,16 +136,79 @@ def validate_exports(values) -> list[str]:
     return sorted(values)
 
 
+def binary_inventory(root: Path, entries: list) -> tuple[dict, dict]:
+    """Verify complete installed closures before combining them with local declarations."""
+    if not isinstance(entries, list):
+        raise ValueError('binary_packages must be an array of installed package locks')
+    if not entries:
+        return {}, {}
+    # The standalone package verifier also imports the workspace mode validators.
+    if __package__:
+        from .binary_packages import merge_modules, package_rows, verify_package
+    else:
+        from binary_packages import merge_modules, package_rows, verify_package
+
+    rows, owners, manifests = {}, {}, {}
+    for entry in entries:
+        fields(entry, {'directory', 'content_sha256'}, 'installed package lock')
+        directory = within(root, entry['directory'], 'installed package', directory=True)
+        if directory in manifests or (root / entry['directory']).is_symlink():
+            raise ValueError('duplicate or symlinked installed package directory')
+        signature = entry['content_sha256']
+        manifest = verify_package(directory, signature)
+        manifests[directory] = signature
+        incoming = package_rows(manifest)
+        merge_modules(rows, incoming)
+        for name in incoming:
+            owners.setdefault(name, (directory, signature, manifest))
+    providers = {}
+    for name, row in rows.items():
+        directory, signature, manifest = owners[name]
+        providers[name] = {**row, 'name': name, 'root': directory,
+                           'manifest': directory / 'package.json',
+                           'input': directory / 'modules' / name / (name + '.objc3i'),
+                           'package': row['module']['package_identity'], 'binary_sha256': signature,
+                           'sdk_seal': manifest['sdk_seal'], 'target': manifest['target'],
+                           'optimization': manifest['optimization']}
+    return providers, manifests
+
+
+def stage_binary(config: dict, output: Path, saved: dict) -> dict:
+    """Materialize only the selected native module, preserving the installation layout."""
+    tick = time.monotonic()
+    files = config['artifacts']
+    expected = {str(output / name): sha for name, sha in files.items()}
+    dependencies = {str(config['root'] / name): sha for name, sha in files.items()}
+    key = config['binary_sha256']
+    reused = (saved.get('outputs') == expected and saved.get('dependencies') == dependencies
+              and reusable(saved, key))
+    if not reused:
+        with tempfile.TemporaryDirectory(dir=output) as scratch:
+            for name, signature in files.items():
+                candidate = Path(scratch) / Path(name).name
+                shutil.copyfile(config['root'] / name, candidate)
+                if digest(candidate) != signature:
+                    raise ValueError('installed package changed during staging: ' + name)
+            for name in files:
+                (Path(scratch) / Path(name).name).replace(output / name)
+    return {'key': key, 'binary_sha256': key, 'reused': reused, 'outputs': expected,
+            'dependencies': dependencies, 'elapsed_seconds': round(time.monotonic() - tick, 6)}
+
+
 def load_graph(workspace: Path) -> dict:
     workspace = workspace.resolve(strict=True)
     data, workspace_hash = _read_manifest(workspace)
-    fields(data, {'schema', 'packages', 'application'}, 'workspace')
+    optional = {'binary_packages'} if isinstance(data, dict) and 'binary_packages' in data else set()
+    fields(data, {'schema', 'packages', 'application'} | optional, 'workspace')
     if data['schema'] != WORKSPACE or not isinstance(data['packages'], list):
         raise ValueError('unsupported source workspace schema')
     root = workspace.parent
-    packages = {}
-    source_roots = []
+    packages, installed = binary_inventory(root, data.get('binary_packages', []))
+    source_roots = list(installed)
     manifests = {workspace: workspace_hash}
+    for directory in installed:
+        manifest_path = directory / 'package.json'
+        manifests[manifest_path] = digest(manifest_path)
     for name in data['packages']:
         path = within(root, name, 'package manifest')
         config, manifest_hash = _read_manifest(path)
@@ -218,7 +283,7 @@ def load_graph(workspace: Path) -> dict:
     visited.clear()
     visit_edges(APP, app)
     return {'workspace': workspace, 'packages': packages, 'application': app,
-            'order': ordered, 'manifests': manifests}
+            'order': ordered, 'manifests': manifests, 'installed': installed}
 
 
 def source_inputs(root: Path) -> dict:
@@ -243,7 +308,7 @@ def build_graph(sdk: Path, workspace: Path, output: Path, optimization='O2', *, 
         raise ValueError('optimization must be O0 or O2')
     # Build directories may live in the workspace, but never inside (or above)
     # a source root. Protect unused packages as well as the selected closure.
-    protected = [sdk, graph['application']['root'],
+    protected = [sdk, graph['application']['root'], *graph['installed'],
                  *[config['root'] for config in graph['packages'].values()]]
     for source in protected:
         if output.is_relative_to(source) or source.is_relative_to(output):
@@ -301,7 +366,11 @@ def _workspace_plan(graph: dict) -> dict:
         if 'provider_language' in config:
             packages[name]['provider_language'] = config['provider_language']
         packages[name]['manifest'] = config['manifest'].relative_to(root).as_posix()
-        packages[name]['source'] = config['input'].relative_to(root).as_posix()
+        if 'binary_sha256' in config:
+            packages[name]['binary_sha256'] = config['binary_sha256']
+            packages[name]['interface'] = config['input'].relative_to(root).as_posix()
+        else:
+            packages[name]['source'] = config['input'].relative_to(root).as_posix()
         packages[name]['visible_imports'] = visible_imports(config['dependencies'])
         packages[name]['reexports'] = reexports[name]
     plan = {'schema': 'objc3c.source-workspace-plan.v1', 'status': 'PASS',
@@ -353,7 +422,14 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int) -
     packages, app = graph['packages'], graph['application']
     configs = {name: packages[name] for name in graph['order']}
     configs[APP] = app
-    inputs = {name: source_inputs(config['root']) for name, config in configs.items()}
+    for name, config in configs.items():
+        if 'binary_sha256' in config:
+            if config['sdk_seal'] != seal or config['target'] != target:
+                raise ValueError('installed provider requires the exact producing SDK seal and target: ' + name)
+            if config['optimization'] != optimization:
+                raise ValueError('installed provider optimization differs from the workspace: ' + name)
+    inputs = {name: source_inputs(config['root']) for name, config in configs.items()
+              if 'binary_sha256' not in config}
     recipe = hashes([Path(__file__), Path(__file__).with_name('sdk_example.py')])
     directories = {name: output / 'modules' / name for name in graph['order']}
     paths = {name: directories[name] / (name + '.objc3i') for name in directories}
@@ -363,6 +439,8 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int) -
     directories[APP].mkdir(exist_ok=True)
 
     def compile_node(name, config, imported_identities):
+        if 'binary_sha256' in config:
+            return stage_binary(config, output, previous.get(name, {})), config['module'], None
         directory = directories[name]
         obj, depfile = directory / 'module.o', directory / 'module.d'
         command = [str(sdk / 'bin/objc3c'), str(config['input']),
@@ -490,11 +568,20 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int) -
     if hashes(graph['manifests']) != {str(path): sha for path, sha in graph['manifests'].items()}:
         raise ValueError('workspace/package manifests changed during compilation')
     for name, config in configs.items():
-        node, _, (flags, modules, interfaces) = built[name]
+        node, _, lookup = built[name]
+        if lookup is None:
+            if not reusable(node, config['binary_sha256']):
+                raise ValueError('installed provider changed during compilation: ' + name)
+            continue
+        flags, modules, interfaces = lookup
         if (source_inputs(config['root']) != inputs[name] or not reusable(node, node['key'])
                 or discover_lookup(sdk, config, flags, target, output, directories[name], env, modules, interfaces)
                 != node['header_lookup']):
             raise ValueError(f'package inputs or products changed during compilation: {name}')
+    if graph['installed']:
+        current = load_graph(graph['workspace'])
+        if current['installed'] != graph['installed'] or current['manifests'] != graph['manifests']:
+            raise ValueError('installed package selection changed during compilation')
     verify()
     # Relocatable installation inventory: identities and direct visibility locks
     # accompany content hashes of each installed object/interface/sidecar.
