@@ -260,8 +260,10 @@ objc3c-package restore --workspace workspace.json --jobs 4
 objc3c-package restore --workspace workspace.json --jobs 4 --offline
 ```
 
-Restore defaults to one worker. With multiple workers, independent packages
-can download and verify concurrently. Each store serializes publication.
+Restore defaults to one worker. With multiple workers, independent snapshots
+resolve concurrently before the first archive transfer. Restore and restore
+planning can then verify independent packages in parallel. Each store
+serializes publication.
 Report entries stay in request order even when transfers finish out of order.
 
 During online restore, consumers in separate stores can share a pinned index
@@ -325,10 +327,29 @@ and the lock files. It does not need the producing SDK, workspace sources
 or a populated package store. Repeat `--lock-file` for application, library
 or shared workspace locks.
 
+Preview the transfer before collecting files. Both commands accept the same
+worker limit for independent snapshots and archives.
+
 ```sh
+objc3c-package mirror --plan --lock-file dependencies.lock.json \
+  --lock-file tools.lock.json --mirror-dir ./media --jobs 4
 objc3c-package mirror --lock-file dependencies.lock.json \
   --lock-file tools.lock.json --mirror-dir ./media --jobs 4
 ```
+
+A plan reads missing indexes over HTTP, verifies any existing media and
+leaves the mirror untouched. Its `media` entries identify each distinct archive,
+the locks that require it and the action (`cached` or `download`). Add
+`missing_index_bytes` and `download_bytes` to estimate the additional file
+bytes for collection. An empty mirror needs `index_bytes` plus `archive_bytes`.
+These sizes exclude filesystem overhead and temporary staging space.
+
+Use `--offline --plan` to inventory an interrupted transfer with no HTTP.
+All pinned indexes must already be present. Missing archives appear in the
+plan, while damaged files fail verification. The `pending_contracts` list
+identifies locks whose full dependency checks require missing archives.
+A plan reports `PLANNED` even when all files are present. Use `--offline`
+without `--plan` to require complete media and verify every contract.
 
 The mirror contains `index-INDEX_SHA256.json` snapshots and
 `archives/ARCHIVE_SHA256.zip` files. It retains the complete pinned index

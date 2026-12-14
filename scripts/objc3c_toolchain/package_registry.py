@@ -257,6 +257,14 @@ def select_entries(index, requests, sdk_data=None):
     return selected
 
 
+def parallel_map(operation, items, jobs):
+    """Keep results and errors in input order regardless of completion order."""
+    if jobs == 1 or len(items) <= 1:
+        return list(map(operation, items))
+    with ThreadPoolExecutor(max_workers=min(jobs, len(items))) as workers:
+        return list(workers.map(operation, items))
+
+
 def transfer_groups(plans):
     """Prefer existing copies, irrespective of the order of the workspace consumers."""
     tasks = [(plan, expected, entry) for plan in plans for expected, entry in plan.entries.items()]
@@ -277,32 +285,42 @@ def inspect_cached(installed, expected, entry):
     return inspection
 
 
-def describe_transfers(plans):
+def describe_transfers(plans, *, jobs=1):
     """Verify cache hits and account for distinct transfers without installing anything."""
     tasks, groups = transfer_groups(plans)
-    rows = {}
-    for expected, offsets in groups.items():
-        available = set()
+
+    def describe(group):
+        expected, offsets = group
+        available, rows = {}, {}
         for offset in offsets:
             plan, _, entry = tasks[offset]
             installed = plan.store / expected
-            if installed.exists() or installed.is_symlink():
-                inspect_cached(installed, expected, entry)
+            if installed in available:
+                prior, cached = available[installed]
+                action = 'cached' if cached else 'shared'
+                if prior is not None:
+                    verify_entry(prior, entry)
+            elif installed.exists() or installed.is_symlink():
+                available[installed] = (inspect_cached(installed, expected, entry), True)
                 action = 'cached'
             elif plan.mirror is not None:
-                inspect_archive(mirror_archive(plan.mirror, entry), expected, entry)
+                archive = mirror_archive(plan.mirror, entry)
+                available[installed] = (inspect_archive(archive, expected, entry), False)
                 action = 'mirror'
             elif plan.offline:
                 raise ValueError('offline registry replay requires the locked package in the cache')
-            elif installed in available:
-                action = 'shared'
             else:
                 action = 'copy' if available else 'download'
-            available.add(installed)
+                available[installed] = (None, False)
             rows[offset] = {'action': action, 'package': str(installed), 'content_sha256': expected,
                             'index_sha256': plan.pin, 'archive_sha256': entry['archive_sha256'],
                             'download_bytes': entry['archive_bytes'] if action == 'download' else 0,
                             **{key: entry[key] for key in ('target', 'sdk_seal', 'optimization', 'modules')}}
+        return rows
+
+    rows = {}
+    for batch in parallel_map(describe, groups.items(), jobs):
+        rows.update(batch)
     return {'schema': 'objc3c.registry-restore-plan.v1', 'status': 'PLANNED',
             'download_bytes': sum(row['download_bytes'] for row in rows.values()),
             'packages': [rows[i] for i in range(len(tasks))]}
@@ -326,11 +344,7 @@ def install_plans(plans, *, jobs, contract=None):
             completed.append((offset, result))
         return completed
 
-    if len(groups) <= 1 or jobs == 1:
-        completed = list(map(transfer, groups.values()))
-    else:
-        with ThreadPoolExecutor(max_workers=min(jobs, len(groups))) as workers:
-            completed = list(workers.map(transfer, groups.values()))
+    completed = parallel_map(transfer, groups.values(), jobs)
     ordered = dict(pair for group in completed for pair in group)
     results, rows = [], {}
     for offset in range(len(tasks)):
@@ -703,7 +717,7 @@ def restore_workspace(sdk: Path, workspace: Path, *, offline: bool = False, jobs
             requests.setdefault(signature, set()).add((edge['name'], edge['package']))
 
     # Check every snapshot before the first archive transfer, including later stores.
-    prepared, snapshots = {}, {}
+    by_snapshot = {}
     sdk_data = packages.sdk_identity(sdk.resolve(strict=True))
     # Seed online resolution with local indexes even if their consumers come
     # last. prepare_fetch rechecks every file and enforces offline isolation.
@@ -712,16 +726,28 @@ def restore_workspace(sdk: Path, workspace: Path, *, offline: bool = False, jobs
         return not (store / '.registry' / (pin + '.json')).is_file()
 
     for key in sorted(batches, key=missing_index):
-        url, pin, store = key
-        requests = {signature: sorted(edges) for signature, edges in sorted(batches[key].items())}
-        prepared[key] = prepare_fetch(sdk, url, pin, requests, store, offline=offline,
-                                      sdk_data=sdk_data, snapshots=snapshots, mirror=mirror)
+        by_snapshot.setdefault(key[:2], []).append(key)
+
+    def prepare_snapshot(keys):
+        # Keep stores for a single pin on one worker. Hits seed later misses
+        # without a shared mutable cache or duplicate concurrent downloads.
+        snapshots, prepared = {}, {}
+        for key in keys:
+            url, pin, store = key
+            requests = {signature: sorted(edges) for signature, edges in sorted(batches[key].items())}
+            prepared[key] = prepare_fetch(sdk, url, pin, requests, store, offline=offline,
+                                          sdk_data=sdk_data, snapshots=snapshots, mirror=mirror)
+        return prepared
+
+    prepared = {}
+    for batch in parallel_map(prepare_snapshot, by_snapshot.values(), jobs):
+        prepared.update(batch)
     plans = [prepared[key] for key in batches]
     check_module_inventory((entry for plan in plans for entry in plan.entries.values()), local)
     if len({entry['optimization'] for plan in plans for entry in plan.entries.values()}) != 1:
         raise ValueError('workspace packages must share the same optimization')
     if plan_only:
-        result = describe_transfers(plans)
+        result = describe_transfers(plans, jobs=jobs)
         if any(packages.digest(path) != signature for path, signature in manifests.items()):
             raise ValueError('workspace manifest or registry lock changed during planning')
         return {**result, 'consumers': sorted(contracts), 'workspace_sha256': manifests[workspace]}
@@ -750,7 +776,7 @@ def restore(sdk: Path, lock_file: Path, store: Path, *, offline: bool = False,
         requests.setdefault(signature, []).append((edge['name'], edge['package']))
     plan = prepare_fetch(sdk, value['index_url'], value['index_sha256'], requests, store, offline=offline, mirror=mirror)
     if plan_only:
-        result = describe_transfers([plan])
+        result = describe_transfers([plan], jobs=jobs)
         if packages.digest(lock_file) != signature_lock:
             raise ValueError('registry lock changed during planning')
         return {**result, 'lock_sha256': signature_lock, 'providers': value['providers']}
@@ -779,12 +805,12 @@ def build(sdk: Path, lock_file: Path, store: Path, application: Path, output: Pa
                                 registry_lock=packages.RegistryBuild(lock_file, resolution, report_path))
 
 
-def mirror_locks(lock_files, directory, *, offline=False, jobs=1):
+def mirror_locks(lock_files, directory, *, offline=False, jobs=1, plan_only=False):
     """Collect only pinned media, independently of the host architecture and SDK."""
     if not lock_files or type(jobs) is not int or jobs < 1:
         raise ValueError('mirror requires registry locks and a positive integer worker count')
     directory = directory.resolve()
-    inputs, locks, snapshots, transfers = {}, {}, {}, {}
+    inputs, locks, sources, transfers = {}, {}, {}, {}
     consumers = []
     for path in lock_files:
         path = path.resolve(strict=True)
@@ -800,12 +826,17 @@ def mirror_locks(lock_files, directory, *, offline=False, jobs=1):
         value = validate_previous(value, shared)
         contracts = list(value['consumers'].values()) if shared else [value['contract']]
         locks[signature] = (value, contracts)
+        sources.setdefault(value['index_sha256'], value['index_url'])
 
-    for value, contracts in locks.values():
+    def resolve(pin):
+        cached = existing_index(directory / f'index-{pin}.json')
+        data, index = pinned_index(sources[pin], pin, cached=cached, offline=offline)
+        return data, index, cached is not None
+
+    snapshots = dict(zip(sources, parallel_map(resolve, sources, jobs), strict=True))
+    owners = {}
+    for signature, (value, contracts) in locks.items():
         url, pin = value['index_url'], value['index_sha256']
-        if pin not in snapshots:
-            cached = existing_index(directory / f'index-{pin}.json')
-            snapshots[pin] = pinned_index(url, pin, cached=cached, offline=offline)
         requests = {}
         for contract in contracts:
             for edge in contract['dependencies']:
@@ -819,13 +850,16 @@ def mirror_locks(lock_files, directory, *, offline=False, jobs=1):
             if prior != expected or metadata != entry:
                 raise ValueError('conflicting registry locks for archive ' + sha)
             archives.append(sha)
-        consumers.append((contracts, archives))
+            owners.setdefault(sha, set()).add(signature)
+        consumers.append((signature, contracts, archives))
 
     def collect(sha):
         url, expected, entry = transfers[sha]
         archive = mirror_archive(directory, entry)
-        if offline or archive.exists() or archive.is_symlink():
+        if archive.exists() or archive.is_symlink() or (offline and not plan_only):
             return inspect_archive(archive, expected, entry), 0
+        if plan_only:
+            return None, entry['archive_bytes']
         archive.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=archive.parent) as temporary:
             staged = Path(temporary) / 'package.zip'
@@ -837,9 +871,12 @@ def mirror_locks(lock_files, directory, *, offline=False, jobs=1):
         return inspection, entry['archive_bytes']
 
     names = sorted(transfers)
-    with ThreadPoolExecutor(max_workers=min(jobs, len(names))) as workers:
-        collected = dict(zip(names, workers.map(collect, names), strict=True))
-    for contracts, archives in consumers:
+    collected = dict(zip(names, parallel_map(collect, names, jobs), strict=True))
+    pending = []
+    for signature, contracts, archives in consumers:
+        if any(collected[sha][0] is None for sha in archives):
+            pending.append(signature)
+            continue
         rows = {}
         for sha in archives:
             inspection = collected[sha][0]
@@ -848,10 +885,21 @@ def mirror_locks(lock_files, directory, *, offline=False, jobs=1):
             packages.consumer_order(rows, contract, contract['dependencies'])
     if any(packages.digest(path) != signature for path, signature in inputs.items()):
         raise ValueError('registry lock changed during mirroring')
+    inventory = {'locks': sorted(locks), 'indexes': sorted(snapshots), 'archives': names,
+                 'archive_bytes': sum(entry['archive_bytes'] for _, _, entry in transfers.values()),
+                 'download_bytes': sum(size for _, size in collected.values())}
+    if plan_only:
+        media = []
+        for sha in names:
+            _, expected, entry = transfers[sha]
+            media.append({'action': 'download' if collected[sha][0] is None else 'cached',
+                          'content_sha256': expected, 'locks': sorted(owners[sha]), **entry})
+        return {'schema': 'objc3c.registry-mirror-plan.v1', 'status': 'PLANNED', **inventory,
+                'missing_indexes': sorted(pin for pin, (_, _, cached) in snapshots.items() if not cached),
+                'index_bytes': sum(len(data) for data, _, _ in snapshots.values()),
+                'missing_index_bytes': sum(len(data) for data, _, cached in snapshots.values() if not cached),
+                'pending_contracts': sorted(pending), 'media': media}
     if not offline:
-        for data, _ in snapshots.values():
+        for data, _, _ in snapshots.values():
             publish_snapshot(directory, data)
-    return {'schema': 'objc3c.registry-mirror.v1', 'status': 'PASS', 'locks': sorted(locks),
-            'indexes': sorted(snapshots), 'archives': names,
-            'archive_bytes': sum(entry['archive_bytes'] for _, _, entry in transfers.values()),
-            'download_bytes': sum(size for _, size in collected.values())}
+    return {'schema': 'objc3c.registry-mirror.v1', 'status': 'PASS', **inventory}
