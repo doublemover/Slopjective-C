@@ -655,10 +655,25 @@ objc3c-build --workspace workspace.json --test-suite tests.json \
 
 The comparison uses the merge base through `HEAD` and includes both paths
 of a rename. The plan records the resolved commits under `impact.revision`.
-Uncommitted changes are outside this comparison. Add local paths explicitly
-with `--changed`. For changes outside the workspace, run the full suite.
-An empty diff selects no cases. Check `cases` and `uncovered` before starting
-a matrix. A missing revision or merge base fails planning.
+By default this comparison covers committed changes only. Add local paths
+explicitly with `--changed`, or include all workspace edits with
+`--working-tree`. Use `--working-tree` alone to test just local changes.
+
+```sh
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --working-tree --test-plan > ../local-plan.json
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --changed-since origin/main --working-tree --output-dir ../local-build
+```
+
+The local selection combines staged and unstaged changes with non-ignored
+untracked files. A staged change still counts if you undo it in the working
+copy. Workers build the files on disk. Unresolved conflicts stop planning.
+Keep generated files, including redirected plans and build directories,
+outside the workspace or ignore them in Git. An unknown workspace path
+selects every application. For changes outside the workspace, run the full
+suite. An empty diff selects no cases. Check `cases` and `uncovered` before
+starting a matrix. A missing revision or merge base fails planning.
 
 Send the same plan from the trusted planning job to every worker and the
 report checker. Workers need the same workspace contents and suite, and can
@@ -685,6 +700,28 @@ to milliseconds with a minimum of one. These measure application execution
 and exclude compilation. Compare several runs before adding a positive
 integer `weight` to a case in the suite. Weights are relative. A case with
 weight 10 costs as much as ten default cases.
+
+To use measured costs without editing the suite, save one or more successful
+`--check-reports` summaries. For example, after verifying two full-suite
+workers, plan another run with the same suite.
+
+```sh
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --check-reports worker-1 worker-2 > ../timings.json
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --weights-from ../timings.json --test-plan > ../balanced.json
+objc3c-build --workspace workspace.json --test-suite tests.json \
+  --from-plan ../balanced.json --test-matrix 2
+```
+
+Repeat `--weights-from` to use the median observed millisecond weight per
+case, rounding half milliseconds up. Measured weights override suite weights
+for this plan. Each selected case needs at least one observation. The suite
+and fixture digest must still match. Source edits are allowed between the
+timing run and planning. Use comparable machines and optimization modes.
+The saved plan retains the samples and weights, so workers and report checks
+use `--from-plan` without the timing files. The new run still has to pass
+all checks against its own inputs.
 
 When any selected case has a weight, the planner assigns the heaviest
 remaining case to the least loaded worker. Ties favor a worker already

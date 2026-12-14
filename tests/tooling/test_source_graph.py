@@ -1257,6 +1257,150 @@ def test_git_change_selection_from_diverged_history(applications, tmp_path):
         run_suite_cli(applications, suite, '--test-plan', '--changed-since', 'missing-ref')
 
 
+def test_plan_median_weights_drive_matrix_and_workers(applications, tmp_path, monkeypatch):
+    from scripts.objc3c_toolchain import source_graph as graph
+    suite = write_suite(tmp_path, A={'weight': 200}, B={}, C={'product': 'Right'})
+    signature = graph.read_suite(suite, ())[1]
+    args = []
+    for i, weights in enumerate([{'A': 3, 'B': 7, 'C': 10}, {'A': 99, 'B': 6, 'C': 12},
+                                 {'A': 4, 'B': 5, 'C': 11}]):
+        path = tmp_path / f'timings-{i}.json'
+        path.write_text(json.dumps({'status': 'PASS', 'suite_sha256': signature, 'cases': sorted(weights),
+                                    'suggested_weights': weights,
+                                    'seconds': {key: value / 1000 for key, value in weights.items()}}))
+        args.extend(['--weights-from', str(path)])
+    plan = run_suite_cli(applications, suite, '--test-plan', *args)
+    assert plan['weights'] == {'A': 4, 'B': 6, 'C': 11}
+    assert plan['weight'] == 21
+    partial = run_suite_cli(applications, suite, '--test-plan', '--changed', 'clientLeft/main.m', *args[:4])
+    assert partial['weights'] == {'A': 51, 'B': 7}
+    assert set(partial['timing_samples']) == {'A', 'B'}
+    for path in tmp_path.glob('timings-*.json'):
+        path.unlink()
+    saved = tmp_path / 'saved.json'
+    saved.write_text(json.dumps(plan))
+    matrix = run_suite_cli(applications, suite, '--from-plan', str(saved), '--test-matrix', '2')
+    assert [row['cases'] for row in matrix['include']] == [['C'], ['A', 'B']]
+    assert [row['weight'] for row in matrix['include']] == [11, 10]
+
+    def build(sdk, selected, output, optimization, jobs, execute):
+        return {'applications': {key.removeprefix(APP + '.'): {'executable': '/bin/true',
+                'executable_sha256': graph.digest(Path('/bin/true'))} for key in selected['applications']},
+                'workspace_plan_sha256': 'a' * 64, 'sdk_seal': 'b' * 64}
+
+    monkeypatch.setattr(graph, '_build', build)
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    workers = []
+    for row in matrix['include']:
+        worker = tmp_path / str(row['index'])
+        graph.build_graph(sdk, applications, worker, test_suite=suite, cases=plan['cases'],
+                          expected_plan=plan, test_shard=(row['index'], row['count']))
+        assert sorted(json.loads((worker / 'tests.json').read_bytes())['cases']) == row['cases']
+        workers.append(str(worker))
+    result = run_suite_cli(applications, suite, '--from-plan', str(saved), '--check-reports', *workers)
+    assert result['cases'] == plan['cases']
+    edit(saved, lambda data: data['weights'].update(A=300))
+    with pytest.raises(ValueError, match='stale or inconsistent'):
+        run_suite_cli(applications, suite, '--from-plan', str(saved), '--test-matrix', '2')
+
+
+@pytest.mark.parametrize('damage', ['failed', 'suite', 'missing', 'boolean', 'wrong', 'time'])
+def test_timing_summary_rejections(applications, tmp_path, damage):
+    from scripts.objc3c_toolchain import source_graph as graph
+    suite = write_suite(tmp_path, A={}, B={})
+    summary = {'status': 'PASS', 'suite_sha256': graph.read_suite(suite, ())[1], 'cases': ['A'],
+               'suggested_weights': {'A': 1}, 'seconds': {'A': 0.001}}
+    if damage == 'failed':
+        summary['status'] = 'FAIL'
+    elif damage == 'suite':
+        summary['suite_sha256'] = 'd' * 64
+    elif damage == 'boolean':
+        summary['suggested_weights']['A'] = True
+    elif damage == 'wrong':
+        summary['suggested_weights']['A'] = 50
+    elif damage == 'time':
+        summary['seconds']['A'] = -1
+    path = tmp_path / 'timings.json'
+    path.write_text(json.dumps(summary))
+    selection = [] if damage == 'missing' else ['--case', 'A']
+    with pytest.raises(ValueError, match='timing|elapsed'):
+        run_suite_cli(applications, suite, '--test-plan', '--weights-from', str(path), *selection)
+
+
+def test_working_tree_selection_and_git_free_replay(applications, tmp_path):
+    root = applications.parent
+    fixture = root / 'expected output.txt'
+    fixture.write_text('initial')
+    suite = write_suite(root, A={}, B={'product': 'Right', 'fixtures': [fixture.name]},
+                        C={'product': 'Right'})
+    left = root / 'clientLeft' / 'first line\nsecond line.h'
+    left.write_text('original')
+    (root / '.gitignore').write_text('*.ignored\n')
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', tmp_path, '-c', 'user.name=Test',
+            '-c', 'user.email=test@example.org', '-c', 'commit.gpgsign=false', *args], text=True).strip()
+
+    def plan(*args):
+        return run_suite_cli(applications, suite, '--working-tree', '--test-plan', *args)
+
+    git('init', '-q', '-b', 'target')
+    git('add', '.')
+    git('commit', '-qm', 'base')
+    base = git('rev-parse', 'HEAD')
+    (tmp_path / 'outside.txt').write_text('outside workspace')
+    (root / 'ignored.ignored').write_text('ignored')
+    assert plan()['cases'] == []
+    fixture.write_text('updated')
+    assert plan()['cases'] == ['B']
+    left.write_text('staged')
+    git('add', str(left))
+    left.write_text('original')
+    assert plan()['cases'] == ['A', 'B']
+    git('restore', '--staged', str(left))
+    assert plan()['cases'] == ['B']
+    git('commit', '-qam', 'fixture change')
+    assert plan()['cases'] == []
+    left.unlink()
+    assert plan()['cases'] == ['A']
+    combined = plan('--changed-since', base)
+    assert combined['cases'] == ['A', 'B']
+    assert combined['selector']['revision'] == {'target': base, 'merge_base': base,
+                                                 'head': git('rev-parse', 'HEAD'), 'working_tree': True}
+    right = root / 'clientRight' / 'new header.h'
+    right.write_text('untracked')
+    assert plan()['cases'] == ['A', 'B', 'C']
+    assert plan()['selector']['paths'] == ['clientLeft/' + left.name, 'clientRight/' + right.name]
+    right.unlink()
+
+    saved = tmp_path / 'saved.json'
+    saved.write_text(json.dumps(combined))
+    shutil.rmtree(tmp_path / '.git')
+    matrix = run_suite_cli(applications, suite, '--from-plan', str(saved), '--test-matrix', '4')
+    assert sorted(name for row in matrix['include'] for name in row['cases']) == ['A', 'B']
+    combined['selector']['revision']['working_tree'] = 1
+    saved.write_text(json.dumps(combined))
+    with pytest.raises(ValueError, match='working tree selector'):
+        run_suite_cli(applications, suite, '--from-plan', str(saved), '--test-matrix', '4')
+
+
+def test_working_tree_rejects_unmerged_inputs(applications, tmp_path):
+    root = applications.parent
+    suite = write_suite(root, Left={}, Right={'product': 'Right'})
+    subprocess.run(['git', 'init', '-q', tmp_path], check=True)
+    git = ['git', '-C', tmp_path]
+    subprocess.run([*git, 'add', '.'], check=True)
+    subprocess.run([*git, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+                    '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base'], check=True)
+    path = (root / 'clientRight' / 'conflicted.h').relative_to(tmp_path)
+    blob = subprocess.check_output([*git, 'hash-object', '-w', '--stdin'], input=b'conflict').decode().strip()
+    subprocess.run([*git, 'update-index', '--index-info'], input=f'100644 {blob} 2\t{path}\n',
+                   text=True, check=True)
+    with pytest.raises(ValueError, match='unmerged workspace paths'):
+        run_suite_cli(applications, suite, '--working-tree', '--test-plan')
+
+
 def test_plan_replay_after_relocation_rechecks_all_inputs(applications, tmp_path):
     root = applications.parent
     suite = write_suite(root, A={}, B={'product': 'Right', 'fixtures': ['data.txt']})

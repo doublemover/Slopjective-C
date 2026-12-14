@@ -824,6 +824,53 @@ def _plan_tests(graph, suite, cases, signature, fixtures, selection, paths, modu
             'weight': sum(cases[name].get('weight', 1) for name in names), 'impact': impact}
 
 
+def elapsed_weight(seconds, name):
+    if (type(seconds) not in (float, int) or seconds < 0 or seconds > sys.float_info.max / 1000
+            or not math.isfinite(seconds)):
+        raise ValueError('invalid elapsed time for test: ' + name)
+    return max(1, round(seconds * 1000))
+
+
+def timing_samples(paths, plan, cases):
+    """Use verified report summaries as scheduling hints across source edits."""
+    samples = {name: [] for name in plan['cases']}
+    for path in paths:
+        report, _ = _read_manifest(path)
+        seconds = report.get('seconds') if isinstance(report, dict) else None
+        if (not isinstance(seconds, dict) or not seconds or report.get('status') != 'PASS'
+                or report.get('suite_sha256') != plan['suite_sha256']
+                or report.get('cases') != sorted(seconds) or seconds.keys() - cases.keys()):
+            raise ValueError(f'invalid or stale test timing summary: {path}')
+        weights = {name: elapsed_weight(value, name) for name, value in seconds.items()}
+        if (report.get('suggested_weights') != weights or
+                any(type(value) is not int for value in report['suggested_weights'].values())):
+            raise ValueError(f'inconsistent test timing weights: {path}')
+        for name in samples.keys() & weights.keys():
+            samples[name].append(weights[name])
+    return samples
+
+
+def apply_timing_samples(plan, samples):
+    fields(samples, set(plan['cases']), 'test timing samples')
+    weights, ordered_samples = {}, {}
+    for name, values in samples.items():
+        if not isinstance(values, list) or not values or any(type(v) is not int or v < 1 for v in values):
+            raise ValueError('missing or invalid timing samples for test: ' + name)
+        ordered = sorted(values)
+        ordered_samples[name] = ordered
+        middle = len(ordered) // 2
+        weights[name] = (ordered[middle] + ordered[(len(ordered) - 1) // 2] + 1) // 2
+    plan['timing_samples'] = ordered_samples
+    plan['weights'] = weights
+    plan['weight'] = sum(weights.values())
+
+
+def weighted_cases(cases, plan):
+    if not plan or 'weights' not in plan:
+        return cases
+    return {name: {**cases[name], 'weight': weight} for name, weight in plan['weights'].items()}
+
+
 def replay_test_plan(path, graph, suite, cases, signature, fixtures):
     """Reconstruct selection from the producer's inputs without needing Git on a worker."""
     saved, _ = _read_manifest(path)
@@ -838,12 +885,19 @@ def replay_test_plan(path, graph, suite, cases, signature, fixtures):
         raise ValueError('stale test plan case selection')
     revision = selector['revision']
     if revision is not None:
-        fields(revision, {'head', 'target', 'merge_base'}, 'test plan revision')
+        keys = {'head', 'target', 'merge_base'}
+        if isinstance(revision, dict) and 'working_tree' in revision:
+            if revision['working_tree'] is not True:
+                raise ValueError('invalid test plan working tree selector')
+            keys.add('working_tree')
+        fields(revision, keys, 'test plan revision')
         if any(not isinstance(oid, str) or not re.fullmatch('[0-9a-f]{40}(?:[0-9a-f]{24})?', oid)
-               for oid in revision.values()):
+               for name, oid in revision.items() if name != 'working_tree'):
             raise ValueError('invalid test plan revision')
     plan = _plan_tests(graph, suite, cases, signature, fixtures, selector['cases'],
                        selector['paths'], selector['modules'], revision)
+    if 'timing_samples' in saved:
+        apply_timing_samples(plan, saved['timing_samples'])
     plan['inputs_sha256'] = suite_inputs(graph)
     if json.dumps(plan, sort_keys=True) != json.dumps(saved, sort_keys=True):
         raise ValueError('stale or inconsistent test plan, regenerate with --test-plan')
@@ -878,7 +932,7 @@ def check_reports(workspace, suite, directories, optimization, selection=(), *, 
     check_plan_inputs(expected_plan, signature, inputs)
     applications = {key.removeprefix(APP + '.') for key in graph['applications']}
     seen, seals = set(), set()
-    timings = {}
+    timings, weights = {}, {}
     for directory in directories:
         result, _ = _read_manifest(directory / 'tests.json')
         if (not isinstance(result, dict) or result.get('schema') != 'objc3c.workspace-test-report.v1'
@@ -904,9 +958,7 @@ def check_reports(workspace, suite, directories, optimization, selection=(), *, 
                     or not re.fullmatch('[0-9a-f]{64}', row['executable_sha256'])):
                 raise ValueError('test result differs from suite: ' + name)
             seconds = row.get('seconds')
-            if (type(seconds) not in (float, int) or seconds < 0 or seconds > sys.float_info.max / 1000
-                    or not math.isfinite(seconds)):
-                raise ValueError('invalid elapsed time for test: ' + name)
+            weights[name] = elapsed_weight(seconds, name)
             timings[name] = seconds
             for key in ('stdout', 'stderr'):
                 sha = hashlib.sha256(expected[key].encode()).hexdigest()
@@ -920,7 +972,7 @@ def check_reports(workspace, suite, directories, optimization, selection=(), *, 
     return {'status': 'PASS', 'suite_sha256': signature, 'inputs_sha256': inputs, 'sdk_seal': seals.pop(),
             'optimization': optimization, 'cases': sorted(seen), 'reports': len(directories),
             'seconds': {name: timings[name] for name in sorted(timings, key=lambda n: (-timings[n], n))},
-            'suggested_weights': {name: max(1, round(timings[name] * 1000)) for name in sorted(timings)}}
+            'suggested_weights': {name: weights[name] for name in sorted(timings)}}
 
 
 def run_cases(sdk, graph, output, report, cases, signature, jobs, inputs, optimization, suite_path):
@@ -994,7 +1046,8 @@ def build_graph(sdk: Path, workspace: Path, output: Path, optimization='O2', *, 
         if products:
             raise ValueError('select tests with --case instead of --product')
         test_suite = test_suite.resolve(strict=True)
-        tests, signature = read_suite(test_suite, cases, test_shard)
+        definitions, signature, _ = _validated_suite(test_suite, cases)
+        tests = select_cases(weighted_cases(definitions, expected_plan), cases, test_shard)
         requested = {test['product'] for test in tests.values()}
         products = tuple(sorted(requested - {APP}))
     graph = load_graph(workspace, products=products)
@@ -1682,28 +1735,46 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
     return report
 
 
-def committed_changes(workspace, base):
+def committed_changes(workspace, base, working_tree=False):
     """Pin both endpoints and preserve both sides of moves within the workspace."""
     root = workspace.resolve(strict=True).parent
 
     def git(*args):
-        result = subprocess.run(['git', '-C', str(root), *args], capture_output=True)
+        result = subprocess.run(['git', '--no-optional-locks', '-C', str(root), *args], capture_output=True)
         if result.returncode:
             detail = result.stderr.decode(errors='replace').strip()
-            raise ValueError('cannot determine committed workspace changes, check Git history: ' + detail)
+            raise ValueError('cannot determine workspace changes, check Git history: ' + detail)
         return result.stdout
 
     def commit(ref):
         return git('rev-parse', '--verify', '--end-of-options', ref + '^{commit}').decode().strip()
 
-    target, head = commit(base), commit('HEAD')
-    bases = git('merge-base', '--all', target, head).decode().splitlines()
+    def names(raw):
+        return {os.fsdecode(path) for path in raw.split(b'\0') if path}
+
+    def diff(*endpoints):
+        return names(git('diff', '--relative', '--no-renames', '--no-ext-diff', '--ignore-submodules=none',
+                         '--name-only', '-z', *endpoints, '--', '.'))
+
+    head = commit('HEAD')
+    target = commit(base) if base is not None else head
+    bases = git('merge-base', '--all', target, head).decode().splitlines() if target != head else [head]
     if len(bases) != 1:
         raise ValueError('expected a unique Git merge base for --changed-since')
-    raw = git('diff', '--relative', '--no-renames', '--no-ext-diff', '--ignore-submodules=none',
-              '--name-only', '-z', bases[0], head, '--', '.')
-    paths = sorted(os.fsdecode(path) for path in raw.split(b'\0') if path)
-    return paths, {'target': target, 'merge_base': bases[0], 'head': head}
+    paths = diff(bases[0], head) if bases[0] != head else set()
+    revision = {'target': target, 'merge_base': bases[0], 'head': head}
+    if working_tree:
+        if git('ls-files', '--unmerged', '-z', '--', '.'):
+            raise ValueError('resolve unmerged workspace paths before selecting tests')
+        # Keep both sides of moves and staged changes undone in the working
+        # copy. The two diffs also cover tracked files matched by ignore rules.
+        paths.update(diff('--cached', head))
+        paths.update(diff())
+        paths.update(names(git('ls-files', '--others', '--exclude-standard', '-z', '--', '.')))
+        if commit('HEAD') != head:
+            raise ValueError('Git HEAD changed during test selection')
+        revision['working_tree'] = True
+    return sorted(paths), revision
 
 
 def add_build_arguments(parser):
@@ -1729,6 +1800,10 @@ def add_build_arguments(parser):
                         help='select tests affected by a workspace-relative file, repeatable')
     parser.add_argument('--changed-since', metavar='REF',
                         help='select tests for committed workspace changes from the Git merge base to HEAD')
+    parser.add_argument('--weights-from', type=Path, action='append', default=[], metavar='SUMMARY',
+                        help='balance a saved test plan using previous --check-reports JSON, repeatable')
+    parser.add_argument('--working-tree', action='store_true',
+                        help='include staged, unstaged and non-ignored untracked workspace files')
     parser.add_argument('--changed-module', action='append', default=[], metavar='NAME',
                         help='select tests affected by a provider, repeatable')
     action.add_argument('--test-matrix', type=int, metavar='COUNT', help='print a GitHub Actions test matrix')
@@ -1747,7 +1822,9 @@ def add_build_arguments(parser):
 
 
 def run_workspace(args):
-    affected = args.changed or args.changed_module or args.changed_since is not None
+    if args.weights_from and not args.test_plan:
+        raise ValueError('--weights-from requires --test-plan')
+    affected = args.changed or args.changed_module or args.changed_since is not None or args.working_tree
     plan = None
     recorded = args.preview_fixes or args.sarif or args.editor_diagnostics
     if args.from_plan and (affected or args.failed_from or args.case or recorded or args.test_plan):
@@ -1783,13 +1860,15 @@ def run_workspace(args):
             plan = replay_test_plan(args.from_plan, graph, args.test_suite, cases, signature, fixtures)
         else:
             paths, revision = [], None
-            if args.changed_since is not None:
-                if not args.changed_since or not args.test_suite.resolve().is_relative_to(args.workspace.resolve().parent):
-                    raise ValueError('--changed-since requires a Git revision and a suite within the workspace')
-                paths, revision = committed_changes(args.workspace, args.changed_since)
+            if args.changed_since is not None or args.working_tree:
+                if args.changed_since == '' or not args.test_suite.resolve().is_relative_to(args.workspace.resolve().parent):
+                    raise ValueError('Git selection requires a valid revision and a suite within the workspace')
+                paths, revision = committed_changes(args.workspace, args.changed_since, args.working_tree)
             plan = _plan_tests(graph, args.test_suite, cases, signature, fixtures,
                                args.case, sorted(set(paths + args.changed)), args.changed_module, revision)
         if args.test_plan:
+            if args.weights_from:
+                apply_timing_samples(plan, timing_samples(args.weights_from, plan, cases))
             plan['inputs_sha256'] = suite_inputs(graph)
             return plan
         if plan['uncovered']:
@@ -1799,6 +1878,7 @@ def run_workspace(args):
         if args.test_matrix is not None:
             if args.test_shard or args.explain:
                 raise ValueError('matrix planning selects its own shards and does not build')
+            cases = weighted_cases(cases, plan)
             return _matrix({name: cases[name] for name in plan['cases']},
                            min(args.test_matrix, len(plan['cases'])))
         args.case = plan['cases']
