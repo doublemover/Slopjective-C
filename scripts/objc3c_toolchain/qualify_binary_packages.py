@@ -327,7 +327,16 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
         mirror = root / 'locked media'
         collect = ['mirror', '--lock-file', str(lock_file), '--lock-file', str(root / 'library.lock.json'),
                    '--jobs', '2', '--mirror-dir']
+        preview = registry_command(sdk, root, *collect, str(mirror), '--plan')
+        if (mirror.exists() or preview['status'] != 'PLANNED' or
+                preview['download_bytes'] != plan['download_bytes'] or
+                preview['pending_contracts'] != preview['locks'] or
+                any(row['locks'] != preview['locks'] for row in preview['media'])):
+            raise ValueError('cold mirror plan lost shared consumers or wrote to disk')
         media = registry_command(sdk, root, *collect, str(mirror))
+        size = sum(path.stat().st_size for path in mirror.rglob('*') if path.is_file())
+        if size != preview['missing_index_bytes'] + preview['download_bytes']:
+            raise ValueError('cold mirror plan differed from the collected file sizes')
         if len(media['archives']) != 2 or media['download_bytes'] != plan['download_bytes']:
             raise ValueError('registry mirror did not share locked archives across consumers')
         restored = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(store),
@@ -337,6 +346,10 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
     shutil.rmtree(host)
     moved = root / 'moved media'
     mirror.rename(moved)
+    inventory = registry_command(sdk, root, *collect, str(moved), '--offline', '--plan')
+    if (inventory['download_bytes'] or inventory['missing_index_bytes'] or inventory['pending_contracts']
+            or inventory['archives'] != media['archives'] or any(row['action'] != 'cached' for row in inventory['media'])):
+        raise ValueError('relocated mirror plan did not verify all media offline')
     verified = registry_command(sdk, root, *collect, str(moved), '--offline')
     if verified != {**media, 'download_bytes': 0}:
         raise ValueError('relocated registry mirror failed offline verification')
@@ -371,6 +384,7 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
             'providers': receipt['providers'], 'executable_sha256': built['executable_sha256'],
             'offline': True, 'stale_identity_rejected': True, 'local_index_reproduced': True,
             'retained_providers': review['unchanged_modules'], 'mirror_archives': media['archives'],
+            'mirror_file_bytes': size, 'offline_mirror_download_bytes': inventory['download_bytes'],
             'cold_download_bytes': plan['download_bytes'], 'offline_download_bytes': replay['download_bytes']}
 
 
