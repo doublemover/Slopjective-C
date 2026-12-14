@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
+from itertools import product
 from pathlib import Path
 import subprocess
 import tempfile
@@ -22,7 +25,10 @@ RUNTIME = 'gnustep-2.2'
 LANGUAGES = (('objective-c', 'c17'), ('objective-c++', 'c++20'))
 OPTIMIZATIONS = ('O0', 'O2')
 BEHAVIOR_FEATURES = ('defer', 'optionals', 'result', 'throws')
-BEHAVIOR_OUTPUT = 'Preview language behavior passed\n'
+OWNERSHIP = {'arc': '-fobjc-arc', 'mrc': '-fno-objc-arc'}
+BEHAVIOR_OUTPUT = ('Some Ok value=42 cleanup=21\n'
+                   'None value=0 cleanup=21\n'
+                   'Some Err caught_same_error=1 cleanup=21\n')
 
 
 def consumer(view: dict, target: str, profile: str | None) -> tuple[str, list[dict]]:
@@ -71,11 +77,12 @@ def query_command(sdk: Path, target: str, language: str, standard: str, profile:
             '-x', language, '-std=' + standard, '-fobjc-runtime=' + RUNTIME, '-fsyntax-only', '-Werror', '-']
 
 
-def behavior_commands(sdk: Path, target: str, language: str, standard: str, optimization: str) -> list[list[str]]:
+def behavior_commands(sdk: Path, target: str, language: str, standard: str,
+                      optimization: str, ownership: str) -> list[list[str]]:
     return [
         [str(sdk / 'bin/clang'), '--no-default-config', '--target=' + target, '-x', language,
          '-std=' + standard, '-fobjc-version=3', '-fobjc3-profile=compatibility', '-fobjc-runtime=' + RUNTIME,
-         '-fobjc-arc', '-fobjc-exceptions', '-Werror', '-' + optimization, '-isystem', str(sdk / 'include'),
+         OWNERSHIP[ownership], '-fobjc-exceptions', '-Werror', '-' + optimization, '-isystem', str(sdk / 'include'),
          '-c', 'preview-language.objc3', '-o', 'application.o'],
         [str(sdk / 'bin/clang++'), '--no-default-config', '--target=' + target, '-fuse-ld=lld',
          'application.o', '-L' + str(sdk / 'lib'), *runtime_link_flags(sdk),
@@ -89,22 +96,24 @@ def execute_behavior(sdk: Path, target: str, source: Path, env: dict) -> dict:
     run_env = {key: value for key, value in env.items() if key != 'LD_LIBRARY_PATH'}
     with tempfile.TemporaryDirectory(prefix='objc3-preview-language-') as temporary:
         work = Path(temporary)
-        input_file = work / 'preview-language.objc3'
-        input_file.write_bytes(source.read_bytes())
-        source_sha = digest(input_file)
+        program = source.read_bytes()
+        source_sha = hashlib.sha256(program).hexdigest()
         for language, standard in LANGUAGES:
-            for optimization in OPTIMIZATIONS:
-                binary = work / 'application'
-                invocations = behavior_commands(sdk, target, language, standard, optimization)
+            for optimization, ownership in product(OPTIMIZATIONS, OWNERSHIP):
+                mode = work / f'{language}-{optimization}-{ownership}'
+                mode.mkdir()
+                (mode / 'preview-language.objc3').write_bytes(program)
+                binary = mode / 'application'
+                invocations = behavior_commands(sdk, target, language, standard, optimization, ownership)
                 for cmd, process_env in zip(invocations, (env, env, run_env), strict=True):
-                    result = subprocess.run(cmd, cwd=work, env=process_env, capture_output=True, text=True)
+                    result = subprocess.run(cmd, cwd=mode, env=process_env, capture_output=True, text=True)
                     if result.returncode:
-                        raise ValueError(f'{language} {optimization} behavior command failed: {cmd[0]}\n'
+                        raise ValueError(f'{language} {optimization} {ownership} behavior command failed: {cmd[0]}\n'
                                          f'{result.stderr}{result.stdout}')
                 if result.stdout != BEHAVIOR_OUTPUT or result.stderr:
-                    raise ValueError(f'{language} {optimization} behavior output differs from the witness')
+                    raise ValueError(f'{language} {optimization} {ownership} behavior output differs from the witness')
                 commands.append({'language': language, 'optimization': optimization,
-                                 'argv': invocations,
+                                 'ownership': ownership, 'argv': invocations,
                                  'executable_sha256': digest(binary), 'stdout': result.stdout})
     return {'fixture_sha256': source_sha, 'features': list(BEHAVIOR_FEATURES), 'commands': commands}
 
@@ -138,17 +147,17 @@ def qualify(sdk: Path, authority: Path, output: Path, *, behavior_source: Path |
                     raise ValueError(f'{target} {language} {profile or "default"} feature queries failed:\n'
                                      f'{result.stderr}{result.stdout}')
                 commands.append({'language': language, 'profile': profile, 'argv': cmd,
-                                 'features': rows})
+                                 'source_sha256': hashlib.sha256(program.encode()).hexdigest(), 'features': rows})
         behavior = None
         if behavior_source is not None:
             _, features = consumer(view, target, 'compatibility')
             if {row['feature'] for row in features if row['advertised']} != set(BEHAVIOR_FEATURES):
                 raise ValueError('compatibility catalog differs from the installed behavior witness')
             behavior = execute_behavior(sdk, target, behavior_source, env)
-    report = {'schema': 'objc3c.linux-installed-capability-queries.v1', 'status': 'PASS',
+    report = {'schema': 'objc3c.linux-installed-capability-queries.v2', 'status': 'PASS',
               'target': target, 'runtime': RUNTIME, 'sdk_seal': manifest['seal_sha256'],
               'source_build_id': manifest['source_build_id'], 'compiler_sha256': compiler_sha,
-              'authority_sha256': view['authority_sha256'], 'commands': commands}
+              'authority_sha256': view['authority_sha256'], 'effective_uid': os.geteuid(), 'commands': commands}
     if behavior is not None:
         report['behavior'] = behavior
     write_json(output, report)

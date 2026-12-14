@@ -46,11 +46,15 @@ int main(void) {
   id<Error> expected = [PreviewError token];
   int caught = 0;
   handle {
-    if (tryValue(value_for(1, 1)) != 42 || cleanup_order != 21)
+    int answer = tryValue(value_for(1, 1));
+    if (answer != 42 || cleanup_order != 21)
       return 1;
+    printf("Some Ok value=%d cleanup=%d\n", answer, cleanup_order);
     cleanup_order = 0;
-    if (tryValue(value_for(0, 1)) != 0 || cleanup_order != 21)
+    int missing = tryValue(value_for(0, 1));
+    if (missing != 0 || cleanup_order != 21)
       return 2;
+    printf("None value=%d cleanup=%d\n", missing, cleanup_order);
     cleanup_order = 0;
     (void)tryValue(value_for(1, 0));
     return 3;
@@ -59,6 +63,6 @@ int main(void) {
   }
   if (!caught || cleanup_order != 21)
     return 4;
-  puts("Preview language behavior passed");
+  printf("Some Err caught_same_error=%d cleanup=%d\n", caught, cleanup_order);
   return 0;
 }
