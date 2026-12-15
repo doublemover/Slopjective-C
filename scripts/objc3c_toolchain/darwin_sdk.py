@@ -18,7 +18,9 @@ import tempfile
 import unicodedata
 
 from . import darwin_compiler_cache
-from .darwin_bootstrap import DEPLOYMENT_TARGET, HOST_PAIRS, ROOT, SDK_VERSION, XCODE, require_apple_silicon, verify_macho
+from .darwin_bootstrap import (
+    DEPLOYMENT_TARGET, HOST_PAIRS, ROOT, SDK_VERSION as SDK_VERSION, XCODE as XCODE, require_apple_silicon, verify_macho,
+)
 from .darwin_registration import (
     BLOCK_SOURCES, BLOCK_WITNESS, CARRIER_DISPATCH_SOURCES, CARRIER_DISPATCH_WITNESS,
     LATE_REGISTRATION_IMPORTS, LATE_REGISTRATION_WITNESS,
@@ -166,6 +168,72 @@ def _rpaths(otool, artifact, expected, commands):
     if paths != expected:
         raise ValueError(f'unexpected Mach-O rpaths at {artifact}: {paths}')
     return paths
+
+
+CODESIGN = '/usr/bin/codesign'
+
+
+def signed_image_evidence(prefix, artifacts, manifest, host, commands, *, execute=False):
+    """Check native signatures and distinguish install names from imports."""
+    runtime = LIBRARY + '.dylib'
+    runtime_id = '@rpath/' + runtime
+    parent_id = '@rpath/liblate-parent.dylib'
+    plugin_path = '@loader_path/../' + prefix.name + '/lib'
+    images = {
+        runtime: (runtime_id, [SYSTEM], []),
+        'static': (None, [SYSTEM], []),
+        'dynamic': (None, [SYSTEM, runtime_id], [str(prefix / 'lib')]),
+        'liblate-parent.dylib': (parent_id, [SYSTEM, runtime_id], [plugin_path]),
+        'liblate.dylib': ('@rpath/liblate.dylib', [SYSTEM, runtime_id, parent_id], ['@loader_path', plugin_path]),
+    }
+    observations = {}
+    for name, (identity, imports, rpaths) in images.items():
+        if name == runtime:
+            path = prefix / 'lib' / name
+            expected = manifest['files']['lib/' + name]['sha256']
+        else:
+            path = Path(artifacts[name]['path'])
+            expected = artifacts[name]['sha256']
+        verify = [CODESIGN, '--verify', '--strict', '--verbose=2', str(path)]
+        inspect = [host['tools']['otool']['path'], '-l', str(path)]
+        if execute:
+            _run(*verify, commands=commands)
+            # Reuse the deployment check's exact load-command transcript.
+            if not any(row['argv'] == inspect for row in commands):
+                _run(*inspect, commands=commands)
+            if _file_hash(path) != expected:
+                raise ValueError('signed Darwin image changed during qualification: ' + name)
+        checks = [row for row in commands if row['argv'] == verify]
+        dumps = [row for row in commands if row['argv'] == inspect]
+        if (len(checks) != 1 or checks[0]['exit_status'] != 0 or not dumps
+                or any(row['exit_status'] != 0 or row['stdout'] != dumps[0]['stdout'] for row in dumps)):
+            raise ValueError('missing or inconsistent native signature evidence: ' + name)
+        blocks = re.split(r'(?m)^Load command [0-9]+\s*$', dumps[0]['stdout'])[1:]
+        observed = {'LC_ID_DYLIB': [], 'LC_LOAD_DYLIB': [], 'LC_RPATH': []}
+        signatures = []
+        for block in blocks:
+            fields = [line.strip() for line in block.splitlines() if line.strip()]
+            if not fields or not fields[0].startswith('cmd '):
+                raise ValueError('malformed Darwin load command: ' + name)
+            kind = fields[0][4:]
+            if kind == 'LC_CODE_SIGNATURE':
+                sizes = [line.removeprefix('datasize ') for line in fields if line.startswith('datasize ')]
+                if len(sizes) != 1 or not sizes[0].isdecimal():
+                    raise ValueError('malformed Darwin signature size: ' + name)
+                signatures.append(int(sizes[0]))
+            if kind in observed:
+                key = 'path ' if kind == 'LC_RPATH' else 'name '
+                values = [line[len(key):].split(' (offset ', 1)[0] for line in fields if line.startswith(key)]
+                if len(values) != 1:
+                    raise ValueError('malformed Darwin load path: ' + name)
+                observed[kind].append(values[0])
+        if (len(signatures) != 1 or signatures[0] <= 0 or observed['LC_RPATH'] != rpaths
+                or observed['LC_ID_DYLIB'] != ([identity] if identity else [])
+                or sorted(observed['LC_LOAD_DYLIB']) != sorted(imports)):
+            raise ValueError('unexpected signed Darwin load commands: ' + name)
+        observations[name] = {'sha256': expected, 'path': str(path), 'signature_bytes': signatures[0],
+                              'load_commands': observed}
+    return observations
 
 
 def _deployment(otool, artifact, commands, *, sdk_version):
@@ -732,6 +800,7 @@ def qualify(archive: Path, expected_sha256: str, output: Path) -> dict:
                 reports[name]['rpaths'] = _rpaths(host['tools']['otool']['path'], artifact, expected_rpaths[name], commands)
                 reports[name]['deployment'] = _deployment(host['tools']['otool']['path'], artifact, commands,
                                                            sdk_version=host['sdk_version'])
+        report['signed_images'] = signed_image_evidence(prefix, reports, manifest, host, commands, execute=True)
         reports['debug'] = darwin_sdk_debug.qualify(
             native, dwarf, host['tools']['dsymutil']['path'], project, prefix / DEMO)
         if (native(project / 'static') != WITNESS or

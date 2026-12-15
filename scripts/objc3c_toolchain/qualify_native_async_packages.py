@@ -61,10 +61,32 @@ def check_c17_metadata(metadata):
         raise ValueError('C frame scope lost its callable ABI or group contract')
 
 
-def qualify_owned_c17_pch(sdk, target, provider, output, ownership, optimization):
+OWNED_ROUTES = (
+    'DISPOSE_UNSTARTED', 'CANCEL_BEFORE_ENTRY', 'CANCEL_WHILE_SUSPENDED',
+    'DESTROY_WHILE_SUSPENDED', 'RETURN_OWNED', 'THROW_OWNED', 'DROP_RESULT',
+    'DROP_ERROR', 'COPY_RESULT_TWICE', 'RETAIN_ERROR_TWICE',
+)
+OWNED_TRACE = ''.join(route + '\n' for route in OWNED_ROUTES)
+
+
+def owned_trace(path):
+    trace = path.read_bytes()
+    if trace != OWNED_TRACE.encode():
+        raise ValueError(f'incomplete C17 owned frame lifecycle trace: {path}')
+    return trace.decode().splitlines()
+
+
+def prepare_owned_suite(workspace, suite):
+    source = workspace.parent / 'app/main.m'
+    source.write_bytes(b'#define C_FRAME_TRACE 1\n' + source.read_bytes())
+    packages.write_json(suite, {'schema': 'objc3c.workspace-tests.v1', 'cases': {
+        'owned': {'product': '@application', 'args': [], 'stdin': '', 'stdout': OWNED_TRACE,
+                  'stderr': '', 'exit': 0}}})
+
+
+def prepare_owned_c17_pch(sdk, target, provider, output, ownership, optimization):
     output.mkdir()
-    header = output / 'owned.h'
-    shutil.copyfile(provider / 'owned.h', header)
+    header = provider / 'owned.h'
     source = output / 'client.m'
     shutil.copyfile(provider.parent / 'app/main.m', source)
     pch, provider_obj, client_obj, executable = (
@@ -76,7 +98,7 @@ def qualify_owned_c17_pch(sdk, target, provider, output, ownership, optimization
              '-' + optimization, '-isystem', str(sdk / 'include')]
     commands = [
         [*flags, '-c', str(provider / 'module.m'), '-o', str(provider_obj)],
-        [*flags, '-x', 'objective-c-header', str(header), '-o', str(pch)],
+        [*flags, '-Xclang', '-fmodules-embed-all-files', '-x', 'objective-c-header', str(header), '-o', str(pch)],
         [*flags, '-DC_FRAME_HEADER_REPLAY', '-include-pch', str(pch),
          '-c', str(source), '-o', str(client_obj)],
         [str(sdk / 'bin/clang++'), '--no-default-config', target_flag, '-fuse-ld=lld',
@@ -84,12 +106,25 @@ def qualify_owned_c17_pch(sdk, target, provider, output, ownership, optimization
          '-Wl,-rpath,' + str(sdk / 'lib'), '-o', str(executable)],
         [str(executable)],
     ]
+    run_pch_commands(sdk, output, commands[:2], 0)
+    return commands
+
+
+def run_pch_commands(sdk, output, commands, start):
     env = packages.environment(sdk)
-    for index, command in enumerate(commands):
+    for index, command in enumerate(commands, start):
         with (output / f'{index}.log').open('w') as log:
             subprocess.run(command, cwd=output, env=env, stdout=log, timeout=60,
                            stderr=subprocess.STDOUT, check=True)
-    return {'status': 'PASS', 'pch_sha256': packages.digest(pch),
+
+
+def replay_owned_c17_pch(sdk, output, commands):
+    if any(Path(command[-3]).exists() for command in commands[:2]):
+        raise ValueError('C17 frame replay requires provider source and header removal')
+    run_pch_commands(sdk, output, commands[2:], 2)
+    pch, provider_obj, client_obj, executable = (
+        output / name for name in ('owned.pch', 'provider.o', 'client.o', 'client'))
+    return {'status': 'PASS', 'provider_inputs_removed': True, 'pch_sha256': packages.digest(pch),
             'provider_object_sha256': packages.digest(provider_obj),
             'consumer_object_sha256': packages.digest(client_obj),
             'executable_sha256': packages.digest(executable), 'commands': commands}
@@ -116,8 +151,17 @@ def qualify(sdk: Path, output: Path, *, c17_only: bool = False) -> dict:
                 workspace = prepare(sdk, root / 'sources', language, standard, ownership,
                                     fixture=fixture)
                 built = root / 'built'
-                first = build_graph(sdk, workspace, built, optimization)
-                repeated = build_graph(sdk, workspace, built, optimization)
+                suite = None
+                traces = {}
+                if language == 'objective-c':
+                    suite = root / 'owned-tests.json'
+                    prepare_owned_suite(workspace, suite)
+                first = build_graph(sdk, workspace, built, optimization, test_suite=suite)
+                if suite:
+                    traces['cold'] = owned_trace(built / 'tests/owned.stdout')
+                repeated = build_graph(sdk, workspace, built, optimization, test_suite=suite)
+                if suite:
+                    traces['warm'] = owned_trace(built / 'tests/owned.stdout')
                 if len(repeated['nodes']) != 2 or not all(
                         row['reused'] for row in repeated['nodes'].values()):
                     raise ValueError('native async package failed complete compile reuse')
@@ -134,7 +178,7 @@ def qualify(sdk: Path, output: Path, *, c17_only: bool = False) -> dict:
                         optimization_controls = verify_metadata_modes(metadata_path)
                 else:
                     check_c17_metadata(metadata)
-                    c17_ownership['owned_pch'] = qualify_owned_c17_pch(
+                    pch_commands = prepare_owned_c17_pch(
                         sdk, manifest['target'], workspace.parent / 'provider', root / 'owned-pch',
                         ownership, optimization)
                 interface_sha = packages.digest(metadata_path)
@@ -153,10 +197,16 @@ def qualify(sdk: Path, output: Path, *, c17_only: bool = False) -> dict:
                 shutil.rmtree(workspace.parent)
                 shutil.rmtree(built)
                 shutil.rmtree(root / 'publication')
+                if suite:
+                    c17_ownership['owned_pch'] = replay_owned_c17_pch(sdk, root / 'owned-pch', pch_commands)
+                    traces['pch'] = owned_trace(root / 'owned-pch/4.log')
                 consumed = packages.consume(sdk, package, publication['content_sha256'],
                                              application, root / 'consumer')
                 if consumed['provider_compilations'] or len(consumed['modules']) != 1:
                     raise ValueError('native async consumer rebuilt or lost its provider')
+                if suite:
+                    traces['package'] = owned_trace(root / 'consumer/execution.log')
+                    c17_ownership['owned_traces'] = traces
                 specialization_rejected = False
                 if language == 'objective-c++':
                     rejected_application = client / 'rejected-application.json'

@@ -28,8 +28,8 @@ from .darwin_registration import (
 )
 from .darwin_sdk import (
     API_HEADER, ARCHIVE_NAME, ARCHIVE_ROOT, DEMO, DRIVER, HOST_PAIRS, LIBRARY, PAYLOAD_SCHEMA, PROFILE, RECEIPT_SCHEMA,
-    REGISTRY_ORDER_IMAGES, REGISTRY_ORDER_SOURCES, REGISTRY_ORDER_WITNESSES, SDK_VERSION,
-    SYSTEM, WITNESS, XCODE, _host_requirements,
+    REGISTRY_ORDER_IMAGES, REGISTRY_ORDER_SOURCES, REGISTRY_ORDER_WITNESSES, SDK_VERSION as SDK_VERSION,
+    SYSTEM, WITNESS, XCODE as XCODE, _host_requirements, signed_image_evidence,
 )
 from .package import MANIFEST, _digest
 from . import darwin_sdk_task_services as task_services
@@ -733,6 +733,10 @@ def package(root: Path, runtime: dict, revision: str, *, require_sanitizers: boo
         ('liblate-parent.dylib', 'liblate-parent.dylib', 'dynamic_library'),
     ):
         require_macho(path, consumer + relative, qualified['artifacts'][name], kind)
+    signed = signed_image_evidence(Path(installed['prefix']), qualified['artifacts'], manifest,
+                                   installed['host'], qualified['commands'])
+    if qualified.get('signed_images') != signed:
+        raise ValueError('Darwin SDK signature evidence differs from the installed images')
     darwin_sdk_debug.verify_retained(path, consumer, qualified)
     artifacts = qualified['artifacts']
     static = artifacts['static']['path']

@@ -47,14 +47,28 @@ separate counters. The MRC method balances the consumed argument in a native
 `defer`.
 
 Successful return and checked failure publish the original argument as the
-result or error. The consumer copies the result or retains the error, releases
-the task, drains its autorelease pool, and checks identity and final
-destruction. The ARC and MRC O0/O2 qualification runs the same sends through a
-source graph, a declaration-only PCH linked with a separate provider object, and
-a relocated package after provider source and build removal. The semantic
-interface check requires the method's C-frame ABI, typed `id<Error>` effect and
-consumed parameter contract.
+result or error. Each completion runs with zero, one and two readers. With
+zero readers, releasing the task and draining the pool must destroy the
+argument. With two readers, the second copy or retained error must preserve
+the object's identity after the first reader releases its claim. The last
+release must destroy it exactly once.
 
-All four configurations passed with the expanded checkout fixture against the
-verified x86-64 Preview 2 SDK. Fresh native x86-64 and AArch64 SDK qualification
-for this witness is tracked in [#8358](https://github.com/doublemover/Slopjective-C/issues/8358).
+Attempts to copy a result before entry or during suspension must return
+`NOT_READY`. Cancelled and failed tasks must report `CANCELLED` and `FAILED`
+respectively. Each unsuccessful read must leave the destination unchanged.
+A late cancellation request must preserve the terminal completion.
+
+The C17 qualification checks all ten routes under ARC and MRC at O0 and O2.
+Each mode runs a cold source build, a fully reused build, a declaration-only
+PCH consumer linked with a separate provider object and a relocated package
+consumer. Clang embeds the declaration header in the PCH. The qualifier
+removes the provider implementation, header and source build before compiling
+either independent consumer. The semantic interface must retain the method's
+C-frame ABI, typed `id<Error>` effect and consumed parameter contract.
+
+All 160 route checks passed on Linux x86-64 using the checkout fixture and
+Preview 2 SDK. The focused PR check runs the source and PCH paths at ARC O2.
+Fresh archive verification on x86-64 and AArch64 remains open in
+[#8358](https://github.com/doublemover/Slopjective-C/issues/8358). This
+evidence covers the owned C17 method above. Broader public async feature
+predicates remain reserved.

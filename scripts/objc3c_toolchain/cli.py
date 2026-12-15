@@ -90,6 +90,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "build-packages":
             from .source_graph import run_workspace
             result = run_workspace(args)
+            if args.fix_patch:
+                sys.stdout.buffer.write(result)
+                return 0
         elif args.command == "build-sdk":
             from .linux_sdk import build_sdk
             result = build_sdk(args.repo, fetch=args.fetch, install_root=args.install_root, foundation_sdk=args.foundation_sdk,
@@ -142,6 +145,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"objc3c-toolchain: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2))
+    if args.command == "build-packages" and args.check_dependencies and result['status'] != 'PASS':
+        return 1
     return 0
 
 

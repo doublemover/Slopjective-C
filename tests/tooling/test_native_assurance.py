@@ -29,9 +29,12 @@ def test_installed_only_dispatch_reuses_the_sdk_producer_and_selects_one_consume
     assert GROUPS['product-producer'] == ('package', 'upstream')
 
 
-@pytest.mark.parametrize('defect', [None, 'c17-replay', 'c17-mode', 'cxx-source', 'swift-seal', 'wrong-product', 'wrong-sha'])
+@pytest.mark.parametrize('defect', [None, 'c17-replay', 'c17-mode', 'c17-missing-route',
+    'c17-duplicate-route', 'c17-skip-consumer', 'c17-warm-rebuild', 'c17-wrong-object',
+    'c17-header', 'c17-flags', 'c17-conflicting-flags', 'c17-wrong-source-mode', 'c17-wrong-pch', 'c17-wrong-executable', 'cxx-source', 'swift-seal', 'wrong-product', 'wrong-sha'])
 def test_installed_product_verifier_binds_all_owner_results(tmp_path, monkeypatch, defect):
     from scripts.objc3c_assurance import installed_product as owner
+    from scripts.objc3c_toolchain.qualify_native_async_packages import OWNED_ROUTES
 
     plan = select([], **REV, periodic=True)
     monkeypatch.setattr(owner, 'from_checkout', lambda *args, **kwargs: plan)
@@ -62,10 +65,27 @@ def test_installed_product_verifier_binds_all_owner_results(tmp_path, monkeypatc
         for optimization in ('O0', 'O2'):
             pch = {'status': 'PASS', **{name: 'f' * 64 for name in (
                 'pch_sha256', 'provider_object_sha256', 'consumer_object_sha256', 'executable_sha256')}}
-            pch['commands'] = [[], [], ['-include-pch', '-DC_FRAME_HEADER_REPLAY'], [], []]
+            flags = ['clang', '--target=' + target, '-std=c17', '-' + optimization,
+                     '-fobjc-arc' if ownership == 'arc' else '-fno-objc-arc',
+                     '-fobjc-version=3', '-fobjc-runtime=gnustep-2.2']
+            pch['provider_inputs_removed'] = True
+            pch['commands'] = [
+                [*flags, '-c', 'module.m', '-o', 'provider.o'],
+                [*flags, '-Xclang', '-fmodules-embed-all-files', '-x', 'objective-c-header', 'owned.h', '-o', 'owned.pch'],
+                [*flags, '-DC_FRAME_HEADER_REPLAY', '-include-pch', 'owned.pch', '-c', 'client.m', '-o', 'client.o'],
+                ['clang++', 'client.o', 'provider.o', '-o', 'client'], ['client']]
+            graphs = {key: {'status': 'PASS', 'sdk_seal': seal, 'tests': {'count': 1},
+                            'installation': {'optimization': optimization, 'application_mode': {
+                                'language': 'objective-c', 'standard': 'c17', 'ownership': ownership}},
+                            'executable_sha256': 'c' * 64,
+                            'applications': {'@application': {'executed': True}},
+                            'nodes': {name: {'reused': reused} for name in ('fixture.CFrame', '@application')}}
+                      for key, reused in [('source_graph', False), ('reused_graph', True)]}
+            traces = {stage: list(OWNED_ROUTES) for stage in ('cold', 'warm', 'pch', 'package')}
             cases.append({'language': 'objective-c', 'standard': 'c17', 'ownership': ownership,
                 'optimization': optimization, 'provider_source_removed': True, 'provider_compilations': 0,
-                'owned_pch': pch, 'package_sha256': 'a' * 64, 'consumer': {'status': 'PASS', 'sdk_seal': seal,
+                'owned_pch': pch, 'owned_traces': traces, **graphs, 'package_sha256': 'a' * 64,
+                'consumer': {'status': 'PASS', 'sdk_seal': seal, 'executed': True,
                     'provider_compilations': 0, 'modules': ['fixture.CFrame'], 'package_content_sha256': 'a' * 64}})
     write(owners, 'native-c17-frames/qualification.json', {'schema': 'objc3c.native-async-packages.v1',
         'status': 'PASS', 'scope': 'owned-c17', 'sdk_seal': seal, 'target': target,
@@ -88,11 +108,35 @@ def test_installed_product_verifier_binds_all_owner_results(tmp_path, monkeypatc
         'c17': owner._c17(owners, product), 'cxx': owner._cxx(owners, product), 'artifacts': owner._owner_artifacts(owners),
         'commands': [{'name': name, 'exit_code': 0, 'timed_out': False} for name in owner.OWNERS]})
 
-    if defect in ('c17-replay', 'c17-mode'):
+    if defect and defect.startswith('c17-'):
         path = owners / 'native-c17-frames/qualification.json'
         report = json.loads(path.read_text())
+        case = report['cases'][0]
+        commands = case['owned_pch']['commands']
         if defect == 'c17-replay':
-            report['cases'][0]['owned_pch']['commands'][2].remove('-include-pch')
+            commands[2].remove('-include-pch')
+        elif defect == 'c17-missing-route':
+            case['owned_traces']['package'].pop()
+        elif defect == 'c17-duplicate-route':
+            case['owned_traces']['warm'][0] = 'DROP_RESULT'
+        elif defect == 'c17-skip-consumer':
+            case['consumer']['executed'] = False
+        elif defect == 'c17-warm-rebuild':
+            case['reused_graph']['nodes']['fixture.CFrame']['reused'] = False
+        elif defect == 'c17-wrong-object':
+            commands[3][2] = 'other.o'
+        elif defect == 'c17-header':
+            case['owned_pch']['provider_inputs_removed'] = False
+        elif defect == 'c17-flags':
+            commands[1].remove('-fobjc-arc')
+        elif defect == 'c17-conflicting-flags':
+            commands[2].insert(-3, '-fno-objc-arc')
+        elif defect == 'c17-wrong-source-mode':
+            case['source_graph']['installation']['application_mode']['ownership'] = 'mrc'
+        elif defect == 'c17-wrong-pch':
+            commands[2][commands[2].index('-include-pch') + 1] = 'other.pch'
+        elif defect == 'c17-wrong-executable':
+            commands[-1] = ['unrelated']
         else:
             report['cases'].pop()
         write(owners, 'native-c17-frames/qualification.json', report)

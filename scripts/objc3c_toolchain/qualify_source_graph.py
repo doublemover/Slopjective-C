@@ -13,12 +13,12 @@ import tempfile
 
 if __package__:
     from . import binary_packages as packages
-    from .source_graph import build_graph, check_reports, suite_matrix
+    from .source_graph import build_graph, check_reports, plan_tests, suite_matrix
     from .diagnostic_termination import require_diagnostic_exit
     from .sdk_example import dependencies, digest, environment, runtime_link_flags, write_json
 else:
     import binary_packages as packages
-    from build import build_graph, check_reports, suite_matrix
+    from build import build_graph, check_reports, plan_tests, suite_matrix
     from diagnostic_termination import require_diagnostic_exit
     from sdk_example import dependencies, digest, environment, runtime_link_flags, write_json
 
@@ -227,14 +227,16 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
             data = json.loads(manifest.read_text())
             original_source = manifest.parent / data['source']
             source = original_source.with_suffix(suffix)
-            if source != original_source: original_source.rename(source)
+            if source != original_source:
+                original_source.rename(source)
             data.update(ownership=ownership, provider_ownership=ownership, language=language, standard=standard, source=source.name)
             manifest.write_text(json.dumps(data))
         workspace = sources / 'workspace.json'
         data = json.loads(workspace.read_text())
         original_source = sources / data['application']['root'] / data['application']['source']
         source = original_source.with_suffix(suffix)
-        if source != original_source: original_source.rename(source)
+        if source != original_source:
+            original_source.rename(source)
         data['application'].update(ownership=ownership, language=language, standard=standard, source=source.name)
         workspace.write_text(json.dumps(data))
         build = sources / 'build' / case_prefix
@@ -326,6 +328,21 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
         rejected = subprocess.run(command, cwd=root, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, errors='replace')
         require_diagnostic_exit(rejected.returncode, rejected.stdout, 'package build failed:', 'identity lock')
+        # Check the SDK command once for the PR's locked transport mode.
+        if (language, standard, ownership, optimization) == LOCKED_TRANSPORT_MODE:
+            check = subprocess.run([*command[:3], '--check-dependencies'], cwd=root, capture_output=True)
+            if check.returncode != 1 or check.stderr:
+                raise ValueError('installed dependency check did not return a structured lock error')
+            report = json.loads(check.stdout)
+            mismatch, = report['diagnostics']
+            consumer, provider = mismatch['sites']
+            if (report['status'] != 'FAIL' or mismatch['code'] != 'package-mismatch'
+                    or consumer['location']['pointer'] != '/dependencies/0/package'
+                    or consumer['location']['source_sha256'] != digest(manifest)
+                    or provider['location']['pointer'] != '/package'
+                    or provider['location']['source_sha256'] != digest(sources / 'left/package.json')):
+                raise ValueError('dependency check lost the consumer lock or provider declaration')
+            write_json(output / f'{case_prefix}-dependency-check.json', report)
         if (build / 'build-report.json').read_bytes() != prior_report:
             raise ValueError('wrong package lock did not reject before changing a prior build record')
         manifest.write_bytes(content)
@@ -349,6 +366,8 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
             diagnostic = "module declaration 'fixture.Unexpected' does not match the selected package module 'fixture.Leaf'"
             code = require_private_visibility_exit(
                 rejected, module_object.with_name('compile-result.json'), retained_log, diagnostic)
+            if diagnostic not in rejected.stdout or leaf.name + ':' not in rejected.stdout:
+                raise ValueError('module identity error missing source location or explanation on the CLI')
             if (hashlib.sha256(module_object.read_bytes()).hexdigest() != previous_object or
                     (build / 'build-report.json').exists()):
                 raise ValueError('module declaration mismatch replaced a previously admitted package')
@@ -371,6 +390,8 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
         diagnostic = ("error: use of undeclared identifier 'right'" if language == 'c++' else
             "error: module-qualified name '@fixture.Right.right' refers to a module that is not imported")
         code = require_private_visibility_exit(rejected, build / 'application/compile-result.json', retained_log, diagnostic)
+        if diagnostic not in rejected.stdout or app.name + ':' not in rejected.stdout:
+            raise ValueError('private import error missing source location or explanation on the CLI')
         if (hashlib.sha256(obj.read_bytes()).hexdigest() != before or
                 (build / 'build-report.json').exists()):
             raise ValueError('private transitive visibility did not reject with the object preserved')
@@ -444,8 +465,13 @@ def qualify_applications(sdk: Path, output: Path) -> dict:
             raise ValueError('mixed library publication differs from its declared closure')
         suite = sources / 'tests.json'
         write_json(suite, {'schema': 'objc3c.workspace-tests.v1', 'cases': {
-            name: {'product': name, 'args': [], 'stdin': '', 'stdout': '', 'stderr': '', 'exit': 0}
+            name: {'product': name, 'args': [], 'stdin': '', 'stdout': '', 'stderr': '', 'exit': 0,
+                   'weight': 4 if name == 'Right' else 1}
             for name in applications}})
+        affected = plan_tests(workspace, suite, paths=['client-Right/check.m'])
+        shared = plan_tests(workspace, suite, modules=['fixture.Leaf'])
+        if affected['cases'] != ['Right'] or shared['cases'] != ['Left', 'Right']:
+            raise ValueError('test planning lost application or shared module dependencies')
         workers = []
         for row in suite_matrix(workspace, suite, 2)['include']:
             run = build_graph(sdk, workspace, build, jobs=2, test_suite=suite,
@@ -463,6 +489,8 @@ def qualify_applications(sdk: Path, output: Path) -> dict:
                     path = Path('tests') / (case + '.' + stream)
                     shutil.copyfile(build / path, directory / path)
             workers.append(directory)
+        selected_tests = check_reports(workspace, suite, workers[:1], 'O2', affected['cases'])
+        write_json(output / 'affected.json', selected_tests)
         verified = check_reports(workspace, suite, workers, 'O2')
         write_json(output / 'verified.json', verified)
         for phase, report in [('cold', cold), ('selected', selected), ('edited', warm)]:
@@ -484,15 +512,31 @@ def qualify_parallel(sdk: Path, output: Path) -> dict:
 
         def invoke(label, jobs):
             command = [str(sdk / 'bin/objc3c-build'), '--workspace', str(sources / 'workspace.json'),
-                       '--output-dir', str(build), '--optimization', 'O2', '--jobs', str(jobs)]
+                       '--output-dir', str(build), '--optimization', 'O2', '--jobs', str(jobs), '--explain']
             result = subprocess.run(command, cwd=root, capture_output=True, text=True, errors='replace')
             (output / f'{label}.log').write_text(result.stdout + result.stderr)
             return result
 
         def run(label, jobs=2):
-            invoke(label, jobs).check_returncode()
+            process = invoke(label, jobs)
+            process.check_returncode()
             shutil.copyfile(report_path, output / f'{label}.json')
             report = json.loads(report_path.read_text())
+            diagnostic_path = build / 'build-diagnostics.json'
+            diagnostics = json.loads(diagnostic_path.read_bytes())
+            if (report['diagnostic_report']['sha256'] != digest(diagnostic_path)
+                    or not diagnostics['compile_success'] or diagnostics['without_diagnostics']
+                    or set(diagnostics['units']) != set(report['nodes'])
+                    or any(row['reused'] != report['nodes'][name]['reused']
+                           for name, row in diagnostics['units'].items())):
+                raise ValueError(f'{label}: native diagnostics do not describe the current compilation')
+            timing = report['timing']
+            if (json.loads(process.stdout)['timing'] != timing or timing['phases']['validate'] < 0
+                    or timing['critical_path_seconds'] > timing['worker_seconds']
+                    or timing['critical_path'] not in [
+                        ['fixture.Leaf', branch, 'fixture.Top', '@application']
+                        for branch in ('fixture.Left', 'fixture.Right')]):
+                raise ValueError(f'{label}: installed builder reported an inconsistent compilation path')
             if (report['jobs'] != jobs or report['order'] != LOCKED_DIAMOND or
                     set(report['nodes']) != {*LOCKED_DIAMOND, '@application'}):
                 raise ValueError(f'{label}: installed builder lost its worker budget or canonical node order')
@@ -520,7 +564,8 @@ def qualify_parallel(sdk: Path, output: Path) -> dict:
 
         right = sources / 'right/module.m'
         valid_source = right.read_bytes()
-        right.write_bytes(valid_source + b'\nint injected_failure = ;\n')
+        broken = '/* 🍐 */ int injected_failure = 1'
+        right.write_bytes(valid_source + b'\n' + broken.encode() + b'\n')
         provider = build / 'modules/fixture.Right'
         blocked_paths = [build / 'modules/fixture.Top/lookup.log', build / 'application/lookup.log',
                          build / 'application.bin']
@@ -531,17 +576,69 @@ def qualify_parallel(sdk: Path, output: Path) -> dict:
         shutil.copyfile(provider / 'compile.log', log)
         require_diagnostic_exit(failure.returncode, failure.stdout + failure.stderr, 'package build failed:')
         outcome = json.loads((provider / 'compile-result.json').read_text())
-        require_diagnostic_exit(outcome['exit_code'], log.read_text(errors='replace'), 'expected expression')
+        require_diagnostic_exit(outcome['exit_code'], log.read_text(errors='replace'), "expected ';'")
+        preview = [str(sdk / 'bin/objc3c-build'), '--workspace', str(sources / 'workspace.json'),
+                   '--preview-fixes', str(build)]
+        def fixes():
+            return json.loads(subprocess.check_output(preview, cwd=root))
+
+        failed = json.loads((build / 'build-diagnostics.json').read_bytes())
+        actions = fixes()['actions']
+        expected = {'line': valid_source.count(b'\n') + 1, 'character': len(broken.encode('utf-16-le')) // 2}
+        if (failed['compile_success'] or not {'fixture.Top', '@application'} <= set(failed['without_diagnostics'])
+                or len(actions) != 1 or actions[0]['unit'] != 'fixture.Right'
+                or actions[0]['source_sha256'] != {right.as_uri(): digest(right)}
+                or actions[0]['edit']['changes'] != {right.as_uri(): [
+                    {'range': {'start': expected, 'end': expected}, 'newText': ';'}]}):
+            raise ValueError('failed workspace compiler did not retain the exact physical repair')
+        def export(option):
+            return json.loads(subprocess.check_output([*preview[:-2], option, str(build)], cwd=root))
+
+        editor = export('--editor-diagnostics')
+        sarif = export('--sarif')
+        repairs = [row for row in sarif['runs'][0]['results'] if row.get('fixes')]
+        if (len(editor['codeActions']) != 1 or editor['codeActions'][0]['edit'] != actions[0]['edit']
+                or len(repairs) != 1 or repairs[0]['level'] != 'error'):
+            raise ValueError('workspace diagnostic exports lost the compiler repair')
+        change = repairs[0]['fixes'][0]['artifactChanges'][0]
+        replacement = change['replacements'][0]
+        if (change['artifactLocation']['uri'] != right.relative_to(sources).as_posix()
+                or replacement['insertedContent']['text'] != ';'
+                or replacement['deletedRegion']['startColumn'] != expected['character'] + 1):
+            raise ValueError('SARIF repair does not match the provider and UTF-16 insertion point')
+        write_json(output / 'parallel-failure.sarif', sarif)
+        write_json(output / 'parallel-repair.json', actions)
+        patch_command = [*preview[:-2], '--fix-patch', str(build)]
+        patch = subprocess.check_output(patch_command, cwd=root)
+        if (not patch.startswith(b'diff --git a/right/module.m b/right/module.m\n')
+                or not patch.endswith(f'-{broken}\n+{broken};\n'.encode())
+                or patch != subprocess.check_output([*patch_command, '--fix-only', 'fixture.Right',
+                                                      str(actions[0]['index'])], cwd=root)
+                or right.read_bytes() != valid_source + b'\n' + broken.encode() + b'\n'):
+            raise ValueError('compiler patch did not preserve the physical provider repair')
+        (output / 'parallel-repair.patch').write_bytes(patch)
         if report_path.exists() or installation_path.exists() or any(path.stat().st_mtime_ns for path in blocked_paths):
             raise ValueError('a failed ready provider allowed dependent work, linking or a successful build record')
         retained = next(row['artifacts'] for row in edited['installation']['packages']
                         if row['module']['canonical_name'] == 'fixture.Right')
-        for name, digest in retained.items():
-            if hashlib.sha256((build / name).read_bytes()).hexdigest() != digest:
+        for name, expected_digest in retained.items():
+            if hashlib.sha256((build / name).read_bytes()).hexdigest() != expected_digest:
                 raise ValueError('a rejected provider replaced a previously verified product')
 
         right.write_bytes(valid_source)
+        stale_patch = subprocess.run(patch_command, cwd=root, capture_output=True)
+        if stale_patch.returncode != 1 or stale_patch.stdout or b'unavailable compiler fixes' not in stale_patch.stderr:
+            raise ValueError('stale workspace repair did not reject the entire patch')
+        stale = fixes()
+        if stale['actions'] or not any(item['unit'] == 'fixture.Right' for item in stale['skipped']):
+            raise ValueError('stale compiler edit survived a source change')
+        if export('--editor-diagnostics')['codeActions'] or any(
+                row.get('fixes') for row in export('--sarif')['runs'][0]['results']):
+            raise ValueError('diagnostic export retained a stale repair')
         retry = run('parallel-retry')
+        cleared = export('--editor-diagnostics')
+        if not any(row['uri'] == right.as_uri() and not row['diagnostics'] for row in cleared['publishDiagnostics']):
+            raise ValueError('successful retry did not clear the corrected provider diagnostics')
         if any(node['reused'] for node in retry['nodes'].values()) or products(retry) != products(edited):
             raise ValueError('retry after provider failure did not reproduce the verified products')
         return {'status': 'PASS', 'jobs': 2, 'serial_parallel_parity': True,

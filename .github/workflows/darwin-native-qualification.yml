@@ -32,10 +32,14 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 360
     outputs:
+      producer_attempt: ${{ steps.runtime.outputs.attempt }}
+      consumer_outcome: ${{ steps.consumer.outcome }}
       runtime_selected: ${{ steps.runtime.outputs.selected }}
       sanitizers_selected: ${{ steps.runtime.outputs.sanitizers }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      EXPECTED_DARWIN_ROW: ${{ inputs.row }}
       EXPECTED_XCODE: ${{ inputs.xcode }}
       EXPECTED_XCODE_BUILD: ${{ inputs.xcode_build }}
       EXPECTED_SDK: ${{ inputs.sdk }}
@@ -68,6 +72,8 @@ jobs:
           RUN_RUNTIME: ${{ inputs.runtime_registration }}
           RUN_SANITIZERS: ${{ inputs.runtime_sanitizers }}
         run: |
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "consumer_python=$(command -v python3)" >> "$GITHUB_OUTPUT"
           if [[ "$RUN_RUNTIME" != true ]]; then
             RUN_RUNTIME=false
           fi
@@ -202,23 +208,8 @@ jobs:
             !${{ runner.temp }}/darwin-bootstrap-evidence/runtime/sdk/qualification/Relocated Objective-C 3 SDK/**
           if-no-files-found: error
           retention-days: 7
-  xscomic:
-    name: Build and run xsComic against the installed Apple Silicon SDK
-    needs: bootstrap
-    if: needs.bootstrap.outputs.runtime_selected == 'true'
-    runs-on: macos-15
-    permissions:
-      actions: read
-      contents: read
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      EXPECTED_DARWIN_ROW: ${{ inputs.row }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: Read the exact xsComic source pin
+        if: steps.runtime.outputs.selected == 'true'
         id: app
         shell: bash
         run: |
@@ -236,27 +227,31 @@ jobs:
               print(f"revision={pin['revision']}", file=output)
           PY
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.runtime.outputs.selected == 'true'
         with:
           repository: doublemover/xsComic
           ref: ${{ steps.app.outputs.revision }}
           path: xscomic-consumer
           persist-credentials: false
       - name: Install codecs, the window libraries, and pixel test dependencies
+        if: steps.runtime.outputs.selected == 'true'
         shell: bash
         run: |
           brew install pkg-config libarchive jpeg-turbo libpng webp libtiff libavif libheif giflib sdl2-compat sdl2_ttf
-          python3 -m venv "$RUNNER_TEMP/xscomic-test-env"
+          "${{ steps.runtime.outputs.consumer_python }}" -m venv "$RUNNER_TEMP/xscomic-test-env"
           "$RUNNER_TEMP/xscomic-test-env/bin/python3" -m pip install Pillow
           echo "$RUNNER_TEMP/xscomic-test-env/bin" >> "$GITHUB_PATH"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: darwin-arm64-bootstrap-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.artifact_suffix }}
-          path: ${{ runner.temp }}/darwin-sdk-producer
       - name: Install the SDK archive produced by this revision
+        if: steps.runtime.outputs.selected == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          package="$RUNNER_TEMP/darwin-sdk-producer/runtime/sdk/package"
+          package="$RUNNER_TEMP/darwin-bootstrap-evidence/runtime/sdk/package"
+          # Keep the producer's tools and previous install off their original paths.
+          mkdir "$RUNNER_TEMP/producer-only"
+          mv "$RUNNER_TEMP/darwin-llvm" "$RUNNER_TEMP/darwin-compiler-cache" \
+            "$RUNNER_TEMP/darwin-bootstrap-evidence/runtime/sdk/qualification/Relocated Objective-C 3 SDK" \
+            "$RUNNER_TEMP/producer-only/"
           evidence="$RUNNER_TEMP/xscomic-evidence"
           sdk="$RUNNER_TEMP/xsComic Objective-C 3 SDK"
           mkdir -p "$evidence"
@@ -281,6 +276,8 @@ jobs:
           test -x "$sdk/bin/objc3c"
           printf 'XSCOMIC_OBJC3_SDK=%s\n' "$sdk" >> "$GITHUB_ENV"
       - name: Verify the core suite and the relocated app in parallel
+        if: steps.runtime.outputs.selected == 'true'
+        id: consumer
         shell: bash
         working-directory: xscomic-consumer
         env:
@@ -308,7 +305,7 @@ jobs:
           cat "$evidence/suite.log" "$app/qualification.log"
           exit "$status"
       - name: Retain xsComic SDK identity, test logs, and native products
-        if: always()
+        if: always() && steps.app.outcome == 'success'
         shell: bash
         run: |
           destination="$RUNNER_TEMP/xscomic-evidence/core"
@@ -318,7 +315,7 @@ jobs:
             if [[ -f "$path" ]]; then cp "$path" "$destination/"; fi
           done
       - name: Upload the xsComic qualification evidence
-        if: always()
+        if: always() && steps.app.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: xscomic-darwin-core-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.artifact_suffix }}
@@ -328,11 +325,11 @@ jobs:
   verify:
     name: Verify retained Apple Silicon evidence
     if: "!cancelled()"
-    needs: [bootstrap, xscomic]
+    needs: bootstrap
     runs-on: ubuntu-26.04
     env:
       NATIVE_OUTCOME: ${{ needs.bootstrap.result }}
-      XSCOMIC_OUTCOME: ${{ needs.xscomic.result }}
+      XSCOMIC_OUTCOME: ${{ needs.bootstrap.outputs.consumer_outcome }}
       RUNTIME_SELECTED: ${{ needs.bootstrap.outputs.runtime_selected }}
       SANITIZERS_SELECTED: ${{ needs.bootstrap.outputs.sanitizers_selected }}
       EXPECTED_DARWIN_ROW: ${{ inputs.row }}
@@ -352,7 +349,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: darwin-arm64-bootstrap-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.artifact_suffix }}
+          name: darwin-arm64-bootstrap-${{ github.run_id }}-${{ needs.bootstrap.outputs.producer_attempt }}${{ inputs.artifact_suffix }}
           path: out/native-darwin-evidence
       - name: Check exact revision and native artifacts
         shell: bash
@@ -364,7 +361,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: env.RUNTIME_SELECTED == 'true'
         with:
-          name: xscomic-darwin-core-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.artifact_suffix }}
+          name: xscomic-darwin-core-${{ github.run_id }}-${{ needs.bootstrap.outputs.producer_attempt }}${{ inputs.artifact_suffix }}
           path: out/xscomic-darwin-evidence
       - name: Admit the native xsComic run from the same SDK
         if: env.RUNTIME_SELECTED == 'true'

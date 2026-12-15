@@ -139,6 +139,14 @@ both orders, checks a live instance before and after the category attaches,
 then calls the saved methods after application handles close. A separate
 process checks that conflicting category selectors are rejected across images.
 
+The installed qualification runs `/usr/bin/codesign --verify --strict` on
+the runtime dylib, both linked clients and both late-loaded dylibs. It binds
+each signature check to the image digest and records the size of its
+`LC_CODE_SIGNATURE`. The independent verifier checks the install name
+(`LC_ID_DYLIB`), imports (`LC_LOAD_DYLIB`) and ordered `LC_RPATH` values
+against those images. A valid local signature provides integrity evidence.
+Developer ID distribution and notarization require separate review.
+
 The installed late-load witness compares the parent and child protocol and
 category addresses with their Mach-O owners. The child image's `@protocol`
 lookup returns the parent's canonical definition after duplicate registration.
@@ -146,8 +154,8 @@ Both the installed consumer and the plugin resolve the same owned runtime.
 The receipt binds the native result and exact `nm` imports from the consumer,
 child dylib and parent dylib. The Linux C control exercises category-before-class
 registration, selector precedence, conformance, duplicate rejection and ARC
-ownership of canonical protocol references. Native Apple Silicon qualification
-of the expanded witness is pending.
+ownership of canonical protocol references. The expanded installed witness passed
+[on both Apple Silicon Xcode rows](https://github.com/doublemover/Slopjective-C/actions/runs/49448606861).
 
 The one- and two-argument fixtures use separate parent and child dylibs. Class
 and instance overrides pass signed arguments through `super`. The two-argument
@@ -217,8 +225,11 @@ compile-time protocols alongside owned allocation and initialization.
 The carrier witness calls a native C function returning a plain `Optional`
 and sends owned `Optional` arguments and results. It checks nil sends,
 active payload ownership, and automatic destruction of an ivar-held
-payload. The Apple Silicon workflow then installs that run's SDK archive
-on a separate runner and builds and executes the pinned xsComic
+payload. Each Xcode row keeps its Apple Silicon runner through the app tests.
+After uploading the SDK evidence, the workflow moves the bootstrap tools,
+compiler cache and first SDK installation out of their original paths.
+It verifies the archive against the producer receipt, installs it in a fresh
+directory and builds and executes the pinned xsComic
 Objective-C 3 core suite. Its artifact retains the source commit, installed
 SDK receipt, compiler version, Mach-O executable, loader paths, and results.
 
@@ -313,8 +324,11 @@ the exact key on the native runner before restore. It verifies the key and the
 compiler and license bytes before using the cache. The retained producer seal
 ties those bytes to the SDK archive and app receipt for the selected row.
 Cache reuse rebuilds the runtime, qualifies a fresh relocated SDK, and runs
-the pinned xsComic consumer in its own job. The next native run will exercise
-the new producer receipt and cache key.
+the pinned xsComic consumer. A separate Linux job checks both artifacts
+from the native job's attempt, even when only verification is retried.
+Both Xcode rows passed the
+[cold producer run](https://github.com/doublemover/Slopjective-C/actions/runs/48879794522)
+and [subsequent reuse](https://github.com/doublemover/Slopjective-C/actions/runs/49448606861).
 
 ### Instance lifetime and the next ABI boundary
 

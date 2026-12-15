@@ -75,7 +75,8 @@ def test_instrumented_runtime_failure_replaces_prior_success(tmp_path, monkeypat
 
 def test_detector_failure_prevents_project_compilation_and_replaces_pass(tmp_path, monkeypatch, product_boundary):
     compiler, resources, output = (tmp_path / name for name in ('compiler', 'resources', 'output'))
-    for path in (compiler, resources, output): path.mkdir()
+    for path in (compiler, resources, output):
+        path.mkdir()
     receipt = output / 'qualification.json'
     receipt.write_text('{"status":"PASS"}')
     class Profiles:
@@ -98,9 +99,12 @@ def test_detector_failure_prevents_project_compilation_and_replaces_pass(tmp_pat
 
 def test_wrong_loaded_native_dependency_prevents_runtime_execution(tmp_path, monkeypatch, product_boundary):
     compiler, resources, output = (tmp_path / name for name in ('compiler', 'resources', 'output'))
-    compiler.mkdir(); resources.mkdir()
-    dependency = tmp_path / 'libobjc.so'; dependency.write_bytes(b'qualified dependency fixture')
-    archive = tmp_path / 'services.a'; archive.write_bytes(b'qualified archive fixture')
+    compiler.mkdir()
+    resources.mkdir()
+    dependency = tmp_path / 'libobjc.so'
+    dependency.write_bytes(b'qualified dependency fixture')
+    archive = tmp_path / 'services.a'
+    archive.write_bytes(b'qualified archive fixture')
     class Profiles:
         def __init__(self, *args, **kwargs): pass
         def get(self, *args, **kwargs):
@@ -130,3 +134,41 @@ def test_wrong_loaded_native_dependency_prevents_runtime_execution(tmp_path, mon
     receipt = json.loads((output / 'qualification.json').read_text())
     assert receipt['status'] == 'FAIL' and receipt['executions'] == []
     assert len(commands) == 3 and all(not Path(command[-1]).exists() for command in commands)
+
+
+@pytest.mark.parametrize('defect', ['missing', 'duplicate', 'profile', 'library', 'binary', 'log', 'argument'])
+def test_concurrent_initialization_requires_both_instrumented_runtime_executions(defect):
+    report = {'ordinary_service_executions': [], 'commands': []}
+    for mode in ('address,undefined', 'thread'):
+        routes = []
+        runtime = 'a' * 64 if mode == 'thread' else 'b' * 64
+        report['ordinary_service_executions'].append({
+            'sanitizer': mode, 'optimization': 'O2', 'libobjc_sha256': runtime, 'routes': routes})
+        for name, members in qualification.SERVICE_ROUTES.items():
+            command = mode.replace(',', '-') + '-O2-services-' + name + '-execute'
+            routes.append({'name': name, 'status': 'PASS', 'command': command,
+                           'linked_objects': dict.fromkeys(members), 'executable_sha256': 'c' * 64,
+                           'log_sha256': 'd' * 64})
+            report['commands'].append({'name': command, 'status': 'PASS', 'phase': 'execute',
+                'argv': ['services', name], 'exit_code': 0, 'timed_out': False,
+                'loaded_graph': {'libraries': {'libobjc.so': runtime}},
+                'executable': {'sha256': 'c' * 64}, 'log_sha256': 'd' * 64})
+    qualification.verify_service_executions(report)
+    witness = next(row for row in routes if row['name'] == 'concurrent-initialization')
+    execution = next(row for row in report['commands'] if row['name'] == witness['command'])
+    if defect == 'missing':
+        routes.remove(witness)
+    elif defect == 'duplicate':
+        routes.append(witness)
+    elif defect == 'profile':
+        report['ordinary_service_executions'].pop()
+    elif defect == 'library':
+        execution['loaded_graph']['libraries']['libobjc.so'] = 'b' * 64
+    elif defect == 'binary':
+        execution['executable']['sha256'] = 'e' * 64
+    elif defect == 'log':
+        execution['log_sha256'] = 'f' * 64
+    else:
+        execution['argv'][1] = 'text'
+    with pytest.raises(ValueError, match='instrumented'):
+        qualification.verify_service_executions(report)

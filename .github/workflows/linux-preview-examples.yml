@@ -42,7 +42,7 @@ jobs:
         run: |
           test "$(uname -m)" = "$ARCH"
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl python3
+          apt-get install -y --no-install-recommends ca-certificates curl python3 util-linux
           tag=$(python3 -c 'import json; print(json.load(open("docs/releases/preview-manifest.json"))["tag"])')
           archive="objc3-sdk-$tag-linux-$ARCH.tar.zst"
           checksum=$(python3 -B -c 'import json, sys
@@ -70,10 +70,19 @@ jobs:
           curl --fail --location --silent --show-error --retry 3 \
             "https://raw.githubusercontent.com/doublemover/Slopjective-C/$revision/schemas/objc3-language-capabilities.json" \
             --output "$evidence/catalog.json"
-          python3 -B -m scripts.objc3c_toolchain.qualify_linux_capabilities \
-            --sdk-root "$OBJC3C_SDK_ROOT" --authority "$evidence/catalog.json" \
-            --behavior-source tests/clang_foundation/installed_sdk/preview-language.objc3 \
-            --output "$evidence/queries.json"
+          consumer=$(mktemp -d /tmp/objc3-consumer.XXXXXXXX)
+          trap 'rm -rf "$consumer"' EXIT
+          cp scripts/objc3c_toolchain/{qualify_linux_capabilities,generate_features,sdk_example}.py "$consumer/"
+          cp "$evidence/catalog.json" tests/clang_foundation/installed_sdk/preview-language.objc3 "$consumer/"
+          chmod 644 "$consumer"/*
+          chown nobody "$consumer"
+          (
+            cd "$consumer"
+            runuser -u nobody -- env HOME="$consumer" python3 -B qualify_linux_capabilities.py \
+              --sdk-root "$OBJC3C_SDK_ROOT" --authority catalog.json \
+              --behavior-source preview-language.objc3 --output queries.json
+          )
+          cp "$consumer/queries.json" "$evidence/"
           python3 -B - "$evidence/queries.json" "$ARCH" <<'PY'
           import json
           from pathlib import Path
@@ -123,16 +132,19 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: published-capability-queries-*
-          path: out/published-capability-evidence
+          path: out/review/evidence
       - name: Verify exact published archives and executed modes
         run: |
+          cp docs/releases/preview-manifest.json tests/clang_foundation/installed_sdk/preview-language.objc3 out/review/
           python3 -B -m scripts.objc3c_toolchain.linux_capability_review \
-            --manifest docs/releases/preview-manifest.json \
-            --evidence out/published-capability-evidence \
-            --fixture tests/clang_foundation/installed_sdk/preview-language.objc3 \
-            --output out/published-capability-review.json
+            --manifest out/review/preview-manifest.json \
+            --evidence out/review/evidence \
+            --fixture out/review/preview-language.objc3 \
+            --output out/review/published-capability-review.json \
+            --print-summary > out/review/README.md
+          cat out/review/README.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: published-capability-review
-          path: out/published-capability-review.json
+          path: out/review/
           if-no-files-found: error

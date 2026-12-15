@@ -95,3 +95,32 @@ def test_relocated_helper_loads_the_bundled_catalog(tmp_path):
     report = json.loads(result.read_bytes())
     assert report['authority_sha256'] == json.loads(expected_view)['authority_sha256']
     assert len(report['commands']) == 10
+
+
+def test_behavior_runs_each_mode_in_a_clean_directory(tmp_path, monkeypatch):
+    source = tmp_path / 'witness.objc3'
+    source.write_text('int main(void) { return 0; }')
+    builds = {}
+
+    def run(argv, *, cwd, env, **kwargs):
+        binary = cwd / 'application'
+        if argv == ['./application']:
+            assert 'LD_LIBRARY_PATH' not in env
+            assert binary.read_text() == cwd.name
+            return subprocess.CompletedProcess(argv, 0, queries.BEHAVIOR_OUTPUT, '')
+        if '-c' in argv:
+            assert cwd not in builds
+            assert not binary.exists() and not (cwd / 'application.o').exists()
+            assert (cwd / 'preview-language.objc3').read_bytes() == source.read_bytes()
+            builds[cwd] = argv
+            (cwd / 'application.o').touch()
+        else:
+            assert cwd in builds and (cwd / 'application.o').exists()
+            binary.write_text(cwd.name)
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+    monkeypatch.setattr(queries.subprocess, 'run', run)
+    receipt = queries.execute_behavior(tmp_path, queries.LINUX_TARGETS[0], source,
+                                       {'LD_LIBRARY_PATH': '/sdk/lib'})
+    assert len(builds) == len({row['executable_sha256'] for row in receipt['commands']}) == 8
+    assert all(not path.exists() for path in builds)

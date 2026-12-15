@@ -86,7 +86,7 @@ struct objc3_task final {
     // ancestors keep only weak descendant tokens.
     bool cancel_requested{false};
     std::shared_ptr<AwaitTarget> structured_parent;
-    // Protected by structured_parent's mutex; stable after parent cancellation.
+    // Read and reindexed only under structured_parent's mutex.
     size_t structured_index{0};
     std::vector<std::weak_ptr<AwaitTarget>> structured_children;
     // Task dependency graph edges never own the frame or registration.
@@ -201,11 +201,12 @@ struct ObjC3TaskAwaitContinuation {
   std::shared_ptr<objc3_task::AwaitTarget> target;
   uint64_t generation{0};
 };
-// A direct wait owns one target token. A closed group join owns a snapshot of
-// its members, whose completion is jointly required. No token owns a task.
+// Concurrent joins can share immutable membership. Each suspension still
+// retires its own edge independently. No token owns a task.
+using ObjC3JoinMembers = std::vector<std::shared_ptr<objc3_task::AwaitTarget>>;
 struct ObjC3TaskAwaitEdges {
   std::shared_ptr<objc3_task::AwaitTarget> direct;
-  std::vector<std::shared_ptr<objc3_task::AwaitTarget>> members;
+  std::shared_ptr<const ObjC3JoinMembers> members;
   std::atomic<bool> active{false};
 };
 struct ObjC3TaskScopeDependency {

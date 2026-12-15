@@ -2,29 +2,31 @@
 from __future__ import annotations
 
 import argparse
-from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 from graphlib import TopologicalSorter
 import hashlib
+import heapq
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import tempfile
+from threading import Lock
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
 
 if __package__:
-    from .sdk_example import coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, discover_lookup, dependencies, digest, environment, hashes, reusable, verify_installed_sdk, write_json
+    from .sdk_example import ToolFailure, diagnostic_log, tool_results, coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, discover_lookup, dependencies, digest, environment, hashes, reusable, verify_installed_sdk, write_json
 else:
     # Standalone helpers live in a sealed, possibly user-owned SDK. Keep
     # bytecode out of that installation without changing library callers.
     sys.dont_write_bytecode = True
-    from sdk_example import coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, discover_lookup, dependencies, digest, environment, hashes, reusable, verify_installed_sdk, write_json
+    from sdk_example import ToolFailure, diagnostic_log, tool_results, coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, discover_lookup, dependencies, digest, environment, hashes, reusable, verify_installed_sdk, write_json
 
 MAX_EXPORT_NAMES = 4096
 WORKSPACE = 'objc3c.source-workspace.v4'
@@ -39,6 +41,12 @@ def fields(value: dict, required: set[str], label: str) -> None:
         raise ValueError(f'{label}: expected fields {sorted(required)}')
 
 
+class ManifestSyntaxError(ValueError):
+    def __init__(self, path, error, signature):
+        self.path, self.error, self.signature = path, error, signature
+        super().__init__(f'{path}:{error.lineno}:{error.colno}: {error.msg}')
+
+
 def _read_manifest(path: Path) -> tuple[dict, str]:
     def unique_object(pairs):
         result = {}
@@ -49,7 +57,11 @@ def _read_manifest(path: Path) -> tuple[dict, str]:
         return result
 
     content = path.read_bytes()
-    return json.loads(content.decode('utf-8'), object_pairs_hook=unique_object), hashlib.sha256(content).hexdigest()
+    signature = hashlib.sha256(content).hexdigest()
+    try:
+        return json.loads(content.decode('utf-8'), object_pairs_hook=unique_object), signature
+    except json.JSONDecodeError as error:
+        raise ManifestSyntaxError(path, error, signature) from error
 
 
 def within(root: Path, name: str, label: str, *, directory=False) -> Path:
@@ -272,25 +284,34 @@ def source_package(path: Path) -> tuple[dict, str]:
             'units': implementation_sources(config, directory, source)}, manifest_hash
 
 
-def workspace_installs(root: Path, entries: list, manifests: dict, *, restoring=False) -> tuple[list, dict, dict]:
+def workspace_installs(root: Path, entries: list, manifests: dict, local, applications, *, restoring=False) -> tuple[list, dict, dict]:
     """Expand checked-in registry locks into exact local directories without contacting the host."""
     if not isinstance(entries, list):
         raise ValueError('binary_packages must be an array of installed package locks')
     directories, contracts, stores = [], {}, {}
     restored = set()
     for item in entries:
-        if not isinstance(item, dict) or 'lock_file' not in item:
+        if not isinstance(item, dict) or not {'lock_file', 'workspace_lock'}.intersection(item):
             directories.append(item)
             continue
         if __package__:
-            from .package_registry import read_lock
+            from .package_registry import read_lock, read_workspace_lock
         else:
-            from package_registry import read_lock
-        fields(item, {'consumer', 'lock_file', 'store'}, 'workspace registry lock')
-        name = item['consumer']
-        if not isinstance(name, str) or name in contracts:
-            raise ValueError('invalid or duplicate workspace registry consumer')
-        path = within(root, item['lock_file'], 'registry lock')
+            from package_registry import read_lock, read_workspace_lock
+        if 'workspace_lock' in item:
+            if len(entries) != 1:
+                raise ValueError('workspace_lock must be the only binary_packages entry')
+            fields(item, {'workspace_lock', 'store'}, 'workspace registry lock')
+            path = within(root, item['workspace_lock'], 'workspace lock')
+            batch, signature = read_workspace_lock(path, local, applications)
+        else:
+            fields(item, {'consumer', 'lock_file', 'store'}, 'workspace registry lock')
+            name = item['consumer']
+            if not isinstance(name, str) or name in contracts:
+                raise ValueError('invalid or duplicate workspace registry consumer')
+            path = within(root, item['lock_file'], 'registry lock')
+            lock, signature = read_lock(path)
+            batch = {name: lock}
         if restoring:
             value = item['store']
             if not isinstance(value, str) or not value or Path(value).is_absolute() or '..' in Path(value).parts:
@@ -300,11 +321,10 @@ def workspace_installs(root: Path, entries: list, manifests: dict, *, restoring=
                 raise ValueError('registry store must remain inside the workspace')
         else:
             store = within(root, item['store'], 'registry store', directory=True)
-        stores[name] = store
-        lock, signature = read_lock(path)
+        stores.update(dict.fromkeys(batch, store))
         manifests[path] = signature
-        contracts[name] = lock
-        for digest_value in sorted(set(lock['providers'].values())):
+        contracts.update(batch)
+        for digest_value in sorted({sha for lock in batch.values() for sha in lock['providers'].values()}):
             directory = (store / digest_value).relative_to(root).as_posix()
             if directory not in restored:
                 directories.append({'directory': directory, 'content_sha256': digest_value})
@@ -388,11 +408,178 @@ def check_contracts(contracts, applications, packages):
             raise ValueError('registry contract differs from workspace consumer: ' + name)
 
 
+def dependency_order(roots, children, *, kind, on_cycle=None):
+    """Depth-first postorder with one iterator per active module, independent of Python stack depth."""
+    active, ordered = {}, {}
+    stack = [(None, iter(roots))]
+    while stack:
+        owner, edges = stack[-1]
+        try:
+            name = next(edges)
+        except StopIteration:
+            stack.pop()
+            if owner is not None:
+                del active[owner]
+                ordered[owner] = None
+            continue
+        if name in ordered:
+            continue
+        if name in active:
+            chain = [node for node, _ in stack[active[name]:]] + [name]
+            if on_cycle is None:
+                raise ValueError(f'cyclic {kind} dependency: ' + ' -> '.join(chain))
+            on_cycle(chain)
+            continue
+        active[name] = len(stack)
+        stack.append((name, iter(children(name))))
+    return list(ordered)
+
+
+class DependencyError(ValueError):
+    def __init__(self, diagnostics):
+        self.diagnostics = diagnostics
+        lines = []
+        for diagnostic in diagnostics:
+            lines.append(diagnostic['message'])
+            for site in diagnostic['sites']:
+                location = site.get('location')
+                label = site['manifest']
+                if location:
+                    label += f":{location['line']}:{location['byte_column']}"
+                lines.append(f"  {label}: {site['description']}")
+        super().__init__('\n'.join(lines))
+
+
+def validate_source_edges(workspace, packages, applications, *, allow_external=False, libraries=(), manifests=None):
+    """Check every declared edge and collect independent errors before scheduling work."""
+    root = workspace.parent
+    diagnostics, documents = [], {}
+
+    def site(owner, key, value, description, dependency=None):
+        if owner == '@library':
+            path, keys = workspace, ['libraries', ('name', dependency)]
+        elif owner in applications:
+            path = workspace
+            keys = ['application'] if owner == APP else ['applications', owner.removeprefix(APP + '.')]
+        else:
+            config = packages[owner]
+            path, keys = config['manifest'], []
+            if 'binary_sha256' in config:
+                keys = ['packages', ('module', owner)]
+                if key == 'package' and dependency is None:
+                    keys.append('module')
+                    key = 'package_identity'
+        if dependency is not None and owner != '@library':
+            keys.extend(['dependencies', ('name', dependency)])
+        result = {'manifest': path.relative_to(root).as_posix(), 'owner': owner, 'description': description}
+        if path not in documents and path.is_file():
+            if __package__:
+                from .workspace_diagnostics import ManifestLocations
+            else:
+                from workspace_diagnostics import ManifestLocations
+            documents[path] = ManifestLocations(path)
+            if manifests and documents[path].source.sha256 != manifests[path]:
+                raise ValueError('manifest changed during dependency validation: ' + str(path))
+        if path in documents:
+            result['location'] = documents[path].locate([*keys, key], value)
+        return result
+
+    def children(owner):
+        config = packages[owner] if owner in packages else applications[owner]
+        manifest = config.get('manifest', workspace).relative_to(root).as_posix()
+        for dependency in config['dependencies']:
+            name, expected = dependency['name'], dependency['package']
+            selected = packages.get(name)
+            if selected is None and allow_external:
+                continue
+            edge = f'{owner} -> {name} ({manifest})'
+            if selected is None:
+                message = f'package identity lock cannot be resolved: {edge}, missing package {expected!r}'
+                diagnostics.append({'code': 'missing-provider', 'message': message, 'dependency': dependency,
+                                    'sites': [site(owner, 'name', name, f'missing {dependency["visibility"]} provider {name}', name)]})
+                continue
+            for key in ('package', 'language', 'standard', 'ownership'):
+                wanted = expected if key == 'package' else config[key]
+                if selected[key] != wanted:
+                    provider = selected['manifest'].relative_to(root).as_posix()
+                    issue = ('package identity lock cannot be resolved' if key == 'package'
+                             else f'{key} lock differs across package edge')
+                    message = (f'{issue}: {edge}, expected {wanted!r}, declared {selected[key]!r} '
+                               f'[{dependency["visibility"]}, provider {provider}]')
+                    diagnostics.append({'code': key + '-mismatch', 'message': message, 'dependency': dependency,
+                        'sites': [site(owner, key, wanted, f'{owner} requires {key} {wanted!r}',
+                                       name if key == 'package' else None),
+                                  site(name, key, selected[key], f'{name} declares {key} {selected[key]!r}')]})
+            yield name
+
+    def cycle(chain):
+        sites = []
+        for owner, target in zip(chain, chain[1:]):
+            config = packages[owner]
+            manifest = config['manifest'].relative_to(root).as_posix()
+            edge = next(dep for dep in config['dependencies'] if dep['name'] == target)
+            text = f'{manifest} imports {target} ({edge["package"]}, {edge["visibility"]})'
+            sites.append({**site(owner, 'name', target, text, target), 'dependency': edge})
+        message = 'cyclic source-package dependency: ' + ' -> '.join(chain)
+        diagnostics.append({'code': 'cycle', 'message': message, 'chain': chain, 'sites': sites})
+
+    for name in sorted(libraries):
+        if name not in packages or packages[name]['package'] != libraries[name]:
+            sites = [site('@library', 'package', libraries[name], f'library {name} package lock', name)]
+            if name in packages:
+                sites.append(site(name, 'package', packages[name]['package'], f'{name} provider identity'))
+            diagnostics.append({'code': 'library-mismatch', 'sites': sites,
+                                'message': f'library identity lock cannot be resolved: {name!r}'})
+    dependency_order([*sorted(packages), *applications], children, kind='source-package', on_cycle=cycle)
+    if diagnostics:
+        raise DependencyError(diagnostics)
+
+
+def check_dependencies(workspace):
+    try:
+        load_graph(workspace)
+    except DependencyError as error:
+        diagnostics = error.diagnostics
+    except ManifestSyntaxError as failure:
+        error = failure.error
+        prefix = error.doc[:error.pos]
+        lines = re.split(r'\r\n|\r|\n', prefix)
+        point = {'line': len(lines) - 1, 'character': len(lines[-1].encode('utf-16-le')) // 2}
+        site = {'manifest': failure.path.relative_to(workspace.resolve().parent).as_posix(),
+                'description': error.msg, 'location': {
+                    'uri': failure.path.as_uri(), 'line': len(lines), 'byte_column': len(lines[-1].encode()) + 1,
+                    'source_sha256': failure.signature, 'range': {'start': point, 'end': point}}}
+        diagnostics = [{'code': 'manifest-syntax', 'message': error.msg, 'sites': [site]}]
+    except (OSError, ValueError) as error:
+        # An unreadable or malformed input can prevent constructing the graph.
+        diagnostics = [{'code': 'workspace-input', 'message': str(error), 'sites': []}]
+    else:
+        diagnostics = []
+    documents = {}
+    for index, diagnostic in enumerate(diagnostics):
+        if not diagnostic['sites']:
+            continue
+        primary, *related = diagnostic['sites']
+        if 'location' not in primary:
+            continue
+        location = primary['location']
+        record = {'source': 'objc3c-build', 'severity': 1, 'code': diagnostic['code'],
+                  'message': diagnostic['message'], 'range': location['range'], 'data': {'index': index}}
+        if related:
+            record['relatedInformation'] = [
+                {'location': {key: site['location'][key] for key in ('uri', 'range')},
+                 'message': site['description']} for site in related if 'location' in site]
+        documents.setdefault(location['uri'], []).append(record)
+    return {'schema': 'objc3c.workspace-dependency-check.v1', 'position_encoding': 'utf-16',
+            'status': 'FAIL' if diagnostics else 'PASS', 'diagnostics': diagnostics,
+            'publishDiagnostics': [{'uri': uri, 'diagnostics': rows} for uri, rows in sorted(documents.items())]}
+
+
 def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
     workspace = workspace.resolve(strict=True)
     root = workspace.parent
     data, product, manifests, packages, applications, source_roots = workspace_sources(workspace)
-    entries, contracts, _ = workspace_installs(root, data.get('binary_packages', []), manifests)
+    entries, contracts, _ = workspace_installs(root, data.get('binary_packages', []), manifests, packages, applications)
     check_contracts(contracts, applications, packages)
     binaries, installed = binary_inventory(root, entries)
     if binaries.keys() & packages.keys():
@@ -411,7 +598,7 @@ def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
         for item in data['libraries']:
             fields(item, {'name', 'package'}, 'library root')
             name = item['name']
-            if not isinstance(name, str) or name not in packages or packages[name]['package'] != item['package']:
+            if not isinstance(name, str) or not isinstance(item['package'], str):
                 raise ValueError(f'library identity lock cannot be resolved: {name!r}')
             if name in libraries:
                 raise ValueError('duplicate library root: ' + name)
@@ -425,60 +612,23 @@ def load_graph(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
         for module, signature in lock['providers'].items():
             if signature not in packages.get(module, {}).get('binary_owners', set()):
                 raise ValueError('registry provider does not contain the locked module: ' + module)
-    ordered, active, visited = [], {}, set()
-
-    def visit_edges(owner, config):
-        manifest = config.get('manifest', workspace).relative_to(root).as_posix()
-        for dependency in config['dependencies']:
-            name, expected = dependency['name'], dependency['package']
-            selected = packages.get(name)
-            edge = f'{owner} -> {name} ({manifest})'
-            if selected is None:
-                raise ValueError(f'package identity lock cannot be resolved: {edge}, missing package {expected!r}')
-            if selected['package'] != expected:
-                raise ValueError(f'package identity lock cannot be resolved: {edge}, '
-                                 f'expected {expected!r}, declared {selected["package"]!r}')
-            for mode in ('language', 'standard', 'ownership'):
-                if selected[mode] != config[mode]:
-                    raise ValueError(f'{mode} lock differs across package edge: {edge}')
-            visit(name)
-
-    def visit(name):
-        if name in active:
-            cycle = ' -> '.join([*list(active)[active[name]:], name])
-            raise ValueError(f'cyclic source-package dependency: {cycle}')
-        if name not in visited:
-            active[name] = len(active)
-            visit_edges(name, packages[name])
-            del active[name]
-            visited.add(name)
-            ordered.append(name)
-
-    # Validate even unused declarations and build only the requested closure.
-    for name in sorted(packages):
-        visit(name)
+    validate_source_edges(workspace, packages, applications, libraries=libraries, manifests=manifests)
     # Preserve each executable's own link order. A sibling's private dependencies
     # must never become available to the linker for this product.
     selected, orders, union = {}, {}, {}
     for key, app in applications.items():
-        ordered.clear()
-        visited.clear()
-        visit_edges(key, app)
         if not products or key.removeprefix(APP + '.') in products:
             selected[key] = app
-            orders[key] = list(ordered)
-            union.update(dict.fromkeys(ordered))
+            orders[key] = import_order(packages, app['dependencies'])
+            union.update(dict.fromkeys(orders[key]))
     declared_nodes = set(packages) | set(applications)
     for owner, config in {**packages, **applications}.items():
         declared_nodes.update(unit_name(owner, config, source) for source in config.get('units', []))
     libraries = {name: libraries[name] for name in sorted(libraries) if not products or name in products}
     library_orders = {}
     for name in libraries:
-        ordered.clear()
-        visited.clear()
-        visit(name)
-        library_orders[name] = list(ordered)
-        union.update(dict.fromkeys(ordered))
+        library_orders[name] = import_order(packages, [{'name': name}])
+        union.update(dict.fromkeys(library_orders[name]))
     return {'workspace': workspace, 'libraries': libraries, 'packages': packages,
             'application': selected.get(APP), 'applications': selected, 'link_orders': orders,
             'library_orders': library_orders,
@@ -502,29 +652,48 @@ def suite_document(path: Path):
     data, signature = _read_manifest(path)
     optional = {'fixtures'} if isinstance(data, dict) and 'fixtures' in data else set()
     fields(data, {'schema', 'cases'} | optional, 'test suite')
-    files = {}
-    if optional:
-        fixtures = data['fixtures']
+    root = path.resolve(strict=True).parent
+    users = {}
+
+    def register(record, case):
+        if not isinstance(record, dict) or 'fixtures' not in record:
+            return
+        fixtures = record['fixtures']
         if not isinstance(fixtures, list) or not fixtures:
             raise ValueError('test fixtures require a nonempty list of relative file names')
-        root = path.resolve(strict=True).parent
         for name in fixtures:
             fixture = within(root, name, 'test fixture')
-            if fixture in files or fixture == path.resolve() or fixture.relative_to(root).as_posix() != name:
+            consumers = users.setdefault(fixture, set())
+            if (case in consumers or None in consumers or fixture == path.resolve()
+                    or fixture.relative_to(root).as_posix() != name):
                 raise ValueError('duplicate or noncanonical test fixture: ' + name)
-            files[fixture] = digest(fixture)
-        inventory = {key.relative_to(root).as_posix(): value for key, value in files.items()}
+            consumers.add(case)
+
+    register(data, None)
+    if isinstance(data['cases'], dict):
+        for name, case in data['cases'].items():
+            register(case, name)
+    if users:
+        inventory = {key.relative_to(root).as_posix(): digest(key) for key in users}
         signature = hashlib.sha256(json.dumps([signature, inventory], sort_keys=True).encode()).hexdigest()
-    return data, signature, files
+    return data, signature, users
 
 
 def read_suite(path: Path, selection: tuple[str, ...], shard=()) -> tuple[dict, str]:
-    data, signature, _ = suite_document(path)
+    cases, signature, _ = _validated_suite(path, selection)
+    return select_cases(cases, selection, shard), signature
+
+
+def _validated_suite(path, selection):
+    data, signature, fixtures = suite_document(path)
     cases = data['cases']
     if data['schema'] != 'objc3c.workspace-tests.v1' or not isinstance(cases, dict) or not cases:
         raise ValueError('expected a nonempty objc3c.workspace-tests.v1 suite')
     for name, case in cases.items():
-        fields(case, {'product', 'args', 'stdin', 'stdout', 'stderr', 'exit'}, 'test ' + name)
+        optional = {'weight', 'fixtures'} & case.keys() if isinstance(case, dict) else set()
+        fields(case, {'product', 'args', 'stdin', 'stdout', 'stderr', 'exit'} | optional, 'test ' + name)
+        if 'weight' in optional and (type(case['weight']) is not int or case['weight'] < 1):
+            raise ValueError('expected a positive integer test weight: ' + name)
         if (not NAME.fullmatch(name) or not isinstance(case['product'], str) or
                 (case['product'] != APP and not NAME.fullmatch(case['product']))):
             raise ValueError('invalid test or product name: ' + name)
@@ -541,7 +710,29 @@ def read_suite(path: Path, selection: tuple[str, ...], shard=()) -> tuple[dict, 
             arg.encode()
     if len(selection) != len(set(selection)) or set(selection) - cases.keys():
         raise ValueError('unknown or duplicate test selection')
-    return select_cases(cases, selection, shard), signature
+    return cases, signature, fixtures
+
+
+def partition_cases(cases, count):
+    names = sorted(cases)
+    if not 1 <= count <= len(names):
+        raise ValueError('test shard requires 1 <= INDEX <= COUNT <= selected test count')
+    if not any('weight' in case for case in cases.values()):
+        names.sort(key=lambda name: cases[name]['product'])
+        return [sorted(names[i * len(names) // count:(i + 1) * len(names) // count])
+                for i in range(count)]
+
+    # Longest processing time first. Prefer reusing a product on equally busy workers.
+    groups = [[] for _ in range(count)]
+    totals = [0] * count
+    products = [set() for _ in groups]
+    for name in sorted(names, key=lambda n: -cases[n].get('weight', 1)):
+        product = cases[name]['product']
+        slot = min(range(count), key=lambda i: (totals[i], product not in products[i], i))
+        groups[slot].append(name)
+        totals[slot] += cases[name].get('weight', 1)
+        products[slot].add(product)
+    return [sorted(group) for group in groups]
 
 
 def select_cases(cases, selection, shard):
@@ -550,10 +741,7 @@ def select_cases(cases, selection, shard):
         index, count = shard
         if not 1 <= index <= count <= len(names):
             raise ValueError('test shard requires 1 <= INDEX <= COUNT <= selected test count')
-        # Balance case counts first, then keep siblings together to reduce duplicate linking.
-        names.sort(key=lambda name: cases[name]['product'])
-        begin = (index - 1) * len(names) // count
-        names = sorted(names[begin:index * len(names) // count])
+        names = partition_cases({name: cases[name] for name in names}, count)[index - 1]
     return {name: cases[name] for name in names}
 
 
@@ -568,36 +756,190 @@ def suite_inputs(graph):
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
-def suite_matrix(workspace, suite, count, selection=()):
-    cases, _ = read_suite(suite, selection)
+def failed_cases(suite, directories):
+    """Select names only. Rebuilt source and current expectations determine the new results."""
+    cases, signature = read_suite(suite, ())
+    failures, seen = set(), set()
+    for directory in directories:
+        report, _ = _read_manifest(directory / 'tests.json')
+        if (not isinstance(report, dict) or report.get('schema') != 'objc3c.workspace-test-report.v1'
+                or report.get('suite_sha256') != signature or not isinstance(report.get('cases'), dict)
+                or not report['cases'] or type(report.get('failed')) is not int):
+            raise ValueError(f'invalid or stale rerun report: {directory}')
+        count = 0
+        for name, row in report['cases'].items():
+            if (name in seen or name not in cases or not isinstance(row, dict)
+                    or row.get('product') != cases[name]['product'] or not isinstance(row.get('errors'), list)
+                    or any(not isinstance(error, str) or not error for error in row['errors'])):
+                raise ValueError('invalid or duplicate rerun case: ' + name)
+            seen.add(name)
+            if row['errors']:
+                failures.add(name)
+                count += 1
+        if count != report['failed'] or report.get('status') != ('FAIL' if count else 'PASS'):
+            raise ValueError(f'inconsistent rerun report: {directory}')
+    if not failures:
+        raise ValueError('no failed cases in supplied reports')
+    return sorted(failures)
+
+
+def plan_tests(workspace, suite, selection=(), paths=(), modules=()):
+    cases, signature, fixtures = _validated_suite(suite, selection)
     graph = load_graph(workspace)
+    plan = _plan_tests(graph, suite, cases, signature, fixtures, selection, paths, modules)
+    plan['inputs_sha256'] = suite_inputs(graph)
+    return plan
+
+
+def _plan_tests(graph, suite, cases, signature, fixtures, selection, paths, modules, revision=None):
+    selector = {'cases': sorted(selection), 'paths': sorted(set(paths)), 'modules': sorted(set(modules)),
+                'revision': revision}
     products = {key.removeprefix(APP + '.') for key in graph['applications']}
     unknown = {case['product'] for case in cases.values()} - products
     if unknown:
         raise ValueError('unknown test applications: ' + ', '.join(sorted(unknown)))
+    impact = None
+    if paths or modules or revision:
+        if selection:
+            raise ValueError('cannot narrow affected tests with --case')
+        # A shared fixture inside one application can affect all products.
+        shared = {suite.resolve()} | {path for path, users in fixtures.items() if None in users}
+        scoped = {path: users for path, users in fixtures.items() if None not in users}
+        impact = _dependency_impact(graph, paths, modules, shared, scoped)
+        if revision:
+            impact['revision'] = revision
+        products = set(impact['applications'])
+        selected = {name for name, case in cases.items() if case['product'] in products}
+        for users in impact['fixture_cases'].values():
+            selected.update(users)
+        selection = sorted(selected)
+    elif selection:
+        products = {cases[name]['product'] for name in selection}
+    else:
+        selection = list(cases)
+    names = sorted(selection)
+    covered = {cases[name]['product'] for name in names}
+    return {'schema': 'objc3c.workspace-test-plan.v1', 'suite_sha256': signature, 'selector': selector,
+            'cases': names, 'products': sorted(covered), 'uncovered': sorted(products - covered),
+            'weight': sum(cases[name].get('weight', 1) for name in names), 'impact': impact}
+
+
+def elapsed_weight(seconds, name):
+    if (type(seconds) not in (float, int) or seconds < 0 or seconds > sys.float_info.max / 1000
+            or not math.isfinite(seconds)):
+        raise ValueError('invalid elapsed time for test: ' + name)
+    return max(1, round(seconds * 1000))
+
+
+def timing_samples(paths, plan, cases):
+    """Use verified report summaries as scheduling hints across source edits."""
+    samples = {name: [] for name in plan['cases']}
+    for path in paths:
+        report, _ = _read_manifest(path)
+        seconds = report.get('seconds') if isinstance(report, dict) else None
+        if (not isinstance(seconds, dict) or not seconds or report.get('status') != 'PASS'
+                or report.get('suite_sha256') != plan['suite_sha256']
+                or report.get('cases') != sorted(seconds) or seconds.keys() - cases.keys()):
+            raise ValueError(f'invalid or stale test timing summary: {path}')
+        weights = {name: elapsed_weight(value, name) for name, value in seconds.items()}
+        if (report.get('suggested_weights') != weights or
+                any(type(value) is not int for value in report['suggested_weights'].values())):
+            raise ValueError(f'inconsistent test timing weights: {path}')
+        for name in samples.keys() & weights.keys():
+            samples[name].append(weights[name])
+    return samples
+
+
+def apply_timing_samples(plan, samples):
+    fields(samples, set(plan['cases']), 'test timing samples')
+    weights, ordered_samples = {}, {}
+    for name, values in samples.items():
+        if not isinstance(values, list) or not values or any(type(v) is not int or v < 1 for v in values):
+            raise ValueError('missing or invalid timing samples for test: ' + name)
+        ordered = sorted(values)
+        ordered_samples[name] = ordered
+        middle = len(ordered) // 2
+        weights[name] = (ordered[middle] + ordered[(len(ordered) - 1) // 2] + 1) // 2
+    plan['timing_samples'] = ordered_samples
+    plan['weights'] = weights
+    plan['weight'] = sum(weights.values())
+
+
+def weighted_cases(cases, plan):
+    if not plan or 'weights' not in plan:
+        return cases
+    return {name: {**cases[name], 'weight': weight} for name, weight in plan['weights'].items()}
+
+
+def replay_test_plan(path, graph, suite, cases, signature, fixtures):
+    """Reconstruct selection from the producer's inputs without needing Git on a worker."""
+    saved, _ = _read_manifest(path)
+    selector = saved.get('selector') if isinstance(saved, dict) else None
+    fields(selector, {'cases', 'paths', 'modules', 'revision'}, 'test plan selector')
+    for key in ('cases', 'paths', 'modules'):
+        values = selector[key]
+        if (not isinstance(values, list) or any(not isinstance(value, str) for value in values)
+                or values != sorted(set(values))):
+            raise ValueError('invalid test plan selector: ' + key)
+    if set(selector['cases']) - cases.keys():
+        raise ValueError('stale test plan case selection')
+    revision = selector['revision']
+    if revision is not None:
+        keys = {'head', 'target', 'merge_base'}
+        if isinstance(revision, dict) and 'working_tree' in revision:
+            if revision['working_tree'] is not True:
+                raise ValueError('invalid test plan working tree selector')
+            keys.add('working_tree')
+        fields(revision, keys, 'test plan revision')
+        if any(not isinstance(oid, str) or not re.fullmatch('[0-9a-f]{40}(?:[0-9a-f]{24})?', oid)
+               for name, oid in revision.items() if name != 'working_tree'):
+            raise ValueError('invalid test plan revision')
+    plan = _plan_tests(graph, suite, cases, signature, fixtures, selector['cases'],
+                       selector['paths'], selector['modules'], revision)
+    if 'timing_samples' in saved:
+        apply_timing_samples(plan, saved['timing_samples'])
+    plan['inputs_sha256'] = suite_inputs(graph)
+    if json.dumps(plan, sort_keys=True) != json.dumps(saved, sort_keys=True):
+        raise ValueError('stale or inconsistent test plan, regenerate with --test-plan')
+    return plan
+
+
+def suite_matrix(workspace, suite, count, selection=()):
+    cases, signature, fixtures = _validated_suite(suite, selection)
+    plan = _plan_tests(load_graph(workspace), suite, cases, signature, fixtures, selection, (), ())
+    return _matrix({name: cases[name] for name in plan['cases']}, count)
+
+
+def _matrix(cases, count):
     if not 1 <= count <= len(cases):
         raise ValueError('matrix size must be between one and the number of selected cases')
     rows = []
-    for index in range(1, count + 1):
-        group = select_cases(cases, (), (index, count))
-        rows.append({'index': index, 'count': count, 'cases': list(group),
-                     'products': sorted({case['product'] for case in group.values()})})
+    weighted = any('weight' in case for case in cases.values())
+    for index, names in enumerate(partition_cases(cases, count), 1):
+        row = {'index': index, 'count': count, 'cases': names,
+               'products': sorted({cases[name]['product'] for name in names})}
+        if weighted:
+            row['weight'] = sum(cases[name].get('weight', 1) for name in names)
+        rows.append(row)
     return {'include': rows}
 
 
-def check_reports(workspace, suite, directories, optimization, selection=()):
+def check_reports(workspace, suite, directories, optimization, selection=(), *, expected_plan=None):
     """Recheck portable reports against local manifests, source files and exact stream bytes."""
     cases, signature = read_suite(suite, selection)
     graph = load_graph(workspace)
     inputs = suite_inputs(graph)
+    check_plan_inputs(expected_plan, signature, inputs)
     applications = {key.removeprefix(APP + '.') for key in graph['applications']}
     seen, seals = set(), set()
+    timings, weights = {}, {}
     for directory in directories:
         result, _ = _read_manifest(directory / 'tests.json')
         if (not isinstance(result, dict) or result.get('schema') != 'objc3c.workspace-test-report.v1'
                 or result.get('suite_sha256') != signature or result.get('inputs_sha256') != inputs
                 or result.get('optimization') != optimization or result.get('status') != 'PASS'
-                or result.get('failed') != 0 or not isinstance(result.get('cases'), dict)
+                or type(result.get('failed')) is not int or result['failed'] != 0
+                or not isinstance(result.get('cases'), dict)
                 or not result['cases']):
             raise ValueError(f'stale, incomplete or failed test report: {directory}')
         seal = result.get('sdk_seal')
@@ -615,6 +957,9 @@ def check_reports(workspace, suite, directories, optimization, selection=()):
                     or not isinstance(row.get('executable_sha256'), str)
                     or not re.fullmatch('[0-9a-f]{64}', row['executable_sha256'])):
                 raise ValueError('test result differs from suite: ' + name)
+            seconds = row.get('seconds')
+            weights[name] = elapsed_weight(seconds, name)
+            timings[name] = seconds
             for key in ('stdout', 'stderr'):
                 sha = hashlib.sha256(expected[key].encode()).hexdigest()
                 if (not isinstance(row.get(key), dict) or row[key].get('sha256') != sha
@@ -625,7 +970,9 @@ def check_reports(workspace, suite, directories, optimization, selection=()):
     if len(seals) != 1:
         raise ValueError('test reports were produced by different SDKs')
     return {'status': 'PASS', 'suite_sha256': signature, 'inputs_sha256': inputs, 'sdk_seal': seals.pop(),
-            'optimization': optimization, 'cases': sorted(seen), 'reports': len(directories)}
+            'optimization': optimization, 'cases': sorted(seen), 'reports': len(directories),
+            'seconds': {name: timings[name] for name in sorted(timings, key=lambda n: (-timings[n], n))},
+            'suggested_weights': {name: weights[name] for name in sorted(timings)}}
 
 
 def run_cases(sdk, graph, output, report, cases, signature, jobs, inputs, optimization, suite_path):
@@ -682,9 +1029,14 @@ def run_cases(sdk, graph, output, report, cases, signature, jobs, inputs, optimi
     return {'count': len(rows), 'report': str(path), 'junit': str(output / 'tests.xml')}
 
 
+def check_plan_inputs(plan, signature, inputs):
+    if plan and (plan['suite_sha256'] != signature or plan.get('inputs_sha256', inputs) != inputs):
+        raise ValueError('workspace or suite changed after test selection')
+
+
 def build_graph(sdk: Path, workspace: Path, output: Path, optimization='O2', *, jobs: int = 1,
                 products: tuple[str, ...] = (), execute: bool = True,
-                test_suite: Path | None = None, cases: tuple[str, ...] = (), test_shard=()) -> dict:
+                test_suite: Path | None = None, cases: tuple[str, ...] = (), test_shard=(), expected_plan=None) -> dict:
     if type(jobs) is not int or jobs < 1:
         raise ValueError('jobs must be a positive integer')
     sdk = sdk.resolve(strict=True)
@@ -694,7 +1046,8 @@ def build_graph(sdk: Path, workspace: Path, output: Path, optimization='O2', *, 
         if products:
             raise ValueError('select tests with --case instead of --product')
         test_suite = test_suite.resolve(strict=True)
-        tests, signature = read_suite(test_suite, cases, test_shard)
+        definitions, signature, _ = _validated_suite(test_suite, cases)
+        tests = select_cases(weighted_cases(definitions, expected_plan), cases, test_shard)
         requested = {test['product'] for test in tests.values()}
         products = tuple(sorted(requested - {APP}))
     graph = load_graph(workspace, products=products)
@@ -720,6 +1073,7 @@ def build_graph(sdk: Path, workspace: Path, output: Path, optimization='O2', *, 
         for name in ('tests.json', 'tests.xml'):
             (output / name).unlink(missing_ok=True)
         inputs = suite_inputs(graph)
+        check_plan_inputs(expected_plan, signature, inputs)
         report = _build(sdk, graph, output, optimization, jobs, False)
         if suite_document(test_suite)[1] != signature:
             raise ValueError('test suite changed during compilation')
@@ -731,17 +1085,9 @@ def build_graph(sdk: Path, workspace: Path, output: Path, optimization='O2', *, 
 
 def import_order(packages: dict, direct: list[dict]) -> list[str]:
     """Keep compiler search paths stable when sibling products change selection."""
-    ordered = {}
-
-    def visit(edges):
-        for edge in edges:
-            name = edge['name']
-            if name not in ordered:
-                visit(packages[name]['dependencies'])
-                ordered[name] = None
-
-    visit(direct)
-    return list(ordered)
+    return dependency_order((edge['name'] for edge in direct),
+                            lambda name: (edge['name'] for edge in packages[name]['dependencies']),
+                            kind='source-package')
 
 
 def dependency_graph(configs: dict) -> dict:
@@ -755,7 +1101,10 @@ def workspace_plan(workspace: Path, *, products: tuple[str, ...] = ()) -> dict:
 
 def dependency_impact(workspace: Path, paths=(), modules=()) -> dict:
     """Return all declared paths from products to changed providers without enumerating walks."""
-    graph = load_graph(workspace)
+    return _dependency_impact(load_graph(workspace), paths, modules)
+
+
+def _dependency_impact(graph, paths, modules, shared=(), scoped=None):
     root = graph['workspace'].parent
     configs = {**graph['packages'], **graph['applications']}
     unknown = set(modules) - graph['packages'].keys()
@@ -764,6 +1113,7 @@ def dependency_impact(workspace: Path, paths=(), modules=()) -> dict:
     direct = set(modules)
     global_inputs = []
     owners = {}
+    fixture_cases = {}
     for value in paths:
         if not value or Path(value).is_absolute() or '..' in Path(value).parts:
             raise ValueError('impact paths must be workspace relative')
@@ -772,7 +1122,13 @@ def dependency_impact(workspace: Path, paths=(), modules=()) -> dict:
             raise ValueError('impact path escapes workspace: ' + value)
         locations = sorted(name for name, config in configs.items() if path.is_relative_to(config['root']))
         owners[value] = locations
-        if not locations or path == graph['workspace'] or any(path.is_relative_to(d) for d in graph['installed']):
+        installed = any(path.is_relative_to(d) for d in graph['installed'])
+        if scoped and path in scoped:
+            fixture_cases[value] = sorted(scoped[path])
+            # A runtime input under a source root can also be a compiler input.
+            if not locations and path not in graph['manifests'] and not installed:
+                continue
+        if not locations or path in shared or path == graph['workspace'] or installed:
             # Unknown files can be shared headers, build configuration or registry metadata.
             global_inputs.append(value)
         direct.update(locations)
@@ -793,6 +1149,7 @@ def dependency_impact(workspace: Path, paths=(), modules=()) -> dict:
     apps = sorted(key.removeprefix(APP + '.') for key in graph['applications'] if key in impacted)
     libraries = sorted(graph['libraries'].keys() & impacted)
     return {'schema': 'objc3c.workspace-impact.v1', 'status': 'PASS', 'owners': owners,
+            **({'fixture_cases': fixture_cases} if scoped is not None else {}),
             'global_inputs': sorted(set(global_inputs)), 'direct': sorted(direct),
             'affected_modules': sorted(graph['packages'].keys() & impacted),
             'applications': apps, 'libraries': libraries, 'products': sorted(apps + libraries),
@@ -880,25 +1237,62 @@ def _workspace_plan(graph: dict) -> dict:
         json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest()}
 
 
+def downstream_depths(dependencies):
+    """Prioritize providers that still block a long chain of compilations."""
+    depths = dict.fromkeys(dependencies, 0)
+    for name in reversed(list(TopologicalSorter(dependencies).static_order())):
+        for provider in dependencies[name]:
+            depths[provider] = max(depths[provider], depths[name] + 1)
+    return depths
+
+
+def compile_timing(configs, nodes):
+    """Longest measured dependency chain, excluding worker queues and final linking."""
+    dependencies = dependency_graph(configs)
+    cumulative, parents = {}, {}
+    for name in TopologicalSorter(dependencies).static_order():
+        provider = min(dependencies[name], key=lambda key: (-cumulative[key], key), default=None)
+        parents[name] = provider
+        cumulative[name] = round(nodes[name]['elapsed_seconds'] * 1_000_000) + cumulative.get(provider, 0)
+    last = min(cumulative, key=lambda key: (-cumulative[key], key))
+    chain = []
+    current = last
+    while current is not None:
+        chain.append(current)
+        current = parents[current]
+    return {'critical_path': chain[::-1], 'critical_path_seconds': cumulative[last] / 1_000_000,
+            'worker_seconds': round(sum(node['elapsed_seconds'] for node in nodes.values()), 6)}
+
+
 def _build_nodes(configs, compile_node, jobs):
     dependencies = dependency_graph(configs)
     schedule = TopologicalSorter(dependencies)
     schedule.prepare()
-    ready = deque(schedule.get_ready())
+    depths = downstream_depths(dependencies)
+    ready = [(-depths[name], name) for name in schedule.get_ready()]
+    heapq.heapify(ready)
     results = {}
     active = {}
     with ThreadPoolExecutor(max_workers=min(jobs, len(configs))) as workers:
         while ready or active:
             while ready and len(active) < jobs:
-                name = ready.popleft()
+                _, name = heapq.heappop(ready)
                 imports = {module: results[module][1] for module in dependencies[name]}
                 active[workers.submit(compile_node, name, configs[name], imports)] = name
             finished, _ = wait(active, return_when=FIRST_COMPLETED)
             for completed in sorted(finished, key=active.__getitem__):
                 name = active.pop(completed)
-                results[name] = completed.result()
+                try:
+                    results[name] = completed.result()
+                except ToolFailure:
+                    # Stop scheduling dependents but report siblings already running.
+                    pending = {owner: sibling for sibling, owner in active.items()}
+                    pending[name] = completed
+                    tool_results(dict(sorted(pending.items())))
+                    raise
                 schedule.done(name)
-            ready.extend(schedule.get_ready())
+            for name in schedule.get_ready():
+                heapq.heappush(ready, (-depths[name], name))
     return {name: results[name] for name in configs}
 
 
@@ -912,7 +1306,7 @@ def combine_objects(sdk: Path, directory: Path, objects: list[Path], env: dict, 
         return {**saved, 'reused': True}
     with tempfile.TemporaryDirectory(dir=directory) as scratch:
         candidate = Path(scratch) / 'module.o'
-        with (directory / 'combine.log').open('w') as stream:
+        with diagnostic_log(f'combining {directory.name}', directory / 'combine.log') as stream:
             subprocess.run([*command, '-o', str(candidate)], env=env, stdout=stream,
                            stderr=subprocess.STDOUT, check=True)
         if hashes(objects) != inputs:
@@ -934,15 +1328,13 @@ def link_applications(sdk: Path, output: Path, directories: dict, orders: dict, 
                        '-fuse-ld=lld', *objects, '-L' + str(sdk / 'lib'), *runtime_link_flags(sdk),
                        '-Wl,-rpath,' + str(sdk / 'lib'), '-o', str(candidate)]
             log = directories[key] / 'link.log'
-            with log.open('w') as stream:
+            with diagnostic_log(f'{key} link', log) as stream:
                 result = subprocess.run(command, env=env, stdout=stream, stderr=subprocess.STDOUT)
-            if result.returncode:
-                print(f'{key} link failed, see {log}', file=sys.stderr)
                 result.check_returncode()
             return candidate
 
         with ThreadPoolExecutor(max_workers=min(jobs, len(orders))) as workers:
-            candidates = dict(zip(orders, workers.map(link, orders), strict=True))
+            candidates = tool_results({key: workers.submit(link, key) for key in orders})
         products = {}
         for key, candidate in candidates.items():
             executable = (output if key == APP else directories[key]) / 'application.bin'
@@ -1014,7 +1406,15 @@ def build_actions(nodes: dict) -> dict:
 
 
 def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, execute: bool) -> dict:
-    started = time.monotonic()
+    started = boundary = time.monotonic()
+    phases = {}
+
+    def finish_phase(name):
+        nonlocal boundary
+        now = time.monotonic()
+        phases[name] = round(now - boundary, 6)
+        boundary = now
+
     env = environment(sdk)
     env.pop('LD_AUDIT', None)
 
@@ -1022,6 +1422,7 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
         verify_installed_sdk(sdk, env=env)
 
     verify()
+    finish_phase('sdk_before')
     sdk_data = json.loads((sdk / 'objc3-sdk.json').read_text())
     target, seal = sdk_data['target'], sdk_data['seal_sha256']
     report_path = output / 'build-report.json'
@@ -1078,14 +1479,40 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
             directories[name] = directories[owner] / 'units' / hashlib.sha256(name.encode()).hexdigest()
             directories[name].mkdir(parents=True, exist_ok=True)
 
+    diagnostics = {}
+    diagnostics_lock = Lock()
+    diagnostic_path = output / 'build-diagnostics.json'
+
+    def record_diagnostics(name, payload, success, reused):
+        if (not isinstance(payload, dict) or payload.get('contract_id') != 'objc3c.native-diagnostics.v1'
+                or payload.get('success') is not success or not isinstance(payload.get('diagnostics'), list)
+                or not isinstance(payload.get('interface_diagnostics'), list)):
+            raise ValueError('invalid native diagnostic record for ' + name)
+        # Keep only referenced source hashes, including headers. A presumed
+        # filename from #line is not permission to read an arbitrary file.
+        primary = str(configs[name]['input'])
+        locations = {primary: inputs[name][primary]}
+        for diagnostic in payload['diagnostics']:
+            if not isinstance(diagnostic, dict):
+                raise ValueError('invalid native diagnostic for ' + name)
+            for kind in ('expansion', 'spelling'):
+                location = diagnostic.get(kind)
+                path = location.get('file') if isinstance(location, dict) else None
+                if isinstance(path, str) and path in inputs[name]:
+                    locations[path] = inputs[name][path]
+        with diagnostics_lock:
+            diagnostics[name] = {'source': primary, 'reused': reused, 'native': payload,
+                                 'location_sha256': locations}
+
     def compile_node(name, config, imported_identities):
+        tick = time.monotonic()
         if 'binary_sha256' in config:
             return stage_binary(config, output, previous.get(name, {})), config['module'], None
         directory = directories[name]
         obj = directory / ('primary.o' if name in groups else 'module.o')
         depfile = directory / 'module.d'
         command = [str(sdk / 'bin/objc3c'), str(config['input']),
-                   '--target', target, '--emit-object', str(obj)]
+                   '--target', target, '--emit-object', str(obj), '--diagnostics-json']
         provider_language = config.get('provider_language', config['language'])
         if provider_language != 'c++':
             command += ['--objc3', '--runtime', 'gnustep-2.2']
@@ -1155,8 +1582,8 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
                         for label, value in components.items()}
         key = hashlib.sha256(json.dumps(fingerprints, sort_keys=True).encode()).hexdigest()
         saved = previous.get(name, {})
-        tick = time.monotonic()
-        if reusable(saved, key):
+        if reusable(saved, key) and 'diagnostics' in saved:
+            record_diagnostics(name, saved['diagnostics'], True, True)
             node = {**saved, 'reused': True, 'changed': [], 'argv': command}
             for field in ('primary_reused', 'combined', 'translation_units'):
                 node.pop(field, None)
@@ -1165,14 +1592,22 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
             log = directory / 'compile.log'
             outcome = directory / 'compile-result.json'
             outcome.unlink(missing_ok=True)
-            with log.open('w') as stream:
-                completed = subprocess.run(command, cwd=output, env=env, stdout=stream,
-                                           stderr=subprocess.STDOUT, check=False)
-            outcome.write_text(json.dumps({'argv': command, 'exit_code': completed.returncode}) + '\n')
-            completed.check_returncode()
+            with diagnostic_log(f'compiling {name}', log) as stream:
+                completed = subprocess.run(command, cwd=output, env=env, stdout=subprocess.PIPE,
+                                           stderr=stream, check=False)
+                outcome.write_text(json.dumps({'argv': command, 'exit_code': completed.returncode}) + '\n')
+                try:
+                    payload = json.loads(completed.stdout)
+                    record_diagnostics(name, payload, completed.returncode == 0, False)
+                except ValueError:
+                    # Preserve the process failure and its log when no JSON was emitted.
+                    completed.check_returncode()
+                    raise
+                completed.check_returncode()
             tracked = dependencies(depfile, output) + list(map(Path, inputs[name])) + imported_inputs
             node = {'key': key, 'reused': False, 'argv': command,
                     'header_lookup': lookup_inputs, 'fingerprints': fingerprints, 'changed': changed,
+                    'diagnostics': payload,
                     'outputs': hashes(products), 'dependencies': hashes(tracked)}
         node['elapsed_seconds'] = round(time.monotonic() - tick, 6)
         identity = None
@@ -1193,7 +1628,20 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
     inventory_path.unlink(missing_ok=True)
     database_path = output / 'compile_commands.json'
     database_path.unlink(missing_ok=True)
-    built = _build_nodes(configs, compile_node, jobs)
+    finish_phase('prepare')
+    diagnostic_path.unlink(missing_ok=True)
+    compiled = False
+    try:
+        built = _build_nodes(configs, compile_node, jobs)
+        compiled = True
+    finally:
+        # _build_nodes joins every worker before returning or propagating a failure.
+        sources = {name for name, config in configs.items() if 'binary_sha256' not in config}
+        write_json(diagnostic_path, {
+            'schema': 'objc3c.workspace-diagnostics.v1', 'workspace': str(graph['workspace']),
+            'sdk_seal': seal, 'compile_success': compiled, 'units': diagnostics,
+            'without_diagnostics': sorted(sources - diagnostics.keys())}, compact=True)
+    finish_phase('compile')
     nodes = {name: row[0] for name, row in built.items()}
     identities = {name: built[name][1] for name in graph['order']}
     def combine(owner):
@@ -1207,17 +1655,21 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
 
     if groups:
         with ThreadPoolExecutor(max_workers=min(jobs, len(groups))) as workers:
-            list(workers.map(combine, groups))
+            tool_results({owner: workers.submit(combine, owner) for owner in groups})
+    finish_phase('combine')
     products = link_applications(sdk, output, directories, graph['link_orders'], target, env, jobs, execute)
+    finish_phase('link_and_run')
     executable = products.get(APP, {}).get('executable')
     if hashes(graph['manifests']) != {str(path): sha for path, sha in graph['manifests'].items()}:
         raise ValueError('workspace/package manifests changed during compilation')
-    for name, config in configs.items():
+
+    def validate_node(name):
+        config = configs[name]
         node, _, lookup = built[name]
         if lookup is None:
             if not reusable(node, config['binary_sha256']):
                 raise ValueError('installed provider changed during compilation: ' + name)
-            continue
+            return
         flags, modules, interfaces = lookup
         if name in groups and digest(directories[name] / 'module.o') != node['combined']['sha256']:
             raise ValueError('combined module changed during build: ' + name)
@@ -1225,6 +1677,11 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
                 or discover_lookup(sdk, config, flags, target, output, directories[name], env, modules, interfaces)
                 != node['header_lookup']):
             raise ValueError(f'package inputs or products changed during compilation: {name}')
+
+    # Every node owns its lookup log and temporary overlay directory. All
+    # imports are immutable here because compilation and linking have joined.
+    with ThreadPoolExecutor(max_workers=min(jobs, len(configs))) as workers:
+        tool_results({name: workers.submit(validate_node, name) for name in configs})
     if graph['installed']:
         current = load_graph(graph['workspace'])
         if current['installed'] != graph['installed'] or current['manifests'] != graph['manifests']:
@@ -1232,7 +1689,9 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
     for key, product in products.items():
         if digest(Path(product['executable'])) != product['executable_sha256']:
             raise ValueError('executable changed during build: ' + key)
+    finish_phase('validate')
     verify()
+    finish_phase('sdk_after')
     # Relocatable installation inventory: identities and direct visibility locks
     # accompany content hashes of each installed object/interface/sidecar.
     inventory = {'schema': 'objc3c.package-installation.v4', 'sdk_seal': seal,
@@ -1257,6 +1716,8 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
               'nodes': nodes, 'order': graph['order'], 'modules': identities,
               'executable': str(executable) if executable else None,
               'executable_sha256': products.get(APP, {}).get('executable_sha256'),
+              'diagnostic_report': {'path': str(diagnostic_path), 'sha256': digest(diagnostic_path)},
+              'timing': {'phases': phases, **compile_timing(configs, nodes)},
               'installation': inventory, 'jobs': jobs, 'elapsed_seconds': round(time.monotonic() - started, 6)}
     # Keep candidates across product selections. Every reactivated node still
     # passes fresh lookup discovery and the usual input and output hash checks.
@@ -1274,13 +1735,81 @@ def _build(sdk: Path, graph: dict, output: Path, optimization: str, jobs: int, e
     return report
 
 
+def committed_changes(workspace, base, working_tree=False):
+    """Pin both endpoints and preserve both sides of moves within the workspace."""
+    root = workspace.resolve(strict=True).parent
+
+    def git(*args):
+        result = subprocess.run(['git', '--no-optional-locks', '-C', str(root), *args], capture_output=True)
+        if result.returncode:
+            detail = result.stderr.decode(errors='replace').strip()
+            raise ValueError('cannot determine workspace changes, check Git history: ' + detail)
+        return result.stdout
+
+    def commit(ref):
+        return git('rev-parse', '--verify', '--end-of-options', ref + '^{commit}').decode().strip()
+
+    def names(raw):
+        return {os.fsdecode(path) for path in raw.split(b'\0') if path}
+
+    def diff(*endpoints):
+        return names(git('diff', '--relative', '--no-renames', '--no-ext-diff', '--ignore-submodules=none',
+                         '--name-only', '-z', *endpoints, '--', '.'))
+
+    head = commit('HEAD')
+    target = commit(base) if base is not None else head
+    bases = git('merge-base', '--all', target, head).decode().splitlines() if target != head else [head]
+    if len(bases) != 1:
+        raise ValueError('expected a unique Git merge base for --changed-since')
+    paths = diff(bases[0], head) if bases[0] != head else set()
+    revision = {'target': target, 'merge_base': bases[0], 'head': head}
+    if working_tree:
+        if git('ls-files', '--unmerged', '-z', '--', '.'):
+            raise ValueError('resolve unmerged workspace paths before selecting tests')
+        # Keep both sides of moves and staged changes undone in the working
+        # copy. The two diffs also cover tracked files matched by ignore rules.
+        paths.update(diff('--cached', head))
+        paths.update(diff())
+        paths.update(names(git('ls-files', '--others', '--exclude-standard', '-z', '--', '.')))
+        if commit('HEAD') != head:
+            raise ValueError('Git HEAD changed during test selection')
+        revision['working_tree'] = True
+    return sorted(paths), revision
+
+
 def add_build_arguments(parser):
     parser.add_argument('--sdk-root', type=Path)
     parser.add_argument('--workspace', type=Path, required=True)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--output-dir', type=Path)
+    action.add_argument('--check-dependencies', action='store_true', help='report manifest dependency errors with token ranges')
     action.add_argument('--impact', nargs='+', metavar='PATH', help='show products affected by workspace-relative paths')
     action.add_argument('--why-module', nargs='+', metavar='NAME', help='trace reverse imports to application and library roots')
+    action.add_argument('--sarif', type=Path, metavar='BUILD_DIR',
+                        help='export the recorded compiler diagnostics and checked fixes as SARIF 2.1.0')
+    action.add_argument('--editor-diagnostics', type=Path, metavar='BUILD_DIR',
+                        help='export UTF-16 LSP diagnostics and quick fixes for workspace files')
+    action.add_argument('--fix-patch', type=Path, metavar='BUILD_DIR',
+                        help='write checked compiler fixes to stdout as a Git patch')
+    parser.add_argument('--fix-only', nargs=2, action='append', metavar=('UNIT', 'INDEX'),
+                        help='include one diagnostic in --fix-patch, repeatable')
+    action.add_argument('--preview-fixes', type=Path, metavar='BUILD_DIR',
+                        help='show source-checked compiler edits without modifying files')
+    action.add_argument('--test-plan', action='store_true', help='list tests and uncovered applications offline')
+    parser.add_argument('--from-plan', type=Path, metavar='FILE',
+                        help='verify and reuse a saved --test-plan without Git history')
+    parser.add_argument('--failed-from', action='append', type=Path, default=[], metavar='DIR',
+                        help='rerun failed tests from a worker report directory, repeatable')
+    parser.add_argument('--changed', action='append', default=[], metavar='PATH',
+                        help='select tests affected by a workspace-relative file, repeatable')
+    parser.add_argument('--changed-since', metavar='REF',
+                        help='select tests for committed workspace changes from the Git merge base to HEAD')
+    parser.add_argument('--weights-from', type=Path, action='append', default=[], metavar='SUMMARY',
+                        help='balance a saved test plan using previous --check-reports JSON, repeatable')
+    parser.add_argument('--working-tree', action='store_true',
+                        help='include staged, unstaged and non-ignored untracked workspace files')
+    parser.add_argument('--changed-module', action='append', default=[], metavar='NAME',
+                        help='select tests affected by a provider, repeatable')
     action.add_argument('--test-matrix', type=int, metavar='COUNT', help='print a GitHub Actions test matrix')
     action.add_argument('--check-reports', type=Path, nargs='+', metavar='DIR',
                         help='verify complete, disjoint test results from relocated worker directories')
@@ -1297,6 +1826,70 @@ def add_build_arguments(parser):
 
 
 def run_workspace(args):
+    if args.weights_from and not args.test_plan:
+        raise ValueError('--weights-from requires --test-plan')
+    affected = args.changed or args.changed_module or args.changed_since is not None or args.working_tree
+    plan = None
+    if args.fix_only and not args.fix_patch:
+        raise ValueError('--fix-only requires --fix-patch')
+    recorded = args.fix_patch or args.preview_fixes or args.sarif or args.editor_diagnostics
+    if args.from_plan and (affected or args.failed_from or args.case or recorded or args.test_plan):
+        raise ValueError('--from-plan replaces test selectors and requires a matrix, worker or report check')
+    if args.check_dependencies:
+        if (affected or args.failed_from or args.test_suite or args.case or args.test_shard or args.from_plan or
+                args.explain or args.build_only or args.product):
+            raise ValueError('--check-dependencies inspects the entire workspace without selecting products or tests')
+        return check_dependencies(args.workspace)
+    if recorded:
+        if (affected or args.failed_from or args.test_suite or args.case or args.test_shard or
+                args.explain or args.build_only or args.product):
+            raise ValueError('diagnostic export reads an existing compilation without selecting products or tests')
+        if __package__:
+            from . import workspace_diagnostics
+        else:
+            import workspace_diagnostics
+        report, _ = _read_manifest(recorded / 'build-diagnostics.json')
+        if args.fix_patch:
+            return workspace_diagnostics.fix_patch(args.workspace, report, args.fix_only)
+        if args.preview_fixes:
+            return workspace_diagnostics.preview(args.workspace, report)
+        return workspace_diagnostics.export(args.workspace, report, sarif=bool(args.sarif))
+    if args.failed_from:
+        if not args.test_suite or args.case or affected:
+            raise ValueError('--failed-from requires a suite and cannot be combined with another selector')
+        args.case = failed_cases(args.test_suite, args.failed_from)
+    if args.test_plan or affected or args.failed_from or args.from_plan:
+        if (not args.test_suite or args.product or args.build_only or args.plan or args.impact
+                or args.why_module or (args.test_plan and (args.test_shard or args.explain))):
+            raise ValueError('test planning and change selection require --test-suite and select their own products')
+        cases, signature, fixtures = _validated_suite(args.test_suite, args.case)
+        graph = load_graph(args.workspace)
+        if args.from_plan:
+            plan = replay_test_plan(args.from_plan, graph, args.test_suite, cases, signature, fixtures)
+        else:
+            paths, revision = [], None
+            if args.changed_since is not None or args.working_tree:
+                if args.changed_since == '' or not args.test_suite.resolve().is_relative_to(args.workspace.resolve().parent):
+                    raise ValueError('Git selection requires a valid revision and a suite within the workspace')
+                paths, revision = committed_changes(args.workspace, args.changed_since, args.working_tree)
+            plan = _plan_tests(graph, args.test_suite, cases, signature, fixtures,
+                               args.case, sorted(set(paths + args.changed)), args.changed_module, revision)
+        if args.test_plan:
+            if args.weights_from:
+                apply_timing_samples(plan, timing_samples(args.weights_from, plan, cases))
+            plan['inputs_sha256'] = suite_inputs(graph)
+            return plan
+        if plan['uncovered']:
+            raise ValueError('affected applications without test cases: ' + ', '.join(plan['uncovered']))
+        if not plan['cases']:
+            raise ValueError('no affected application tests, inspect --test-plan')
+        if args.test_matrix is not None:
+            if args.test_shard or args.explain:
+                raise ValueError('matrix planning selects its own shards and does not build')
+            cases = weighted_cases(cases, plan)
+            return _matrix({name: cases[name] for name in plan['cases']},
+                           min(args.test_matrix, len(plan['cases'])))
+        args.case = plan['cases']
     if args.impact or args.why_module:
         if args.product or args.explain or args.build_only or args.test_suite or args.test_shard or args.case:
             raise ValueError('dependency queries inspect the entire workspace without building or running tests')
@@ -1305,7 +1898,8 @@ def run_workspace(args):
         if not args.test_suite or args.test_shard or args.product or args.build_only or args.explain:
             raise ValueError('matrix planning and report checks require --test-suite and select their own products')
         if args.check_reports:
-            return check_reports(args.workspace, args.test_suite, args.check_reports, args.optimization, args.case)
+            return check_reports(args.workspace, args.test_suite, args.check_reports, args.optimization, args.case,
+                                 expected_plan=plan)
         return suite_matrix(args.workspace, args.test_suite, args.test_matrix, args.case)
     if (args.case or args.test_shard) and not args.test_suite:
         raise ValueError('--case and --test-shard require --test-suite')
@@ -1324,10 +1918,12 @@ def run_workspace(args):
         sdk = Path(os.environ.get('OBJC3C_SDK_ROOT', default))
     report = build_graph(sdk, args.workspace, args.output_dir, args.optimization, jobs=args.jobs,
                          products=tuple(args.product), execute=not args.build_only,
-                         test_suite=args.test_suite, cases=tuple(args.case), test_shard=args.test_shard)
+                         test_suite=args.test_suite, cases=tuple(args.case), test_shard=args.test_shard,
+                         expected_plan=plan)
     return {'status': report['status'], 'report': str(args.output_dir / 'build-report.json'),
             **({'applications': report['applications']} if 'applications' in report else {}),
-            **({'actions': build_actions(report['nodes'])} if args.explain else {}),
+            **({'actions': build_actions(report['nodes']), 'timing': report['timing']} if args.explain else {}),
+            'diagnostic_report': report['diagnostic_report'],
             **({'tests': report['tests']} if 'tests' in report else {}),
             'reused': [name for name, node in report['nodes'].items() if node['reused']]}
 
@@ -1340,7 +1936,12 @@ def main():
         result = run_workspace(args)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'package build failed: {error}\n')
+    if args.fix_patch:
+        sys.stdout.buffer.write(result)
+        return
     print(json.dumps(result))
+    if args.check_dependencies and result['status'] != 'PASS':
+        raise SystemExit(1)
 
 
 if __name__ == '__main__':

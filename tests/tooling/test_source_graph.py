@@ -104,8 +104,11 @@ def test_workspace_cycle_reports_every_edge_independently_of_manifest_order(work
     edit(workspace.parent / 'leaf/package.json', lambda data: data.update(dependencies=[
         {'name': 'fixture.Top', 'package': 'top-v1', 'visibility': 'private'}]))
     error = r'cyclic source-package dependency: fixture.Leaf -> fixture.Top -> fixture.Left -> fixture.Leaf'
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(ValueError, match=error) as failure:
         workspace_plan(workspace)
+    assert 'leaf/package.json imports fixture.Top (top-v1, private)' in str(failure.value)
+    assert 'top/package.json imports fixture.Left' in str(failure.value)
+    assert 'left/package.json imports fixture.Leaf' in str(failure.value)
     edit(workspace, lambda data: data['packages'].reverse())
     with pytest.raises(ValueError, match=error):
         workspace_plan(workspace)
@@ -816,6 +819,7 @@ else:
         build_graph(sdk, applications, output, jobs=3, test_suite=suite)
     rows = json.loads((output / 'tests.json').read_text())['cases']
     assert list(rows) == ['Fail', 'Pass', 'Signal']
+    assert source_graph.failed_cases(suite, [output]) == ['Fail', 'Signal']
     assert len(rows['Fail']['errors']) == 2 and not rows['Pass']['errors']
     assert rows['Signal']['exit'] < 0
     assert (output / 'tests/Fail.stderr').read_bytes() == b'bad\xff'
@@ -914,6 +918,15 @@ def test_suite_matrix_and_relocated_report_validation(applications, tmp_path, mo
         verify(applications, suite, directories, 'O0')
     path = second / 'tests.json'
     original = path.read_bytes()
+    edit(path, lambda data: data['cases']['Gamma'].update(seconds=1.25))
+    verified = verify(applications, suite, directories, 'O2')
+    assert verified['suggested_weights']['Gamma'] == 1250
+    assert all(value >= 1 for value in verified['suggested_weights'].values())
+    for bad_time in (True, -1, '1', None, float('inf'), float('nan')):
+        edit(path, lambda data: data['cases']['Gamma'].update(seconds=bad_time))
+        with pytest.raises(ValueError, match='elapsed time'):
+            verify(applications, suite, directories, 'O2')
+    path.write_bytes(original)
     edit(path, lambda data: data.update(sdk_seal='f' * 64))
     with pytest.raises(ValueError, match='different SDKs'):
         verify(applications, suite, directories, 'O2')
@@ -982,3 +995,561 @@ def test_dependency_impact_identifies_actual_importing_translation_units():
     assert impact['applications'] == ['Audit', 'Quotes', 'Smoke']
     assert next(row for row in impact['edges'] if row['consumer'] == '@application.Audit')['importing_files'] == [
         'audit/policy.mm']
+
+
+def run_suite_cli(workspace, suite, *options):
+    import argparse
+    from scripts.objc3c_toolchain.source_graph import add_build_arguments, run_workspace
+    parser = argparse.ArgumentParser()
+    add_build_arguments(parser)
+    return run_workspace(parser.parse_args(['--workspace', str(workspace), '--test-suite', str(suite), *options]))
+
+
+def test_affected_planning_and_matrix(applications, tmp_path):
+    suite = write_suite(tmp_path, A={}, B={'product': 'Right'}, C={})
+    def run(*args):
+        return run_suite_cli(applications, suite, *args)
+
+    plan = run('--test-plan', '--changed', 'right/deleted.h')
+    assert plan['cases'] == ['B'] and plan['products'] == ['Right'] and not plan['uncovered']
+    assert run('--test-matrix', '8', '--changed-module', 'fixture.Right')['include'] == [
+        {'index': 1, 'count': 1, 'products': ['Right'], 'cases': ['B']}]
+    for args in [('--changed', 'clientLeft/main.m', '--changed-module', 'fixture.Right'),
+                 ('--changed-module', 'fixture.Leaf'), ('--changed', 'shared.h')]:
+        assert run('--test-plan', *args)['cases'] == ['A', 'B', 'C']
+    with pytest.raises(ValueError, match='narrow'):
+        run('--test-plan', '--case', 'B', '--changed', 'clientLeft/main.m')
+    write_suite(tmp_path, A={})
+    assert run('--test-plan', '--changed', 'right/deleted.h')['uncovered'] == ['Right']
+    with pytest.raises(ValueError, match='without test cases'):
+        run('--test-matrix', '1', '--changed', 'right/deleted.h')
+
+
+def test_shared_test_inputs_expand_selection(applications):
+    root = applications.parent
+    suite = write_suite(root / 'clientLeft', A={}, B={'product': 'Right'})
+    (suite.parent / 'fixture.txt').write_text('shared')
+    edit(suite, lambda data: data.update(fixtures=['fixture.txt']))
+    for change in ['clientLeft/fixture.txt', 'clientLeft/suite.json']:
+        plan = run_suite_cli(applications, suite, '--changed', change, '--test-plan')
+        assert plan['cases'] == ['A', 'B']
+        assert plan['impact']['global_inputs'] == [change]
+
+
+@pytest.mark.parametrize('weight', [True, False, None, 0, -1, 1.2, '3'])
+def test_invalid_weights_even_when_not_selected(tmp_path, weight):
+    from scripts.objc3c_toolchain.source_graph import read_suite
+    with pytest.raises(ValueError, match='positive integer'):
+        read_suite(write_suite(tmp_path, A={}, B={'weight': weight}), ('A',))
+
+
+def test_weighted_shards_match_matrix_and_balance_cost(applications, tmp_path):
+    from scripts.objc3c_toolchain.source_graph import read_suite
+    suite = write_suite(tmp_path, A={'weight': 9}, B={'weight': 5}, C={'weight': 3}, D={})
+    rows = run_suite_cli(applications, suite, '--test-matrix', '2')['include']
+    assert [row['weight'] for row in rows] == [9, 9]
+    assert [row['cases'] for row in rows] == [['A'], ['B', 'C', 'D']]
+    for row in rows:
+        assert list(read_suite(suite, (), (row['index'], row['count']))[0]) == row['cases']
+    for n in range(1, 5):
+        rows = run_suite_cli(applications, suite, '--test-matrix', str(n))['include']
+        assert all(row['cases'] for row in rows)
+        assert sorted(name for row in rows for name in row['cases']) == list('ABCD')
+
+
+def test_failed_selection_is_disjoint_and_cannot_become_full_suite(applications, tmp_path):
+    from scripts.objc3c_toolchain.source_graph import read_suite
+    suite = write_suite(tmp_path, A={}, B={}, C={})
+    _, signature = read_suite(suite, ())
+    for name in 'ABC':
+        directory = tmp_path / name
+        directory.mkdir()
+        errors = [] if name == 'B' else ['stdout differs']
+        (directory / 'tests.json').write_text(json.dumps({
+            'schema': 'objc3c.workspace-test-report.v1', 'suite_sha256': signature,
+            'status': 'FAIL' if errors else 'PASS', 'failed': len(errors),
+            'cases': {name: {'product': 'Left', 'errors': errors}}}))
+
+    def run(*names):
+        flags = [part for name in names for part in ('--failed-from', str(tmp_path / name))]
+        return run_suite_cli(applications, suite, '--test-plan', *flags)
+
+    assert run('C', 'A', 'B')['cases'] == ['A', 'C']
+    with pytest.raises(ValueError, match='no failed'):
+        run('B')
+    with pytest.raises(ValueError, match='duplicate'):
+        run('A', 'A')
+    edit(tmp_path / 'A/tests.json', lambda data: data.update(failed=0))
+    with pytest.raises(ValueError, match='inconsistent'):
+        run('A')
+    write_suite(tmp_path, C={'stdout': 'changed'})
+    with pytest.raises(ValueError, match='stale'):
+        run('C')
+
+
+def test_compiler_diagnostics_preserve_sibling_locations_and_exit_codes(tmp_path):
+    from scripts.objc3c_toolchain.sdk_example import diagnostic_log, ToolFailure
+    barrier = Barrier(2, timeout=5)
+    configs = {'Z': {'dependencies': []}, 'A': {'dependencies': []},
+               'Blocked': {'dependencies': [{'name': 'A'}]}}
+
+    def compile_node(name, config, imports):
+        assert name != 'Blocked'
+        barrier.wait()
+        with diagnostic_log('compiling ' + name, tmp_path / (name + '.log')) as stream:
+            stream.write(f'{name}.mm:7:11: error: unknown module\n')
+            raise subprocess.CalledProcessError(2 if name == 'A' else 1, ['tool', name])
+
+    with pytest.raises(ToolFailure) as failure:
+        _build_nodes(configs, compile_node, 2)
+    assert failure.value.returncode == 2 and failure.value.cmd == ['tool', 'A']
+    text = str(failure.value)
+    assert text.index('A.mm:7:11: error') < text.index('Z.mm:7:11: error')
+    assert 'exit 1' in text and 'exit 2' in text
+    assert text.count('unknown module') == 2
+
+
+def test_preprocessor_failure_only_echoes_current_diagnostics(tmp_path):
+    from scripts.objc3c_toolchain.sdk_example import diagnostic_log, ToolFailure
+    log = tmp_path / 'lookup.log'
+    log.write_text('old interface warning\n')
+    with pytest.raises(ToolFailure) as failure:
+        with diagnostic_log('lookup', log, command=['clang', 'long-flags']) as stream:
+            stream.buffer.write(b'file.m:3:1: fatal error: missing header \xff\n')
+            raise subprocess.CalledProcessError(-6, ['clang'])
+    message = str(failure.value)
+    assert 'signal 6' in message and 'file.m:3:1: fatal error: missing header' in message
+    assert 'old interface' not in message and 'long-flags' not in message
+    assert b'long-flags' in log.read_bytes() and b'\xff' in log.read_bytes()
+
+
+def test_deep_source_and_binary_chains_share_order_and_cycle_diagnostics(tmp_path):
+    from scripts.objc3c_toolchain import binary_packages, source_graph
+    names = [f'Node{i:05}' for i in range(4096)]
+
+    def edge(name):
+        return {'name': name, 'package': name, 'visibility': 'private'}
+
+    rows = {name: {'language': 'objective-c', 'ownership': 'arc', 'standard': 'c17',
+                   'module': {'package_identity': name}, 'package': name,
+                   'manifest': tmp_path / name / 'package.json',
+                   'dependencies': [edge(names[i + 1])] if i + 1 < len(names) else []}
+            for i, name in enumerate(names)}
+    workspace = tmp_path / 'workspace.json'
+    source_graph.validate_source_edges(workspace, rows, {})
+    expected = names[::-1]
+    # Direct and transitive imports of the same node share one link input.
+    roots = [names[0], names[-1]]
+    assert source_graph.import_order(rows, list(map(edge, roots))) == expected
+    assert binary_packages.closure(rows, roots) == expected
+    rows[names[-1]]['dependencies'] = [edge(names[-3])]
+    cycle = ' -> '.join([*names[-3:], names[-3]])
+    with pytest.raises(ValueError, match=cycle) as exc:
+        source_graph.validate_source_edges(workspace, rows, {})
+    assert exc.value.args[0].count('package.json imports') == 3
+    with pytest.raises(ValueError, match=cycle):
+        binary_packages.closure(rows, roots)
+
+
+def test_scheduler_prioritizes_longest_blocked_chain_without_changing_product_order():
+    from scripts.objc3c_toolchain.source_graph import compile_timing
+    deps = {'App': ['Top'], 'Idle': [], 'Top': ['Left', 'Right'], 'Right': ['Leaf'],
+            'Left': ['Leaf'], 'Leaf': []}
+    configs = {name: {'dependencies': [{'name': dep} for dep in edges]} for name, edges in deps.items()}
+    starts = []
+
+    def compile_node(name, config, imports):
+        starts.append(name)
+        assert set(imports) == set(deps[name])
+        return {}, name, None
+
+    result = _build_nodes(configs, compile_node, 1)
+    assert list(result) == list(configs)
+    assert starts == ['Leaf', 'Left', 'Right', 'Top', 'App', 'Idle']
+    nodes = {name: {'elapsed_seconds': 0.125} for name in configs}
+    nodes['Right']['elapsed_seconds'] = 0.5
+    timing = compile_timing(configs, nodes)
+    assert timing == {'critical_path': ['Leaf', 'Right', 'Top', 'App'],
+                      'critical_path_seconds': 0.875, 'worker_seconds': 1.125}
+    nodes['Left']['elapsed_seconds'] = 0.5
+    assert compile_timing(configs, nodes)['critical_path'] == ['Leaf', 'Left', 'Top', 'App']
+    nodes['Idle']['elapsed_seconds'] = 1
+    assert compile_timing(configs, nodes)['critical_path'] == ['Idle']
+
+
+def test_case_fixture_selection_and_identity(applications):
+    root = applications.parent
+    for name in ('input.txt', 'other.txt', 'clientLeft/config.txt'):
+        (root / name).write_text('one')
+    suite = write_suite(root, A={'fixtures': ['input.txt']}, B={'product': 'Right', 'fixtures': [
+        'input.txt', 'clientLeft/config.txt']}, C={'fixtures': ['other.txt']}, D={'product': 'Right'})
+
+    def run(*args):
+        return run_suite_cli(applications, suite, *args)
+
+    plan = run('--test-plan', '--changed', 'input.txt')
+    assert plan['impact']['fixture_cases'] == {'input.txt': ['A', 'B']}
+    assert plan['cases'] == ['A', 'B'] and plan['products'] == ['Left', 'Right']
+    assert run('--test-plan', '--changed', 'clientLeft/config.txt')['cases'] == ['A', 'B', 'C']
+    assert run('--test-plan', '--changed', 'other.txt', '--changed-module', 'fixture.Right')['cases'] == ['B', 'C', 'D']
+    assert run('--test-matrix', '5', '--changed', 'other.txt')['include'] == [
+        {'index': 1, 'count': 1, 'products': ['Left'], 'cases': ['C']}]
+    (root / 'other.txt').write_text('two')
+    assert run('--test-plan')['suite_sha256'] != plan['suite_sha256']
+    edit(suite, lambda data: data.update(fixtures=['input.txt']))
+    with pytest.raises(ValueError, match='duplicate'):
+        run('--test-plan')
+
+
+@pytest.mark.parametrize('invalid', [[], None, 'input.txt', ['suite.json'], ['input.txt', 'input.txt'], ['./input.txt']])
+def test_case_fixture_validation_even_when_unselected(applications, invalid):
+    root = applications.parent
+    (root / 'input.txt').write_text('one')
+    suite = write_suite(root, A={}, B={'fixtures': invalid})
+    with pytest.raises(ValueError, match='fixture'):
+        run_suite_cli(applications, suite, '--test-plan', '--case', 'A')
+
+
+def test_git_change_selection_from_diverged_history(applications, tmp_path):
+    root = applications.parent
+    suite = write_suite(root, A={}, B={'product': 'Right'})
+    old = root / 'clientLeft' / 'old name\nwith newline.txt'
+    new = root / 'clientRight' / 'new name.txt'
+    old.write_text('moved')
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', tmp_path, '-c', 'user.name=Test',
+            '-c', 'user.email=test@example.org', '-c', 'commit.gpgsign=false', *args], text=True).strip()
+
+    def run(*args):
+        return run_suite_cli(applications, suite, '--changed-since', 'target', *args)
+
+    git('init', '-q', '-b', 'target')
+    git('add', '.')
+    git('commit', '-qm', 'base')
+    base = git('rev-parse', 'HEAD')
+    git('branch', 'feature')
+    (root / 'shared.txt').write_text('target only')
+    git('add', '.')
+    git('commit', '-qm', 'unrelated target change')
+    git('checkout', '-q', 'feature')
+    (tmp_path / 'outside.txt').write_text('outside')
+    git('add', '.')
+    git('commit', '-qm', 'outside workspace')
+    assert run('--test-plan')['cases'] == []
+    with pytest.raises(ValueError, match='no affected'):
+        run('--test-matrix', '2')
+    old.rename(new)
+    assert run('--test-plan')['cases'] == []
+    assert run('--test-plan', '--changed', 'clientRight/new name.txt')['cases'] == ['B']
+    git('add', '.')
+    git('commit', '-qm', 'move')
+    plan = run('--test-plan')
+    assert plan['cases'] == ['A', 'B']
+    assert plan['impact']['revision'] == {'head': git('rev-parse', 'HEAD'), 'merge_base': base,
+                                          'target': git('rev-parse', 'target')}
+    assert set(plan['impact']['owners']) == {str(path.relative_to(root)) for path in (old, new)}
+    new.unlink()
+    git('commit', '-qam', 'remove')
+    assert run('--test-matrix', '4')['include'] == [
+        {'index': 1, 'count': 1, 'products': ['Left'], 'cases': ['A']}]
+    with pytest.raises(ValueError, match='Git history'):
+        run_suite_cli(applications, suite, '--test-plan', '--changed-since', 'missing-ref')
+
+
+def test_plan_median_weights_drive_matrix_and_workers(applications, tmp_path, monkeypatch):
+    from scripts.objc3c_toolchain import source_graph as graph
+    suite = write_suite(tmp_path, A={'weight': 200}, B={}, C={'product': 'Right'})
+    signature = graph.read_suite(suite, ())[1]
+    args = []
+    for i, weights in enumerate([{'A': 3, 'B': 7, 'C': 10}, {'A': 99, 'B': 6, 'C': 12},
+                                 {'A': 4, 'B': 5, 'C': 11}]):
+        path = tmp_path / f'timings-{i}.json'
+        path.write_text(json.dumps({'status': 'PASS', 'suite_sha256': signature, 'cases': sorted(weights),
+                                    'suggested_weights': weights,
+                                    'seconds': {key: value / 1000 for key, value in weights.items()}}))
+        args.extend(['--weights-from', str(path)])
+    plan = run_suite_cli(applications, suite, '--test-plan', *args)
+    assert plan['weights'] == {'A': 4, 'B': 6, 'C': 11}
+    assert plan['weight'] == 21
+    partial = run_suite_cli(applications, suite, '--test-plan', '--changed', 'clientLeft/main.m', *args[:4])
+    assert partial['weights'] == {'A': 51, 'B': 7}
+    assert set(partial['timing_samples']) == {'A', 'B'}
+    for path in tmp_path.glob('timings-*.json'):
+        path.unlink()
+    saved = tmp_path / 'saved.json'
+    saved.write_text(json.dumps(plan))
+    matrix = run_suite_cli(applications, suite, '--from-plan', str(saved), '--test-matrix', '2')
+    assert [row['cases'] for row in matrix['include']] == [['C'], ['A', 'B']]
+    assert [row['weight'] for row in matrix['include']] == [11, 10]
+
+    def build(sdk, selected, output, optimization, jobs, execute):
+        return {'applications': {key.removeprefix(APP + '.'): {'executable': '/bin/true',
+                'executable_sha256': graph.digest(Path('/bin/true'))} for key in selected['applications']},
+                'workspace_plan_sha256': 'a' * 64, 'sdk_seal': 'b' * 64}
+
+    monkeypatch.setattr(graph, '_build', build)
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    workers = []
+    for row in matrix['include']:
+        worker = tmp_path / str(row['index'])
+        graph.build_graph(sdk, applications, worker, test_suite=suite, cases=plan['cases'],
+                          expected_plan=plan, test_shard=(row['index'], row['count']))
+        assert sorted(json.loads((worker / 'tests.json').read_bytes())['cases']) == row['cases']
+        workers.append(str(worker))
+    result = run_suite_cli(applications, suite, '--from-plan', str(saved), '--check-reports', *workers)
+    assert result['cases'] == plan['cases']
+    edit(saved, lambda data: data['weights'].update(A=300))
+    with pytest.raises(ValueError, match='stale or inconsistent'):
+        run_suite_cli(applications, suite, '--from-plan', str(saved), '--test-matrix', '2')
+
+
+@pytest.mark.parametrize('damage', ['failed', 'suite', 'missing', 'boolean', 'wrong', 'time'])
+def test_timing_summary_rejections(applications, tmp_path, damage):
+    from scripts.objc3c_toolchain import source_graph as graph
+    suite = write_suite(tmp_path, A={}, B={})
+    summary = {'status': 'PASS', 'suite_sha256': graph.read_suite(suite, ())[1], 'cases': ['A'],
+               'suggested_weights': {'A': 1}, 'seconds': {'A': 0.001}}
+    if damage == 'failed':
+        summary['status'] = 'FAIL'
+    elif damage == 'suite':
+        summary['suite_sha256'] = 'd' * 64
+    elif damage == 'boolean':
+        summary['suggested_weights']['A'] = True
+    elif damage == 'wrong':
+        summary['suggested_weights']['A'] = 50
+    elif damage == 'time':
+        summary['seconds']['A'] = -1
+    path = tmp_path / 'timings.json'
+    path.write_text(json.dumps(summary))
+    selection = [] if damage == 'missing' else ['--case', 'A']
+    with pytest.raises(ValueError, match='timing|elapsed'):
+        run_suite_cli(applications, suite, '--test-plan', '--weights-from', str(path), *selection)
+
+
+def test_working_tree_selection_and_git_free_replay(applications, tmp_path):
+    root = applications.parent
+    fixture = root / 'expected output.txt'
+    fixture.write_text('initial')
+    suite = write_suite(root, A={}, B={'product': 'Right', 'fixtures': [fixture.name]},
+                        C={'product': 'Right'})
+    left = root / 'clientLeft' / 'first line\nsecond line.h'
+    left.write_text('original')
+    (root / '.gitignore').write_text('*.ignored\n')
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', tmp_path, '-c', 'user.name=Test',
+            '-c', 'user.email=test@example.org', '-c', 'commit.gpgsign=false', *args], text=True).strip()
+
+    def plan(*args):
+        return run_suite_cli(applications, suite, '--working-tree', '--test-plan', *args)
+
+    git('init', '-q', '-b', 'target')
+    git('add', '.')
+    git('commit', '-qm', 'base')
+    base = git('rev-parse', 'HEAD')
+    (tmp_path / 'outside.txt').write_text('outside workspace')
+    (root / 'ignored.ignored').write_text('ignored')
+    assert plan()['cases'] == []
+    fixture.write_text('updated')
+    assert plan()['cases'] == ['B']
+    left.write_text('staged')
+    git('add', str(left))
+    left.write_text('original')
+    assert plan()['cases'] == ['A', 'B']
+    git('restore', '--staged', str(left))
+    assert plan()['cases'] == ['B']
+    git('commit', '-qam', 'fixture change')
+    assert plan()['cases'] == []
+    left.unlink()
+    assert plan()['cases'] == ['A']
+    combined = plan('--changed-since', base)
+    assert combined['cases'] == ['A', 'B']
+    assert combined['selector']['revision'] == {'target': base, 'merge_base': base,
+                                                 'head': git('rev-parse', 'HEAD'), 'working_tree': True}
+    right = root / 'clientRight' / 'new header.h'
+    right.write_text('untracked')
+    assert plan()['cases'] == ['A', 'B', 'C']
+    assert plan()['selector']['paths'] == ['clientLeft/' + left.name, 'clientRight/' + right.name]
+    right.unlink()
+
+    saved = tmp_path / 'saved.json'
+    saved.write_text(json.dumps(combined))
+    shutil.rmtree(tmp_path / '.git')
+    matrix = run_suite_cli(applications, suite, '--from-plan', str(saved), '--test-matrix', '4')
+    assert sorted(name for row in matrix['include'] for name in row['cases']) == ['A', 'B']
+    combined['selector']['revision']['working_tree'] = 1
+    saved.write_text(json.dumps(combined))
+    with pytest.raises(ValueError, match='working tree selector'):
+        run_suite_cli(applications, suite, '--from-plan', str(saved), '--test-matrix', '4')
+
+
+def test_working_tree_rejects_unmerged_inputs(applications, tmp_path):
+    root = applications.parent
+    suite = write_suite(root, Left={}, Right={'product': 'Right'})
+    subprocess.run(['git', 'init', '-q', tmp_path], check=True)
+    git = ['git', '-C', tmp_path]
+    subprocess.run([*git, 'add', '.'], check=True)
+    subprocess.run([*git, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+                    '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base'], check=True)
+    path = (root / 'clientRight' / 'conflicted.h').relative_to(tmp_path)
+    blob = subprocess.check_output([*git, 'hash-object', '-w', '--stdin'], input=b'conflict').decode().strip()
+    subprocess.run([*git, 'update-index', '--index-info'], input=f'100644 {blob} 2\t{path}\n',
+                   text=True, check=True)
+    with pytest.raises(ValueError, match='unmerged workspace paths'):
+        run_suite_cli(applications, suite, '--working-tree', '--test-plan')
+
+
+def test_plan_replay_after_relocation_rechecks_all_inputs(applications, tmp_path):
+    root = applications.parent
+    suite = write_suite(root, A={}, B={'product': 'Right', 'fixtures': ['data.txt']})
+    (root / 'data.txt').write_text('one')
+    plan = run_suite_cli(applications, suite, '--test-plan', '--changed', 'data.txt')
+    saved = tmp_path / 'plan.json'
+    saved.write_text(json.dumps(plan))
+    moved = tmp_path / 'moved'
+    shutil.copytree(root, moved)
+
+    def replay(*args):
+        return run_suite_cli(moved / applications.name, moved / suite.name, '--from-plan', str(saved),
+                             '--test-matrix', '8', *args)
+
+    assert replay()['include'] == [{'index': 1, 'count': 1, 'products': ['Right'], 'cases': ['B']}]
+    with pytest.raises(ValueError, match='replaces'):
+        replay('--case', 'B')
+    for changes in [{'cases': ['A']}, {'weight': True}, {'selector': {**plan['selector'], 'paths': 'data.txt'}}]:
+        saved.write_text(json.dumps({**plan, **changes}))
+        with pytest.raises(ValueError, match='test plan'):
+            replay()
+    saved.write_text(json.dumps(plan))
+    for source in (moved / 'clientLeft/main.m', moved / 'data.txt', moved / suite.name):
+        original = source.read_bytes()
+        source.write_bytes(original + b' ')
+        with pytest.raises(ValueError, match='stale'):
+            replay()
+        source.write_bytes(original)
+
+
+def test_git_plan_worker_needs_no_history(applications, tmp_path, monkeypatch):
+    from scripts.objc3c_toolchain import source_graph
+    suite = write_suite(applications.parent, A={}, B={'product': 'Right'})
+    revision = {key: 'a' * 40 for key in ('target', 'merge_base', 'head')}
+    monkeypatch.setattr(source_graph, 'committed_changes', lambda *_: (['clientLeft/main.m'], revision))
+    plan = run_suite_cli(applications, suite, '--test-plan', '--changed-since', 'target')
+    saved = tmp_path / 'plan.json'
+    saved.write_text(json.dumps(plan))
+    monkeypatch.setattr(source_graph, 'committed_changes', lambda *_: pytest.fail('unexpected Git call'))
+    assert run_suite_cli(applications, suite, '--from-plan', str(saved), '--test-matrix', '2')['include'] == [
+        {'index': 1, 'count': 1, 'products': ['Left'], 'cases': ['A']}]
+
+
+def test_saved_plan_cannot_outlive_selection_during_build_or_report_check(applications, tmp_path):
+    from scripts.objc3c_toolchain.source_graph import check_reports, plan_tests
+    suite = write_suite(applications.parent, A={}, B={'product': 'Right'})
+    plan = plan_tests(applications, suite, paths=['clientLeft/main.m'])
+    assert plan == run_suite_cli(applications, suite, '--test-plan', '--changed', 'clientLeft/main.m')
+    sdk = tmp_path / 'sdk'
+    sdk.mkdir()
+    (applications.parent / 'clientRight/main.m').write_text('int main() { return 0; }')
+    with pytest.raises(ValueError, match='changed after test selection'):
+        build_graph(sdk, applications, tmp_path / 'out', test_suite=suite, cases=plan['cases'], expected_plan=plan)
+    with pytest.raises(ValueError, match='changed after test selection'):
+        check_reports(applications, suite, [], 'O2', plan['cases'], expected_plan=plan)
+
+
+def test_dependency_check_recovers_written_order_unicode_and_escaped_tokens(applications):
+    from scripts.objc3c_toolchain.source_graph import check_dependencies
+    data = json.loads(applications.read_bytes())
+    left = data['applications']['Left']
+    left['dependencies'].insert(0, {'name': 'zed', 'package': '🍐', 'visibility': 'private'})
+    left['dependencies'][1].update(package='stale', spi=['Tools'])
+    raw = json.dumps(data, ensure_ascii=False).replace('"dependencies"', '"dependenc\\u0069es"')
+    raw = raw.replace('"stale"', '"st\\u0061le"').replace('"Left": {', '\r\n"Left": {')
+    applications.write_bytes(raw.encode())
+    report = check_dependencies(applications)
+    assert report['status'] == 'FAIL'
+    mismatch, missing = report['diagnostics']
+    assert [mismatch['code'], missing['code']] == ['package-mismatch', 'missing-provider']
+    assert mismatch['dependency']['spi'] == ['Tools']
+    assert missing['sites'][0]['location']['pointer'] == '/applications/Left/dependencies/0/name'
+    site, provider = mismatch['sites']
+    assert provider['location']['pointer'] == '/package'
+    assert provider['manifest'] == 'left/package.json'
+    location = site['location']
+    assert location['pointer'] == '/applications/Left/dependencies/1/package'
+    assert location['uri'] == applications.as_uri()
+    assert location['source_sha256'] == hashlib.sha256(raw.encode()).hexdigest()
+    line = raw.splitlines()[1]
+    start = line.index('"st\\u0061le"')
+    assert location['line'] == 2 and location['byte_column'] == len(line[:start].encode()) + 1
+    offset = len(line[:start].encode('utf-16-le')) // 2
+    assert location['range'] == {'start': {'line': 1, 'character': offset},
+                                 'end': {'line': 1, 'character': offset + len('"st\\u0061le"')}}
+    document, = report['publishDiagnostics']
+    assert document['uri'] == applications.as_uri()
+    assert document['diagnostics'][0]['relatedInformation'][0]['location']['uri'] == provider['location']['uri']
+    with pytest.raises(ValueError, match='package identity') as failure:
+        workspace_plan(applications)
+    assert f"workspace.json:2:{location['byte_column']}:" in str(failure.value)
+
+
+def test_dependency_check_reports_independent_cycles_and_modes(workspace):
+    from scripts.objc3c_toolchain.source_graph import check_dependencies
+    for name in ['Left', 'Right']:
+        edge = {'name': 'fixture.' + name, 'package': name.lower() + '-v1', 'visibility': 'public'}
+        edit(workspace.parent / name.lower() / 'package.json', lambda data: data.update(dependencies=[edge]))
+    edit(workspace, lambda data: data['application'].update(ownership='mrc'))
+    report = check_dependencies(workspace)
+    assert [item['code'] for item in report['diagnostics']] == ['cycle', 'cycle', 'ownership-mismatch']
+    for cycle in report['diagnostics'][:2]:
+        assert cycle['sites'][0]['location']['pointer'] == '/dependencies/0/name'
+        assert cycle['sites'][0]['dependency']['visibility'] == 'public'
+    consumer, provider = report['diagnostics'][-1]['sites']
+    assert consumer['location']['pointer'] == '/application/ownership'
+    assert provider['location']['pointer'] == '/ownership'
+    edit(workspace, lambda data: data['packages'].reverse())
+    assert report['diagnostics'][:2] == check_dependencies(workspace)['diagnostics'][:2]
+
+
+def test_dependency_check_cli_in_checkout_and_standalone(workspace, tmp_path):
+    tools = Path(__file__).resolve().parents[2] / 'scripts/objc3c_toolchain'
+    for name in ['source_graph.py', 'sdk_example.py', 'workspace_diagnostics.py']:
+        shutil.copyfile(tools / name, tmp_path / name)
+    commands = [[sys.executable, '-m', 'scripts.objc3c_toolchain', 'build-packages'],
+                [sys.executable, tmp_path / 'source_graph.py']]
+    args = ['--workspace', workspace, '--check-dependencies']
+    for command in commands:
+        assert json.loads(subprocess.check_output([*command, *args]))['status'] == 'PASS'
+    data = json.loads(workspace.read_bytes())
+    data.pop('application')
+    data['libraries'] = [{'name': 'fixture.Top', 'package': 'v0'}, {'name': 'Absent', 'package': 'v1'}]
+    workspace.write_text(json.dumps(data))
+    for command in commands:
+        result = subprocess.run([*command, *args], capture_output=True)
+        assert result.returncode == 1 and not result.stderr
+        report = json.loads(result.stdout)
+        assert [row['sites'][0]['location']['pointer'] for row in report['diagnostics']] == [
+            '/libraries/1/package', '/libraries/0/package']
+    assert not (tmp_path / '__pycache__').exists()
+
+
+def test_dependency_check_syntax_failure_is_located_and_missing_input_is_unlocated(workspace):
+    from scripts.objc3c_toolchain.source_graph import check_dependencies
+    path = workspace.parent / 'leaf/package.json'
+    prefix = '{\r\n"note":"🍐", "dependencies": '
+    path.write_bytes((prefix + ']}').encode())
+    result = check_dependencies(workspace)
+    diagnostic, = result['diagnostics']
+    assert diagnostic['code'] == 'manifest-syntax' and result['status'] == 'FAIL'
+    location = diagnostic['sites'][0]['location']
+    assert location['uri'] == path.as_uri()
+    tail = prefix.splitlines()[-1]
+    assert location['line'] == 2 and location['byte_column'] == len(tail.encode()) + 1
+    point = {'line': 1, 'character': len(tail.encode('utf-16-le')) // 2}
+    assert result['publishDiagnostics'][0]['diagnostics'][0]['range'] == {'start': point, 'end': point}
+    path.unlink()
+    result = check_dependencies(workspace)
+    assert result['status'] == 'FAIL' and not result['publishDiagnostics']
+    assert result['diagnostics'][0]['code'] == 'workspace-input'
+    assert 'package.json' in result['diagnostics'][0]['message']

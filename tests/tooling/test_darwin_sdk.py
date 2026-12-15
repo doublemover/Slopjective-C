@@ -876,3 +876,61 @@ def test_host_probe_rejects_wrong_xcode(monkeypatch):
     monkeypatch.setattr(sdk, '_run', lambda tool, *_args, **_kwargs: expected[tool])
     with pytest.raises(ValueError, match='pinned Xcode and macOS SDK pair'):
         sdk._host()
+
+
+@pytest.mark.parametrize('defect', [None, 'unsigned', 'duplicate', 'wrong-id', 'failed', 'wrong-path',
+                                    'missing-import', 'rpath', 'mismatched-dump', 'missing-check'])
+def test_installed_signature_evidence_requires_exact_image_commands(tmp_path, defect):
+    prefix = tmp_path / 'Relocated SDK'
+    project = tmp_path / 'Native client'
+    runtime = 'libobjc3darwin.dylib'
+    host = {'tools': {'otool': {'path': '/Xcode/otool'}}}
+    manifest = {'files': {'lib/' + runtime: {'sha256': '1' * 64}}}
+    artifacts, commands = {}, []
+    relative = '@loader_path/../Relocated SDK/lib'
+    for name, imports, paths in (
+            (runtime, [], []),
+            ('static', [], []),
+            ('dynamic', [runtime], [str(prefix / 'lib')]),
+            ('liblate-parent.dylib', [runtime], [relative]),
+            ('liblate.dylib', ['liblate-parent.dylib', runtime], ['@loader_path', relative])):
+        image = str(prefix / 'lib' / name if name == runtime else project / name)
+        if name != runtime:
+            artifacts[name] = {'path': image, 'sha256': '2' * 64}
+        check = {'argv': ['/usr/bin/codesign', '--verify', '--strict', '--verbose=2', image], 'exit_status': 0}
+        rows = ['LC_LOAD_DYLIB\n  name /usr/lib/libSystem.B.dylib (offset 24)']
+        rows += ['LC_LOAD_DYLIB\n  name @rpath/' + item + ' (offset 24)' for item in imports]
+        rows += ['LC_RPATH\n  path ' + item + ' (offset 12)' for item in paths]
+        if name.endswith('.dylib'):
+            rows.append('LC_ID_DYLIB\n  name @rpath/' + name + ' (offset 24)')
+        rows.append('LC_CODE_SIGNATURE\n  dataoff 1000\n  datasize 512')
+        if name == 'liblate.dylib':
+            if defect == 'unsigned':
+                rows.pop()
+            elif defect == 'duplicate':
+                rows.append(rows[-1])
+            elif defect == 'wrong-id':
+                rows[-2] = rows[-2].replace('LC_ID_DYLIB', 'LC_LOAD_DYLIB')
+            elif defect == 'failed':
+                check['exit_status'] = 1
+            elif defect == 'wrong-path':
+                check['argv'][-1] = '/other/liblate.dylib'
+            elif defect == 'missing-import':
+                rows.pop(1)
+            elif defect == 'rpath':
+                rows[3] = rows[3].replace('@loader_path', '/other')
+        dump = {'argv': ['/Xcode/otool', '-l', image], 'exit_status': 0,
+                'stdout': image + ':\n' + ''.join(f'Load command {i}\n  cmd {row}\n' for i, row in enumerate(rows))}
+        commands.extend([dump, check])
+    if defect == 'missing-check':
+        commands.pop()
+    if defect == 'mismatched-dump':
+        commands.append({**dump, 'stdout': 'different'})
+    if defect:
+        with pytest.raises(ValueError, match='Darwin load commands|signature evidence'):
+            sdk.signed_image_evidence(prefix, artifacts, manifest, host, commands)
+    else:
+        records = sdk.signed_image_evidence(prefix, artifacts, manifest, host, commands)
+        assert set(records) == set(artifacts) | {runtime}
+        assert records[runtime]['sha256'] == '1' * 64
+        assert records['dynamic']['signature_bytes'] == 512

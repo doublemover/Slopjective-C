@@ -150,10 +150,44 @@ The published SDK examples workflow runs the installed
 on both Linux architectures. It exercises both Optional arms, both Result
 arms, typed error identity and LIFO cleanup on normal and checked exits. Each
 architecture compiles, links and executes the same source as Objective-C C17
-and Objective-C++ C++20 at `-O0` and `-O2`. The terminal job binds all ten query
-modes and four behavior executions per architecture to the released archive,
-SDK seal, catalog and clean-install scopes. Download the
-`published-capability-review` artifact for the exact evidence to review.
+and Objective-C++ C++20 at `-O0` and `-O2` with ARC and manual reference counting.
+An unprivileged user runs the checks outside the checkout in a fresh directory
+for each build. The terminal job binds all ten query modes and eight behavior
+executions per architecture to the released archive, SDK seal, catalog and
+clean-install scopes.
+
+| Compatibility feature | What the installed program checks                                          |
+| --------------------- | -------------------------------------------------------------------------- |
+| `optionals`           | The present arm binds 40. The absent arm returns 0 without incrementing.   |
+| `result`              | The success arm binds 42. The error arm checks code 7 before throwing.     |
+| `throws`              | The handler receives the original error object by identity.                |
+| `defer`               | Inner cleanup records 2 before outer cleanup records 1 on all three paths. |
+
+These observations cover scalar carriers and local checked control flow.
+They do not establish resource transfer across package boundaries, strict
+profile behavior or full Core conformance.
+
+### Recheck a published capability review
+
+Download and extract the `published-capability-review` artifact. Set `bundle` to
+the extracted directory. From the checkout at the workflow commit, run the
+following to check the retained receipts offline and compare the result with
+the original review. The release revision in the manifest identifies the SDK.
+The workflow commit identifies the review tool.
+
+```sh
+replay=$(mktemp -d)
+python3 -m scripts.objc3c_toolchain.linux_capability_review \
+  --manifest "$bundle/preview-manifest.json" \
+  --fixture "$bundle/preview-language.objc3" \
+  --evidence "$bundle/evidence" \
+  --output "$replay/review.json" --print-summary > "$replay/README.md"
+cmp "$bundle/published-capability-review.json" "$replay/review.json"
+cmp "$bundle/README.md" "$replay/README.md"
+```
+
+The review regenerates the feature assertions and checks their digests, flags,
+recorded results and executable identities. It does not rerun native code.
 
 For a Core profile claim, the release reviewer also needs the Part 12 report,
 executed conformance buckets with their counts and traceability, and the

@@ -16,6 +16,8 @@ from .compiler_instrumentation import loaded_graph
 
 
 SERVICE_ROUTES = {
+    # Dispatch runs in the separately instrumented and loader-verified GNU runtime.
+    'concurrent-initialization': (),
     'text': ('text_service.cpp.o',),
     'collections': ('collections_service.cpp.o', 'generic_collection_service.cpp.o',
                     'generic_associative_service.cpp.o'),
@@ -62,6 +64,34 @@ def exercise_service_routes(profile: RuntimeProfile, source: Path, common: list[
                         'executable_sha256': executable_sha256, 'log_sha256': command['log_sha256'],
                         'linked_objects': {name: witnesses[name] for name in members}})
     return results
+
+
+def verify_service_executions(report: dict) -> None:
+    """Bind each public route to the recorded executable and loaded GNU runtime."""
+    modes = {'address,undefined', 'thread'}
+    cases = report['ordinary_service_executions']
+    if len(cases) != len(modes) or {case['sanitizer'] for case in cases} != modes:
+        raise ValueError('missing or duplicate instrumented public service profile')
+    commands = {row['name']: row for row in report['commands']}
+    if len(commands) != len(report['commands']):
+        raise ValueError('duplicate instrumented command')
+    for case in cases:
+        routes = case['routes']
+        if (case['optimization'] != 'O2' or len(routes) != len(SERVICE_ROUTES)
+                or {row['name'] for row in routes} != SERVICE_ROUTES.keys()):
+            raise ValueError('incomplete instrumented public service routes')
+        for row in routes:
+            route = row['name']
+            name = case['sanitizer'].replace(',', '-') + '-O2-services-' + route + '-execute'
+            command = commands.get(name)
+            if (not command or row['command'] != name or row['status'] != 'PASS'
+                    or command['status'] != 'PASS' or command['phase'] != 'execute'
+                    or command['exit_code'] != 0 or command['timed_out'] is not False
+                    or command['argv'][1:] != [route] or command['log_sha256'] != row['log_sha256']
+                    or command['executable']['sha256'] != row['executable_sha256']
+                    or case['libobjc_sha256'] not in command['loaded_graph']['libraries'].values()
+                    or set(row['linked_objects']) != set(SERVICE_ROUTES[route])):
+                raise ValueError('unverified instrumented service execution: ' + name)
 
 
 def qualify(repo: Path, compiler_root: Path, resource_root: Path, output: Path, *, runtime_profiles=None) -> dict:
@@ -145,6 +175,7 @@ def qualify(repo: Path, compiler_root: Path, resource_root: Path, output: Path, 
                   'source_hashes': {str(path.relative_to(repo)): digest(path) for path in inputs},
                   'sanitizer_runtime_sha256': {str(path.relative_to(resource_root)): digest(path)
                       for path in sorted(resource_root.rglob('libclang_rt.*san*.a'))}}
+        verify_service_executions(report)
     except Exception as error:
         write_json(receipt, {'schema': 'objc3c.structured-runtime-sanitizers.v1', 'status': 'FAIL',
                             'executions': cases, 'ordinary_service_executions': service_cases,

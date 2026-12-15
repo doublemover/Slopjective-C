@@ -20,12 +20,12 @@ import zipfile
 import zlib
 
 if __package__:
-    from .sdk_example import coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, dependencies, digest, environment, hashes, verify_installed_sdk, write_json
-    from .source_graph import NAME, fields, implementation_sources, locks, source_inputs, unit_dependencies, validate_mode, validate_provider, validate_exports, within
+    from .sdk_example import diagnostic_log, tool_results, coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, dependencies, digest, environment, hashes, verify_installed_sdk, write_json
+    from .source_graph import NAME, dependency_order, fields, implementation_sources, locks, source_inputs, unit_dependencies, validate_mode, validate_provider, validate_exports, within
 else:
     sys.dont_write_bytecode = True
-    from sdk_example import coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, dependencies, digest, environment, hashes, verify_installed_sdk, write_json
-    from build import NAME, fields, implementation_sources, locks, source_inputs, unit_dependencies, validate_mode, validate_provider, validate_exports, within
+    from sdk_example import diagnostic_log, tool_results, coroutine_compile_flags, native_module_compile_flags, runtime_link_flags, dependencies, digest, environment, hashes, verify_installed_sdk, write_json
+    from build import NAME, dependency_order, fields, implementation_sources, locks, source_inputs, unit_dependencies, validate_mode, validate_provider, validate_exports, within
 
 SCHEMA = 'objc3c.binary-package.v3'
 CONSUMER = 'objc3c.binary-consumer.v3'
@@ -161,30 +161,19 @@ def package_rows(manifest: dict) -> dict:
 
 
 def closure(rows: dict, roots: list[str]) -> list[str]:
-    active, visited, order = set(), set(), []
-
-    def visit(name):
-        if name in active:
-            raise ValueError('cyclic binary package dependency')
-        if name in visited:
-            return
+    def children(name):
         if name not in rows:
-            raise ValueError('unresolved binary package dependency')
-        active.add(name)
+            raise ValueError('unresolved binary package dependency: ' + name)
         row = rows[name]
         for edge in row['dependencies']:
             dependency = rows.get(edge['name'])
             if (dependency is None or dependency['module']['package_identity'] != edge['package'] or
                     any(dependency[key] != row[key] for key in MODE)):
-                raise ValueError('binary package dependency identity or mode lock differs')
-            visit(edge['name'])
-        active.remove(name)
-        visited.add(name)
-        order.append(name)
+                raise ValueError(f'binary package dependency identity or mode lock differs: '
+                                 f'{name} -> {edge["name"]} ({edge["package"]}, {edge["visibility"]})')
+            yield edge['name']
 
-    for name in roots:
-        visit(name)
-    return order
+    return dependency_order(roots, children, kind='binary package')
 
 
 def artifacts(manifest: dict) -> dict:
@@ -635,12 +624,13 @@ def consume(sdk: Path, package: Path, expected: str, application: Path, output: 
             depfiles.append(depfile)
 
         def invoke(index):
-            with (output / f'command-{index}.log').open('w') as stream:
+            phase = f'compiling {commands[index][1]}' if index < len(objects) else 'linking consumer'
+            with diagnostic_log(phase, output / f'command-{index}.log') as stream:
                 subprocess.run(commands[index], cwd=output, env=env, stdout=stream,
                                stderr=subprocess.STDOUT, check=True)
 
         with ThreadPoolExecutor(max_workers=min(jobs, len(commands))) as workers:
-            list(workers.map(invoke, range(len(commands))))
+            tool_results({index: workers.submit(invoke, index) for index in range(len(commands))})
         tracked = hashes(path for dep in depfiles for path in dependencies(dep, output))
         commands.append([str(sdk / 'bin/clang++'), '--no-default-config', '--target=' + target,
                          '-fuse-ld=lld', *map(str, objects), *[str(directory / 'module.o') for directory in modules.values()],
@@ -699,7 +689,28 @@ def main(argv=None):
     pin.add_argument('--consumer', help='workspace library or @application.NAME importing hosted modules')
     pin.add_argument('--provider', nargs=2, metavar=('MODULE', 'CONTENT_SHA256'), action='append', default=[])
     pin.add_argument('--resolve', action='store_true', help='select unique providers from the pinned index')
+    pin.add_argument('--previous-lock', type=Path, help='retain existing provider pins during resolution')
+    pin.add_argument('--update', action='append', default=[], metavar='MODULE',
+                     help='resolve this previous import again, repeatable')
+    pin.add_argument('--review', action='store_true', help='include previous lock differences with the proposed lock')
+    pin.add_argument('--index-file', type=Path, help='resolve from an exact local index without network access')
+    pin.add_argument('--target', help='resolve for one target triple')
+    pin.add_argument('--sdk-seal', help='resolve for one producing SDK seal')
+    pin.add_argument('--optimization', choices=('O0', 'O2'), help='resolve for one optimization mode')
+    check = commands.add_parser('check-lock', help='compare a shared workspace lock with local declarations offline')
+    check.add_argument('--workspace', type=Path, required=True)
+    check.add_argument('--index-file', type=Path, help='also verify providers and build compatibility offline')
+    mirror = commands.add_parser('mirror', help='collect or verify locked registry media without an SDK')
+    mirror.add_argument('--lock-file', action='append', type=Path, required=True)
+    mirror.add_argument('--mirror-dir', type=Path, required=True)
+    mirror.add_argument('--from-mirror', action='append', type=Path, default=[], metavar='DIR',
+                        help='copy selected media from local mirrors without HTTP, repeatable')
+    mirror.add_argument('--allow-downloads', action='store_true',
+                        help='download missing media when collecting with --from-mirror')
+    mirror.add_argument('--plan', action='store_true', help='estimate missing media without writing the mirror')
+    mirror.add_argument('--offline', action='store_true', help='verify the mirror without writes or network access')
     restore = commands.add_parser('restore', help='install providers from a registry lock or workspace')
+    restore.add_argument('--plan', action='store_true', help='verify cached packages and show archive download sizes')
     build = commands.add_parser('build', help='restore locked providers, compile and run the consumer')
     build.add_argument('--application', type=Path, required=True)
     build.add_argument('--output-dir', type=Path, required=True)
@@ -721,29 +732,41 @@ def main(argv=None):
     fetch.add_argument('--content-sha256', required=True)
     fetch.add_argument('--module', nargs=2, metavar=('NAME', 'PACKAGE'), action='append', required=True)
     for command in (fetch, restore, build):
+        command.add_argument('--mirror-dir', type=Path, help='use local registry media for cache misses without network access')
         command.add_argument('--store', type=Path, required=command is not restore)
         command.add_argument('--offline', action='store_true', help='verify the cached index and package without network access')
     installation.add_argument('--store', type=Path, required=True)
+    for command in (consumer, build, restore, mirror):
+        command.add_argument('--jobs', type=int, default=1, help='maximum concurrent workers per phase')
     for command in (consumer, build):
-        command.add_argument('--jobs', type=int, default=1, help='maximum concurrent compilation workers')
         command.add_argument('--build-only', action='store_true', help='link without running the application')
     consumer.add_argument('--application', type=Path, required=True)
     consumer.add_argument('--output-dir', type=Path, required=True)
     consumer.add_argument('--add-package', nargs=2, metavar=('DIRECTORY', 'CONTENT_SHA256'),
                           action='append', default=[], help='add another exact immutable package lock')
     args = parser.parse_args(argv)
-    if args.command in ('fetch', 'registry-publish', 'lock', 'restore', 'build'):
+    if args.command in ('fetch', 'registry-publish', 'lock', 'check-lock', 'restore', 'build', 'mirror'):
         if __package__:
             from . import package_registry
         else:
             import package_registry
     try:
-        if args.command == 'lock':
-            if (args.workspace is None) != (args.consumer is None):
-                parser.error('--workspace and --consumer must be supplied together')
+        if args.command == 'mirror':
+            result = package_registry.mirror_locks(args.lock_file, args.mirror_dir, offline=args.offline,
+                                                   jobs=args.jobs, plan_only=args.plan, seeds=args.from_mirror,
+                                                   allow_downloads=args.allow_downloads)
+        elif args.command == 'check-lock':
+            result = package_registry.check_workspace_lock(args.workspace, args.index_file)
+        elif args.command == 'lock':
+            if args.consumer is not None and args.workspace is None:
+                parser.error('--consumer requires --workspace')
             result = package_registry.make_lock(args.application or args.library or args.workspace, args.index_url,
                                                 args.index_sha256, args.provider, resolve=args.resolve,
-                                                library=args.library is not None, consumer=args.consumer)
+                                                library=args.library is not None, consumer=args.consumer,
+                                                workspace=args.workspace is not None,
+                                                index_file=args.index_file, target=args.target,
+                                                sdk_seal=args.sdk_seal, optimization=args.optimization,
+                                                previous=args.previous_lock, updates=args.update, review=args.review)
         elif args.command == 'install':
             result = install(args.package, args.content_sha256, args.store)
         elif args.command == 'export':
@@ -764,15 +787,20 @@ def main(argv=None):
                 if (args.lock_file is None) != (args.store is None):
                     parser.error('--store is required for --lock-file and forbidden for --workspace')
                 if args.workspace:
-                    result = package_registry.restore_workspace(sdk, args.workspace, offline=args.offline)
+                    result = package_registry.restore_workspace(
+                        sdk, args.workspace, offline=args.offline, jobs=args.jobs, plan_only=args.plan,
+                        mirror=args.mirror_dir)
                 else:
-                    result = package_registry.restore(sdk, args.lock_file, args.store, offline=args.offline)
+                    result = package_registry.restore(
+                        sdk, args.lock_file, args.store, offline=args.offline, jobs=args.jobs, plan_only=args.plan,
+                        mirror=args.mirror_dir)
             elif args.command == 'build':
                 result = package_registry.build(sdk, args.lock_file, args.store, args.application,
-                                                args.output_dir, offline=args.offline, execute=not args.build_only, jobs=args.jobs)
+                                                args.output_dir, offline=args.offline, execute=not args.build_only,
+                                                jobs=args.jobs, mirror=args.mirror_dir)
             elif args.command == 'fetch':
                 result = package_registry.fetch(sdk, args.index_url, args.index_sha256, args.content_sha256,
-                                                args.module, args.store, offline=args.offline)
+                                                args.module, args.store, offline=args.offline, mirror=args.mirror_dir)
             else:
                 additional = tuple((Path(path), signature) for path, signature in args.add_package)
                 result = consume(sdk, args.package, args.content_sha256, args.application, args.output_dir,

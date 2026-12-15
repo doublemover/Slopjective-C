@@ -40,6 +40,15 @@ consumes that item and releases its reserved owner during frame destruction.
 Cancelling or disposing this adapter does not explicitly cancel the shared
 group; ordinary last-owner rules still apply.
 
+The development runtime keeps one stable record per direct member and indexes
+those records by task identity. Publishing a completion appends the record to a
+FIFO without allocating. Polling and suspended consumers share the same head.
+A type mismatch or a failed retain leaves that head in place. Taking a result
+removes it from the FIFO in constant time, while the group retains membership
+for duplicate checks and cleanup. The index and queue links cost extra memory
+per task. A join still checks frame destruction and callback activity after
+publication, even when consumers have already drained the queue.
+
 Explicit cancellation of the group wakes pending next calls whenever no child
 is ready. Ready children retain completion-order priority, and later terminal
 children can still be polled. The group's cleanup join continues to wait for

@@ -73,10 +73,21 @@ structured scope finalization or compiler actor isolation.
 Cancellation marking, wake traversal, and final ancestry-token reclamation use
 allocation-free iterative walks. A deep structured tree no longer adds one
 native call frame per child while requesting cancellation or releasing its last
-descendant. Registration prunes expired links before cancellation and freezes
-existing child positions afterward. An authored 1,536-frame native C chain
-crosses executor queue admission, checks every cancellation/cleanup, then drops
-late dependency notifications and the completed ancestry chain.
+descendant. A 1,536-frame native C chain exercises queue admission, cancellation,
+cleanup and late notifications through final ancestry reclamation.
+
+The development runtime appends child links in amortized constant time.
+When storage fills, registration compacts the links if at least half have
+expired. Otherwise the vector grows. This also reclaims expired links when a
+cancelled parent continues spawning children. A cancellation walk keeps its
+current token alive and reads its updated sibling position under the parent
+lock. Compaction preserves live sibling order across unlocked wake dispatch.
+
+Scope dependency tickets use the same space policy. Cycle checks discard
+expired tickets as they walk the dependency graph. After the last obligation
+retires, checking a direct await chain can again proceed without allocating.
+The runtime tests cover registration during cancellation, repeated short-lived
+children and cycle rejection across ticket compaction.
 
 ## Lost continuations and frame cleanup
 
@@ -382,6 +393,5 @@ Typed async callback deduction treats ErrorType as a deducible type position,
 requires exact async/frame representation, and preserves throwing domains.
 Function-address matching uses its established reverse conversion direction.
 Native source/specialization/PCH fixtures pass alongside the bounded C++ frame
-and spawn runtime matrices. Ordinary C++ task bodies continue to require explicit
-joins until their scope lowering is implemented; admitted C-frame bodies can use
-the scopes above.
+and spawn runtime matrices. The compiler-owned scopes described above join
+their members on exit. Callers manage joins for independent task handles.

@@ -19,6 +19,51 @@ PACKAGE = 'native-package-v1'
 REPORT = 'objc3c.source-module-build.v1'
 
 
+class ToolFailure(subprocess.CalledProcessError):
+    """Keep machine-readable process status while displaying the native diagnostic."""
+
+    def __init__(self, error, phase, log, offset=0):
+        super().__init__(error.returncode, error.cmd, output=error.output, stderr=error.stderr)
+        self.log = log
+        with log.open('rb') as stream:
+            stream.seek(offset)
+            diagnostic = stream.read().decode('utf-8', errors='replace').rstrip()
+        status = f'signal {-self.returncode}' if self.returncode < 0 else f'exit {self.returncode}'
+        self.messages = [f'{phase} failed ({status}), see {log}' + ('\n' + diagnostic if diagnostic else '')]
+
+    def __str__(self):
+        return '\n'.join(self.messages)
+
+
+def tool_results(futures):
+    """Join submitted tools and surface all their diagnostics in stable task order."""
+    results, failures = {}, []
+    for key, future in futures.items():
+        try:
+            results[key] = future.result()
+        except ToolFailure as failure:
+            failures.append(failure)
+    if failures:
+        first = failures[0]
+        first.messages = [message for failure in failures for message in failure.messages]
+        raise first from None
+    return results
+
+
+@contextmanager
+def diagnostic_log(phase, path, *, command=None):
+    with path.open('a' if command is not None else 'w') as stream:
+        if command is not None:
+            stream.write(json.dumps(command) + '\n')
+            stream.flush()
+        offset = stream.buffer.tell()
+        try:
+            yield stream
+        except subprocess.CalledProcessError as error:
+            stream.flush()
+            raise ToolFailure(error, phase, path, offset) from error
+
+
 def digest(path: Path) -> str:
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -228,9 +273,7 @@ def discover_lookup(sdk: Path, config: dict, flags: list[str], target: str,
             command = [str(sdk / 'bin/clang'), *mode, *preprocessing, *replay, '-E',
                        '-MD', '-MF', str(depfile), '-MT', 'dependencies',
                        str(source), '-o', str(tokens)]
-            with (directory / 'lookup.log').open('a') as stream:
-                stream.write(json.dumps(command) + '\n')
-                stream.flush()
+            with diagnostic_log(f'preprocessing {source}', directory / 'lookup.log', command=command) as stream:
                 subprocess.run(command, cwd=output, env=env, stdout=stream,
                                stderr=subprocess.STDOUT, check=True)
             discovered[str(source)] = {'tokens_sha256': digest(tokens),

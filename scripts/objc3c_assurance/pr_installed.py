@@ -161,9 +161,26 @@ def _application(name: str, prefix: Path, output: Path) -> dict:
             sources = work / 'sources'
             shutil.copytree(prefix / EXAMPLES / name, sources)
             build = work / 'application'
-            run('package', [prefix / 'bin/objc3c-build', '--workspace', sources / 'workspace.json',
-                            '--output-dir', build, '--optimization', 'O2'])
+            workspace = sources / 'workspace.json'
+            command = [prefix / 'bin/objc3c-build', '--workspace', workspace,
+                       '--output-dir', build, '--optimization', 'O2']
+            if name == 'async-c-frame-packages':
+                from scripts.objc3c_toolchain import qualify_native_async_packages as frames
+
+                suite = work / 'owned-tests.json'
+                frames.prepare_owned_suite(workspace, suite)
+                command.extend(['--test-suite', suite])
+            run('package', command)
             shutil.copyfile(build / 'build-report.json', output / 'build-report.json')
+            if name == 'async-c-frame-packages':
+                shutil.copyfile(build / 'tests/owned.stdout', output / 'source.log')
+                pch = work / 'pch'
+                steps = frames.prepare_owned_c17_pch(prefix, native_target(), sources / 'provider', pch, 'arc', 'O2')
+                shutil.rmtree(sources)
+                shutil.rmtree(build)
+                phase = frames.replay_owned_c17_pch(prefix, pch, steps)
+                shutil.copyfile(pch / '4.log', output / 'pch.log')
+                return {'commands': commands, 'owned_pch': phase}
         else:
             for mode in ('O0', 'O2'):
                 product = work / ('application-' + mode)
@@ -201,6 +218,14 @@ def _verify_case(name: str, directory: Path, record: dict, seal: str) -> None:
             if (raw['status'] != 'PASS' or raw['sdk_seal'] != seal or list(raw['modules']) != [ASYNC_MODULES[name]] or
                     raw['installation']['optimization'] != 'O2' or set(raw['nodes']) != {'@application', ASYNC_MODULES[name]}):
                 raise ValueError('incomplete installed native async PR package evidence')
+            if name == 'async-c-frame-packages':
+                from scripts.objc3c_toolchain.qualify_native_async_packages import owned_trace
+                from .installed_product import valid_c17_replay
+
+                owned_trace(directory / 'source.log')
+                owned_trace(directory / 'pch.log')
+                if not valid_c17_replay(record.get('owned_pch'), native_target(), 'arc', 'O2'):
+                    raise ValueError('incomplete installed C17 frame PR replay')
         elif any((directory / ('run-' + mode + '.log')).read_bytes() != WITNESS_OUTPUT for mode in ('O0', 'O2')):
             raise ValueError('installed native PR application produced unexpected output')
     elif name == 'source-graph':

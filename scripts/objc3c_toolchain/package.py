@@ -22,6 +22,7 @@ def distribution_license(repo: Path) -> Path | None:
 
 SOURCE_BUILD_HELPERS = (
     ('source_graph.py', 'build.py'),
+    ('workspace_diagnostics.py', 'workspace_diagnostics.py'),
     ('sdk_example.py', 'sdk_example.py'),
     ('generate_features.py', 'generate_features.py'),
     ('qualify_linux_capabilities.py', 'qualify_linux_capabilities.py'),

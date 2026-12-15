@@ -3,8 +3,12 @@
 The installed runtime smoke checks superclass initialization before subclass
 initialization, exactly-once invocation on repeated dispatch, and dispatch to
 a class without a custom initializer. The SDK clean-install gate runs this
-witness alongside the native runtime suite. Concurrent publication evidence is
-tracked under [#8364](https://github.com/doublemover/Slopjective-C/issues/8364).
+witness alongside the native runtime suite. The structured runtime qualification also runs a fresh Objective-C++ process
+under TSan and ASan/UBSan at O2. Eight workers race native message sends and
+C lookups on a subclass and a separate class without an initializer. The
+witness checks initialization order, exactly-once execution and dispatch
+results. Both profiles must record the executed binary, log and loaded GNU
+runtime. Native results for both architectures are tracked under [#8364](https://github.com/doublemover/Slopjective-C/issues/8364).
 
 The acceptance review at `08e5b64bd` identified seven concrete requirements in
 the previously claimed fixes. This continuation repairs six, with the focused

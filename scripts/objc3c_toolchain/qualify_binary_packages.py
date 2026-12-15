@@ -283,24 +283,109 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
     host = root / 'composed registry'
     store = root / 'restored providers'
     lock_file = application.with_name('dependencies.lock.json')
+    previous = root / 'previous.lock.json'
     for path, signature in providers:
         publication = registry_command(sdk, root, 'registry-publish', '--package', str(path),
                                        '--content-sha256', signature, '--registry-dir', str(host))
+        if not previous.exists():
+            original = json.loads(application.read_bytes())
+            original['dependencies'] = [edge for edge in original['dependencies'] if edge['name'] == 'fixture.Left']
+            initial = application.with_name('initial.json')
+            packages.write_json(initial, original)
+            with serve_snapshot(publication) as initial_url:
+                prior = registry_command(sdk, root, 'lock', '--application', str(initial), '--index-url', initial_url,
+                                         '--index-sha256', publication['index_sha256'], '--resolve')
+                packages.write_json(previous, prior)
+            initial.unlink()
     with serve_snapshot(publication) as url:
         lock = registry_command(sdk, root, 'lock', '--application', str(application), '--index-url', url,
                                 '--index-sha256', publication['index_sha256'], '--resolve')
-        packages.write_json(lock_file, lock)
+        index = json.loads(Path(publication['snapshot']).read_bytes())
+        entries = [index['packages'][signature] for _, signature in providers]
+        local = registry_command(sdk, root, 'lock', '--application', str(application), '--index-url', url,
+                                 '--index-sha256', publication['index_sha256'], '--resolve',
+                                 '--index-file', publication['snapshot'], '--target', entries[0]['target'],
+                                 '--sdk-seal', entries[0]['sdk_seal'], '--optimization', 'O2')
+        if local != lock:
+            raise ValueError('local and hosted index resolution produced different locks')
+        review = registry_command(sdk, root, 'lock', '--application', str(application), '--index-url', url,
+                                  '--index-sha256', publication['index_sha256'], '--resolve',
+                                  '--previous-lock', str(previous), '--review')
+        if (review['lock'] != lock or review['unchanged_modules'] != ['fixture.Left'] or
+                review['provider_changes'] != {'fixture.Right': {'before': None, 'after': expected['fixture.Right']}}
+                or 'index_sha256' not in review['snapshot_changes']):
+            raise ValueError('incremental resolution changed the original provider or lost the new import')
+        packages.write_json(lock_file, review['lock'])
+        plan = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(store), '--plan')
+        if (plan['download_bytes'] != sum(entry['archive_bytes'] for entry in entries)
+                or [row['action'] for row in plan['packages']] != ['download', 'download'] or store.exists()):
+            raise ValueError('cold restore plan miscounted transfers or wrote to the store')
         provider_manifest = sdk / 'share/objc3c/examples/packages/top/package.json'
         library_lock = registry_command(sdk, root, 'lock', '--library', str(provider_manifest), '--index-url', url,
                                         '--index-sha256', publication['index_sha256'], '--resolve')
         packages.write_json(root / 'library.lock.json', library_lock)
-        restored = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(store))
+        mirror = root / 'locked media'
+        collect = ['mirror', '--lock-file', str(lock_file), '--lock-file', str(root / 'library.lock.json'),
+                   '--jobs', '2', '--mirror-dir']
+        preview = registry_command(sdk, root, *collect, str(mirror), '--plan')
+        if (mirror.exists() or preview['status'] != 'PLANNED' or
+                preview['download_bytes'] != plan['download_bytes'] or
+                preview['pending_contracts'] != preview['locks'] or
+                any(row['locks'] != preview['locks'] for row in preview['media'])):
+            raise ValueError('cold mirror plan lost shared consumers or wrote to disk')
+        media = registry_command(sdk, root, *collect, str(mirror))
+        size = sum(path.stat().st_size for path in mirror.rglob('*') if path.is_file())
+        if size != preview['missing_index_bytes'] + preview['download_bytes']:
+            raise ValueError('cold mirror plan differed from the collected file sizes')
+        if len(media['archives']) != 2 or media['download_bytes'] != plan['download_bytes']:
+            raise ValueError('registry mirror did not share locked archives across consumers')
+        restored = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(store),
+                                    '--jobs', '2')
         if len(restored['packages']) != 2 or any(row['cache_hit'] for row in restored['packages']):
             raise ValueError('cold registry restore did not fetch both independent providers')
     shutil.rmtree(host)
+    moved = root / 'moved media'
+    mirror.rename(moved)
+    inventory = registry_command(sdk, root, *collect, str(moved), '--offline', '--plan')
+    if (inventory['download_bytes'] or inventory['missing_index_bytes'] or inventory['pending_contracts']
+            or inventory['archives'] != media['archives'] or any(row['action'] != 'cached' for row in inventory['media'])):
+        raise ValueError('relocated mirror plan did not verify all media offline')
+    verified = registry_command(sdk, root, *collect, str(moved), '--offline')
+    if verified != {**media, 'download_bytes': 0}:
+        raise ValueError('relocated registry mirror failed offline verification')
+    # Reassemble split worker artifacts without a registry, then remove both
+    # inputs before testing a fresh restore from the selected media alone.
+    shard = root / 'archive shard'
+    (shard / 'archives').mkdir(parents=True)
+    archive = moved / 'archives' / (media['archives'][0] + '.zip')
+    archive.rename(shard / 'archives' / archive.name)
+    compact = root / 'compact mirror'
+    assemble = [*collect, str(compact), '--from-mirror', str(shard), '--from-mirror', str(moved)]
+    selection = registry_command(sdk, root, *assemble, '--plan')
+    if (compact.exists() or selection['pending_contracts'] or selection['copy_bytes'] != media['archive_bytes']
+            or selection['copy_index_bytes'] != inventory['index_bytes'] or selection['download_bytes']
+            or selection['download_index_bytes'] or any(row['action'] != 'copy' for row in selection['media'])):
+        raise ValueError('offline mirror assembly plan lost selected media or wrote to disk')
+    assembled = registry_command(sdk, root, *assemble)
+    if (assembled['copied_archives'] != media['archives'] or assembled['copied_indexes'] != media['indexes']
+            or assembled['copy_bytes'] + assembled['copy_index_bytes'] != size):
+        raise ValueError('offline mirror assembly differed from the planned transfer')
+    shutil.rmtree(moved)
+    shutil.rmtree(shard)
+    mirror_store = root / 'empty store'
+    hydrated = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(mirror_store),
+                                '--mirror-dir', str(compact), '--jobs', '2')
+    if hydrated['providers'] != restored['providers'] or any(row['cache_hit'] for row in hydrated['packages']):
+        raise ValueError('offline mirror did not populate a fresh store')
+    shutil.rmtree(compact)
+    shutil.rmtree(store)
     relocated = root / 'moved providers'
-    store.rename(relocated)
-    args = ['build', '--application', str(application), '--lock-file', str(lock_file), '--offline',
+    mirror_store.rename(relocated)
+    replay = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(relocated),
+                              '--plan', '--offline')
+    if replay['download_bytes'] or [row['action'] for row in replay['packages']] != ['cached', 'cached']:
+        raise ValueError('relocated restore plan failed to verify the cached providers')
+    args = ['build', '--application', str(application), '--lock-file', str(lock_file), '--offline', '--jobs', '2',
             '--store', str(relocated), '--output-dir', str(root / 'locked consumer')]
     built = registry_command(sdk, root, *args)
     receipt = built['registry']
@@ -316,7 +401,10 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
         raise ValueError('rejected locked build retained a stale success report')
     return {'status': 'PASS', 'index_sha256': receipt['index_sha256'], 'lock_sha256': receipt['lock_sha256'],
             'providers': receipt['providers'], 'executable_sha256': built['executable_sha256'],
-            'offline': True, 'stale_identity_rejected': True}
+            'offline': True, 'stale_identity_rejected': True, 'local_index_reproduced': True,
+            'retained_providers': review['unchanged_modules'], 'mirror_archives': media['archives'],
+            'mirror_file_bytes': size, 'offline_mirror_download_bytes': inventory['download_bytes'],
+            'cold_download_bytes': plan['download_bytes'], 'offline_download_bytes': replay['download_bytes']}
 
 
 def qualify_mixed_workspace(sdk: Path, root: Path, providers: list) -> dict:
@@ -349,6 +437,29 @@ def qualify_mixed_workspace(sdk: Path, root: Path, providers: list) -> dict:
             not all(node['reused'] for node in warm['nodes'].values()) or
             cold['executable_sha256'] != warm['executable_sha256']):
         raise ValueError('mixed package build did not reuse its verified providers and local compilation')
+    # Resolve two consumers against the relocated cache after the host is gone.
+    # The application and library see different visibility for the same module.
+    shared = {**config, 'application': {**config['application'], 'dependencies': [
+        *config['application']['dependencies'],
+        {'name': 'fixture.Left', 'package': 'left-v1', 'visibility': 'private'}]},
+        'binary_packages': [{'workspace_lock': 'shared.lock.json', 'store': 'moved providers'}]}
+    packages.write_json(workspace, shared)
+    single = json.loads((root / 'library.lock.json').read_bytes())
+    snapshot = root / 'moved providers/.registry' / (single['index_sha256'] + '.json')
+    lock = registry_command(sdk, root, 'lock', '--workspace', str(workspace), '--resolve',
+                            '--index-url', single['index_url'], '--index-sha256', single['index_sha256'],
+                            '--index-file', str(snapshot))
+    packages.write_json(root / 'shared.lock.json', lock)
+    checked = registry_command(sdk, root, 'check-lock', '--workspace', str(workspace),
+                               '--index-file', str(snapshot))
+    replay = registry_command(sdk, root, 'restore', '--workspace', str(workspace), '--offline', '--jobs', '2')
+    if (not checked['index_checked'] or checked['consumers'] != ['@application', 'fixture.Top'] or checked['consumers'] != replay['consumers']
+            or lock['providers'] != single['providers'] or len(replay['packages']) != 2
+            or not all(row['cache_hit'] for row in replay['packages'])):
+        raise ValueError('shared workspace lock did not reproduce both consumers and providers')
+    locked = build_graph(sdk, workspace, output, 'O2', test_suite=suite)
+    if locked['tests']['count'] != 1 or not locked['nodes']['fixture.Top']['reused']:
+        raise ValueError('shared workspace lock invalidated the unchanged library or lost the application test')
     library = {key: value for key, value in config.items() if key != 'application'}
     library['binary_packages'] = [{'consumer': 'fixture.Top', 'store': 'moved providers',
                                    'lock_file': 'library.lock.json'}]
@@ -384,6 +495,7 @@ def qualify_mixed_workspace(sdk: Path, root: Path, providers: list) -> dict:
     return {'status': 'PASS', 'binary_modules': imported, 'warm_reuse': sorted(warm['nodes']),
             'content_sha256': published['content_sha256'], 'republished_modules': final['modules'],
             'workspace_tests': tests['status'], 'workspace_restore': restored['status'],
+            'workspace_lock': checked,
             'local_compile_commands': len(commands),
             'selected_publications': selected, 'libraries': libraries['libraries']}
 
