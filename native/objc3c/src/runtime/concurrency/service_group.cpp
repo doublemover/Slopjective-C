@@ -24,6 +24,8 @@ struct GroupParentLink final {
 
 struct FailurePublicationState final {
   std::mutex mutex;
+  // A tree-wide hint only. The failing subtree determines the join status.
+  std::atomic<bool> publication_failed{false};
 };
 
 struct TaskGroup final {
@@ -101,6 +103,8 @@ struct TaskGroup final {
   }
 
   std::vector<TaskGroup *> children;
+  // The last pending child is a starting point, never a readiness cache.
+  size_t join_cursor{0};
   std::weak_ptr<const ObjC3JoinMembers> join_members;
   std::list<JoinWaiter> join_waiters;
   // Cleanup waits are shielded and leave the queue only on notification.
@@ -114,6 +118,11 @@ struct TaskGroup final {
   bool first_failure_seen{false};
   objc3_error_t *first_failure{nullptr};
   bool failure_propagation_failed{false};
+
+  void mark_publication_failure_locked() {
+    failure_propagation_failed = true;
+    failure_publication->publication_failed.store(true, std::memory_order_release);
+  }
 
   TaskGroup()
       : failure_publication(std::make_shared<FailurePublicationState>()),
@@ -350,15 +359,19 @@ std::shared_ptr<const ObjC3JoinMembers> join_members_locked(TaskGroup *group) {
 
 // Avoid taking every task lock on every notification while members are
 // outstanding. Failed publication can leave a terminal task unpublished, so
-// cleanup must still inspect the actual tasks in that case. Callers always
-// visit child groups to preserve the precedence of nested failures.
-bool direct_members_quiescent_locked(const TaskGroup *group) {
+// cleanup must still inspect the actual tasks in that case. Ordinary joins also
+// check descendants when failure publication has been interrupted.
+bool direct_completion_possible_locked(const TaskGroup *group) {
   if (!group->closed || group->registrations_inflight ||
       group->child_closures_inflight)
     return false;
   if (!group->failure_propagation_failed &&
       group->completed_count != group->tasks.size())
     return false;
+  return true;
+}
+
+bool direct_members_quiescent_locked(const TaskGroup *group) {
   for (const auto &entry : group->tasks) {
     std::lock_guard<std::mutex> lock(entry.task->mutex);
     if (!entry.task->terminal || !entry.task->frame_destroyed ||
@@ -369,38 +382,43 @@ bool direct_members_quiescent_locked(const TaskGroup *group) {
   return true;
 }
 
-// The immutable closed tree uses the same parent-to-child lock order as group
-// cancellation. Failure wins over pending work, so an observer never remains
-// unreachable after failure-publication resource exhaustion.
-JoinState join_state_locked(const TaskGroup *group) {
-  if (group->failure_propagation_failed) return JoinState::Failed;
-  bool pending = !direct_members_quiescent_locked(group);
-  for (auto *child : group->children) {
-    std::lock_guard<std::mutex> lock(child->mutex);
-    switch (join_state_locked(child)) {
-    case JoinState::Failed: return JoinState::Failed;
-    case JoinState::Pending: pending = true; break;
-    case JoinState::Ready: break;
-    }
-  }
-  return pending ? JoinState::Pending : JoinState::Ready;
-}
-
-// Cleanup cannot propagate a stored publication failure until the actual
-// children, callbacks and frames have become quiescent. A failed publication
-// may intentionally leave entry.completed false; it does not erase native work.
-JoinState cleanup_join_state_locked(const TaskGroup *group) {
+// Ordinary joins surface publication failures even while siblings are busy.
+// Cleanup instead waits for every callback and frame before reporting failure.
+// Once any publication fails, ordinary joins search their whole subtree for
+// that failure. A failure in a different branch must not poison this join.
+JoinState join_state_locked(TaskGroup *group, bool cleanup = false) {
   bool failed = group->failure_propagation_failed;
-  bool pending = !direct_members_quiescent_locked(group);
-  for (auto *child : group->children) {
+  if (failed && !cleanup) return JoinState::Failed;
+  const auto can_stop_pending = [&] {
+    return cleanup || !group->failure_publication->publication_failed.load(
+                          std::memory_order_acquire);
+  };
+  bool pending = !direct_completion_possible_locked(group);
+  if (pending && can_stop_pending()) return JoinState::Pending;
+
+  // Children are append-only. Restart at the last blocker to avoid repeatedly
+  // locking a growing prefix of finished siblings. Always wrap before declaring
+  // readiness: even a terminal task can acquire a new completion callback.
+  size_t index = group->join_cursor;
+  for (size_t remaining = group->children.size(); remaining; --remaining) {
+    auto *child = group->children[index];
     std::lock_guard<std::mutex> lock(child->mutex);
-    switch (cleanup_join_state_locked(child)) {
-    case JoinState::Failed: failed = true; break;
-    case JoinState::Pending: pending = true; break;
+    switch (join_state_locked(child, cleanup)) {
+    case JoinState::Failed:
+      if (!cleanup) return JoinState::Failed;
+      failed = true;
+      break;
+    case JoinState::Pending:
+      group->join_cursor = index;
+      if (can_stop_pending()) return JoinState::Pending;
+      pending = true;
+      break;
     case JoinState::Ready: break;
     }
+    if (++index == group->children.size()) index = 0;
   }
-  if (pending) return JoinState::Pending;
+  // Checking every direct task is only necessary once nested work settles.
+  if (pending || !direct_members_quiescent_locked(group)) return JoinState::Pending;
   return failed ? JoinState::Failed : JoinState::Ready;
 }
 
@@ -502,7 +520,7 @@ std::shared_ptr<GroupParentLink> take_join_notifications(
   if (!group->join_waiters.empty()) {
     const auto ordinary = group->join_waiters.size() > group->cleanup_waiters
                               ? join_state_locked(group) : JoinState::Pending;
-    const auto cleanup = group->cleanup_waiters ? cleanup_join_state_locked(group)
+    const auto cleanup = group->cleanup_waiters ? join_state_locked(group, true)
                                                 : JoinState::Pending;
     if (ordinary != JoinState::Pending || cleanup != JoinState::Pending) {
       for (auto iterator = group->join_waiters.begin();
@@ -644,14 +662,14 @@ void task_completed(void *opaque, const objc3_completion *completion) {
       parent->changed.notify_all();
       if (propagation_status != OBJC3_SERVICE_OK) {
         std::lock_guard<std::mutex> lock(parent->mutex);
-        parent->failure_propagation_failed = true;
+        parent->mark_publication_failure_locked();
         break;
       }
     }
   }
   if (propagation_status != OBJC3_SERVICE_OK) {
     std::lock_guard<std::mutex> lock(group->mutex);
-    group->failure_propagation_failed = true;
+    group->mark_publication_failure_locked();
     publish_completion = false;
   }
   // Publish the child failure only after ancestor sibling cancellation. A
@@ -1077,8 +1095,7 @@ objc3_service_status await_group(TaskGroup *group, objc3_task_t *parent,
     if (group->members.contains(parent)) return OBJC3_SERVICE_INVALID_ARGUMENT;
     for (auto *child : group->children)
       if (contains_task(child, parent)) return OBJC3_SERVICE_INVALID_ARGUMENT;
-    const auto state = cleanup ? cleanup_join_state_locked(group)
-                               : join_state_locked(group);
+    const auto state = join_state_locked(group, cleanup);
     if (state == JoinState::Failed) waiter.status = OBJC3_SERVICE_NOT_READY;
     std::shared_ptr<ObjC3TaskAwaitEdges> edges;
     if (state == JoinState::Pending && (cleanup || !objc3_task_is_cancel_requested(parent))) {
@@ -1214,7 +1231,7 @@ void register_scope_join(const std::shared_ptr<ObjC3TaskGroupScope> &scope,
   std::list<TaskGroup::JoinWaiter> ready;
   {
     std::lock_guard<std::mutex> lock(scope->group->mutex);
-    const auto state = cleanup_join_state_locked(scope->group);
+    const auto state = join_state_locked(scope->group, true);
     if (state == JoinState::Pending) {
       ++scope->group->cleanup_waiters;
       scope->group->join_waiters.splice(scope->group->join_waiters.end(),

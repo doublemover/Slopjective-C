@@ -55,6 +55,17 @@ the dependency graph. Independent members need no extra traversal storage.
 While both ordinary and cleanup joins remain pending, a member notification
 can skip the entire waiter queue.
 
+For nested groups, each readiness check starts with the child that last
+blocked the join. This avoids repeatedly locking a growing list of finished
+siblings as children complete in order. A successful join still checks every
+branch, including earlier children that may have acquired a late callback.
+The runtime checks individual direct tasks after nested work settles.
+
+If the runtime cannot publish a failure to an ancestor, ordinary joins search
+for that failure even when another sibling is still running. Only joins
+covering the affected branch report the publication failure. Cleanup joins
+wait for all frames and callbacks to finish before reporting it.
+
 Closed groups also provide typed asynchronous result iteration:
 
 ```cpp

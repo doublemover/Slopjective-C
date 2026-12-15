@@ -1655,29 +1655,22 @@ void test_task_dependency_cycle_rejection() {
   }
 }
 
-void test_shared_join_membership_and_independent_retirement() {
+struct GroupJoinProbe {
+  objc3::services::TaskGroup *group;
+  bool cleanup;
+  objc3_service_status result{OBJC3_SERVICE_NOT_READY};
+  unsigned resumes{};
+};
+
+objc3_task_t *start_join_probe(objc3_executor_t *executor, GroupJoinProbe &probe) {
   using namespace objc3::services;
-  auto *executor = manual_executor();
-  auto *member_executor = manual_executor();
-  TaskGroup *group = nullptr;
-  TaskGroup *nested = nullptr;
-  assert(task_group_create(nullptr, &group) == OBJC3_SERVICE_OK);
-  assert(task_group_create(group, &nested) == OBJC3_SERVICE_OK);
-  struct Join {
-    TaskGroup *group;
-    bool cleanup;
-    objc3_service_status result{OBJC3_SERVICE_NOT_READY};
-    unsigned resumes{};
-  };
-  Join joins[] = {{group, false}, {group, true}, {group, false}, {group, false}};
-  std::array<objc3_task_t *, 4> parents{};
   objc3_task_start_options options{};
   options.struct_size = sizeof(options);
   options.version = OBJC3_SERVICE_ABI_VERSION;
   options.executor = executor;
   options.destroy = [](void *) {};
   options.resume = [](objc3_task_t *task, void *opaque) {
-    auto &join = *static_cast<Join *>(opaque);
+    auto &join = *static_cast<GroupJoinProbe *>(opaque);
     if (++join.resumes == 1) {
       auto await = join.cleanup ? task_group_await_cleanup : task_group_await;
       assert(await(join.group, task, &join.result) == OBJC3_SERVICE_OK);
@@ -1687,10 +1680,106 @@ void test_shared_join_membership_and_independent_retirement() {
         OBJC3_COMPLETION_SUCCESS, 0, nullptr, nullptr, nullptr, nullptr};
     assert(objc3_task_complete(task, &done) == OBJC3_SERVICE_OK);
   };
-  for (size_t i = 0; i < parents.size(); ++i) {
-    options.frame = &joins[i];
-    assert(objc3_task_start(&options, &parents[i]) == OBJC3_SERVICE_OK);
+  options.frame = &probe;
+  objc3_task_t *parent = nullptr;
+  assert(objc3_task_start(&options, &parent) == OBJC3_SERVICE_OK);
+  return parent;
+}
+
+void test_nested_join_rechecks_earlier_callbacks_and_later_failures() {
+  using namespace objc3::services;
+  for (bool fail_publication : {false, true}) {
+    auto *executor = manual_executor();
+    TaskGroup *root = nullptr, *first = nullptr, *last = nullptr, *leaf = nullptr;
+    assert(task_group_create(nullptr, &root) == OBJC3_SERVICE_OK);
+    assert(task_group_create(root, &first) == OBJC3_SERVICE_OK);
+    assert(task_group_create(root, &last) == OBJC3_SERVICE_OK);
+    assert(task_group_create(last, &leaf) == OBJC3_SERVICE_OK);
+    std::atomic<int> destroyed{0};
+    auto *left = start_task(executor, new Frame{executor, 0, 0, false, &destroyed});
+    auto *right = start_task(executor, new Frame{executor, 0, 0, false, &destroyed});
+    assert(task_group_add_task(first, left) == OBJC3_SERVICE_OK);
+    assert(task_group_add_task(leaf, right) == OBJC3_SERVICE_OK);
+    assert(task_group_close(root) == OBJC3_SERVICE_OK);
+    GroupJoinProbe joins[] = {{root, false}, {root, true}, {first, false}};
+    std::array<objc3_task_t *, 3> parents{};
+    for (size_t i = 0; i < parents.size(); ++i)
+      parents[i] = start_join_probe(executor, joins[i]);
+    auto drain = [executor](uint32_t count) {
+      uint32_t work = 0;
+      assert(objc3_executor_pump(executor, UINT32_MAX, &work) == OBJC3_SERVICE_OK);
+      assert(work == count);
+    };
+    drain(5);
+    const objc3_completion done{sizeof(done), OBJC3_SERVICE_ABI_VERSION,
+        OBJC3_COMPLETION_SUCCESS, 0, nullptr, nullptr, nullptr, nullptr};
+    if (fail_publication) {
+      // The first branch stays pending. The later branch cannot acquire
+      // its ancestor lease, so ordinary joins must still see the failure.
+      assert(task_group_test_set_references(last, UINT32_MAX) == OBJC3_SERVICE_OK);
+      int payload = 23;
+      objc3_error_t *error = nullptr;
+      assert(objc3_error_create(&payload, &int_ops, &error) == OBJC3_SERVICE_OK);
+      auto failed = done;
+      failed.kind = OBJC3_COMPLETION_ERROR;
+      failed.error = error;
+      assert(objc3_task_complete(right, &failed) == OBJC3_SERVICE_OK);
+      objc3_error_release(error);
+      assert(task_group_test_set_references(last, 2) == OBJC3_SERVICE_OK);
+      drain(1);
+      assert(joins[0].resumes == 2 && joins[0].result == OBJC3_SERVICE_NOT_READY);
+      assert(joins[1].resumes == 1 && joins[2].resumes == 1);
+      assert(objc3_task_complete(left, &done) == OBJC3_SERVICE_OK);
+      drain(2);
+      assert(joins[1].result == OBJC3_SERVICE_NOT_READY);
+    } else {
+      assert(objc3_task_complete(left, &done) == OBJC3_SERVICE_OK);
+      drain(1);
+      // A new callback can begin after the first subtree was quiescent.
+      // Finishing the last child inside it must not wake either root join.
+      struct LateCallback {
+        objc3_task_t *right;
+        const objc3_completion *done;
+        objc3_executor_t *executor;
+      } callback{right, &done, executor};
+      auto finish = [](void *opaque, const objc3_completion *) {
+        auto &state = *static_cast<LateCallback *>(opaque);
+        assert(objc3_task_complete(state.right, state.done) == OBJC3_SERVICE_OK);
+        uint32_t work = 0;
+        assert(objc3_executor_pump(state.executor, 1, &work) == OBJC3_SERVICE_OK);
+        assert(work == 0);
+      };
+      assert(objc3_task_add_waiter(left, finish, &callback) == OBJC3_SERVICE_OK);
+      drain(2);
+      assert(joins[0].result == OBJC3_SERVICE_OK && joins[1].result == OBJC3_SERVICE_OK);
+    }
+    assert(joins[2].result == OBJC3_SERVICE_OK);
+    for (const auto &join : joins) assert(join.resumes == 2);
+    for (auto *parent : parents) objc3_task_release(parent);
+    objc3_task_release(left);
+    objc3_task_release(right);
+    for (auto *group : {leaf, last, first, root}) task_group_release(group);
+    assert(destroyed == 2);
+    objc3_executor_release(executor);
   }
+}
+
+void test_shared_join_membership_and_independent_retirement() {
+  using namespace objc3::services;
+  auto *executor = manual_executor();
+  auto *member_executor = manual_executor();
+  TaskGroup *group = nullptr;
+  TaskGroup *nested = nullptr;
+  assert(task_group_create(nullptr, &group) == OBJC3_SERVICE_OK);
+  assert(task_group_create(group, &nested) == OBJC3_SERVICE_OK);
+  GroupJoinProbe joins[] = {{group, false}, {group, true}, {group, false}, {group, false}};
+  std::array<objc3_task_t *, 4> parents{};
+  for (size_t i = 0; i < parents.size(); ++i)
+    parents[i] = start_join_probe(executor, joins[i]);
+  objc3_task_start_options options{};
+  options.struct_size = sizeof(options);
+  options.version = OBJC3_SERVICE_ABI_VERSION;
+  options.destroy = [](void *) {};
   struct Member {
     std::array<objc3_task_t *, 4> &parents;
     unsigned resumes{};
@@ -2603,6 +2692,7 @@ int main() {
   test_interrupted_group_waiters_release_registration();
   test_interrupted_dependency_waiters_release_registration();
   test_task_dependency_cycle_rejection();
+  test_nested_join_rechecks_earlier_callbacks_and_later_failures();
   test_shared_join_membership_and_independent_retirement();
   test_cross_group_dependency_cycles();
   test_structured_registration_during_cancellation();
