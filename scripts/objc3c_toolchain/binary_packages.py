@@ -703,6 +703,10 @@ def main(argv=None):
     mirror = commands.add_parser('mirror', help='collect or verify locked registry media without an SDK')
     mirror.add_argument('--lock-file', action='append', type=Path, required=True)
     mirror.add_argument('--mirror-dir', type=Path, required=True)
+    mirror.add_argument('--from-mirror', action='append', type=Path, default=[], metavar='DIR',
+                        help='copy selected media from local mirrors without HTTP, repeatable')
+    mirror.add_argument('--allow-downloads', action='store_true',
+                        help='download missing media when collecting with --from-mirror')
     mirror.add_argument('--plan', action='store_true', help='estimate missing media without writing the mirror')
     mirror.add_argument('--offline', action='store_true', help='verify the mirror without writes or network access')
     restore = commands.add_parser('restore', help='install providers from a registry lock or workspace')
@@ -749,7 +753,8 @@ def main(argv=None):
     try:
         if args.command == 'mirror':
             result = package_registry.mirror_locks(args.lock_file, args.mirror_dir, offline=args.offline,
-                                                   jobs=args.jobs, plan_only=args.plan)
+                                                   jobs=args.jobs, plan_only=args.plan, seeds=args.from_mirror,
+                                                   allow_downloads=args.allow_downloads)
         elif args.command == 'check-lock':
             result = package_registry.check_workspace_lock(args.workspace, args.index_file)
         elif args.command == 'lock':

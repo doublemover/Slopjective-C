@@ -2025,3 +2025,106 @@ def test_dependency_check_links_local_lock_to_installed_identity(mixed_workspace
     index = next(i for i, row in enumerate(manifest['packages']) if row['module']['canonical_name'] == 'fixture.Top')
     assert provider['location']['pointer'] == f'/packages/{index}/module/package_identity'
     assert provider['location']['uri'] == (directory / 'package.json').as_uri()
+
+
+def test_compact_mirror_cli_copies_only_selected_media_from_split_inputs(shared_workspace, tmp_path):
+    _, _, calls, shared, _ = shared_workspace
+    indexes, archives, output = (tmp_path / name for name in ('index shard', 'archive shard', 'output'))
+    receipt = registry.mirror_locks([shared], indexes)
+    calls.clear()
+    archives.mkdir()
+    (indexes / 'archives').rename(archives / 'archives')
+    (archives / 'archives' / ('1' * 64 + '.zip')).write_bytes(b'unrelated archive')
+    (indexes / ('index-' + '2' * 64 + '.json')).write_bytes(b'unrelated snapshot')
+    command = ['mirror', '--mirror-dir', output, '--lock-file', shared, '--lock-file', tmp_path / 'Local.json',
+               '--from-mirror', archives, '--from-mirror', indexes, '--from-mirror', archives, '--jobs', '2']
+    result, _ = package_cli(tmp_path, 'default', [*command, '--plan'])
+    assert result.returncode == 0, result.stderr
+    plan = json.loads(result.stdout)
+    assert not output.exists() and not plan['pending_contracts']
+    assert plan['copy_bytes'] == receipt['archive_bytes'] > 0
+    assert plan['copy_index_bytes'] == plan['missing_index_bytes'] == plan['index_bytes'] > 0
+    assert plan['download_bytes'] == plan['download_index_bytes'] == 0
+    assert [item['action'] for item in plan['media']] == ['copy']
+    result, _ = package_cli(tmp_path, 'default', command)
+    assert result.returncode == 0, result.stderr
+    copied = json.loads(result.stdout)
+    assert copied['copied_indexes'] == receipt['indexes']
+    assert copied['copied_archives'] == receipt['archives']
+    files = [path for path in output.rglob('*') if path.is_file()]
+    assert len(files) == 2 and sum(path.stat().st_size for path in files) == plan['copy_bytes'] + plan['index_bytes']
+    for path in files:
+        original = (indexes if path.suffix == '.json' else archives) / path.relative_to(output)
+        assert path.read_bytes() == original.read_bytes() and not path.samefile(original)
+        original.write_bytes(b'changed after collection')
+    warm = registry.mirror_locks([shared], output, seeds=[indexes, archives], plan_only=True)
+    assert not calls and warm['copy_bytes'] == warm['copy_index_bytes'] == 0
+    assert warm['media'][0]['action'] == 'cached'
+    assert registry.mirror_locks([shared], output, offline=True) == {**receipt, 'download_bytes': 0}
+
+
+def test_seeded_mirror_downloads_only_explicit_misses(hosted_workspace, tmp_path):
+    _, _, calls = hosted_workspace
+    locks = [tmp_path / 'Local.json']
+    seed, output = tmp_path / 'seed', tmp_path / 'output'
+    seed.mkdir()
+    with pytest.raises(ValueError, match='offline registry replay'):
+        registry.mirror_locks(locks, output, seeds=[seed])
+    assert not calls and not output.exists()
+    receipt = registry.mirror_locks(locks, seed)
+    calls.clear()
+    archive = next((seed / 'archives').glob('*.zip'))
+    archive.unlink()
+    plan = registry.mirror_locks(locks, output, seeds=[seed], plan_only=True)
+    assert plan['media'][0]['action'] == 'missing' and plan['pending_contracts'] == plan['locks']
+    assert not plan['download_bytes'] and not output.exists()
+    with pytest.raises(ValueError, match='missing registry archive'):
+        registry.mirror_locks(locks, output, seeds=[seed])
+    assert not calls and not output.exists()
+    online = registry.mirror_locks(locks, output, seeds=[seed], allow_downloads=True, plan_only=True)
+    assert online['media'][0]['action'] == 'download' and not calls
+    filled = registry.mirror_locks(locks, output, seeds=[seed], allow_downloads=True)
+    assert filled['download_bytes'] == online['download_bytes'] == receipt['archive_bytes']
+    assert len(calls) == 1 and calls[0].endswith(archive.name)
+    assert not archive.exists()
+    calls.clear()
+    next(output.glob('index-*.json')).unlink()
+    next(seed.glob('index-*.json')).unlink()
+    filled = registry.mirror_locks(locks, output, seeds=[seed], allow_downloads=True)
+    assert len(calls) == 1 and calls[0].endswith('index.json')
+    assert filled['download_index_bytes'] == plan['index_bytes'] and filled['download_bytes'] == 0
+
+
+@pytest.mark.parametrize('damage', ['index', 'archive', 'link', 'oversize'])
+def test_mirror_rejects_damaged_first_seed_without_fallback(hosted_workspace, tmp_path, damage):
+    _, _, calls = hosted_workspace
+    locks = [tmp_path / 'Local.json']
+    seed, backup, output = tmp_path / 'seed', tmp_path / 'backup', tmp_path / 'output'
+    registry.mirror_locks(locks, seed)
+    calls.clear()
+    shutil.copytree(seed, backup)
+    archive = next((seed / 'archives').glob('*.zip'))
+    if damage == 'index':
+        next(seed.glob('index-*.json')).write_bytes(b'{}')
+    elif damage == 'link':
+        archive.unlink()
+        archive.symlink_to(backup / 'archives' / archive.name)
+    elif damage == 'oversize':
+        archive.write_bytes(archive.read_bytes() + b'x')
+    else:
+        archive.write_bytes(b'x' * archive.stat().st_size)
+    for plan in (True, False):
+        with pytest.raises(ValueError, match='registry index|archive'):
+            registry.mirror_locks(locks, output, seeds=[seed, backup], allow_downloads=True, plan_only=plan)
+        assert not calls and not list(output.rglob('*.zip')) and not list(output.glob('index-*.json'))
+
+
+def test_mirror_rejects_ambiguous_inputs(hosted_workspace, tmp_path):
+    locks = [tmp_path / 'Local.json']
+    seed = tmp_path / 'hosted'
+    with pytest.raises(ValueError, match='disjoint'):
+        registry.mirror_locks(locks, seed / 'output', seeds=[seed])
+    with pytest.raises(ValueError, match='requires --from-mirror'):
+        registry.mirror_locks(locks, tmp_path / 'out', allow_downloads=True)
+    with pytest.raises(ValueError, match='verifies only'):
+        registry.mirror_locks(locks, tmp_path / 'out', seeds=[seed], offline=True)

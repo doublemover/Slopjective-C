@@ -391,3 +391,39 @@ Reusing a mirror directory verifies existing media and fetches only missing
 files. Interrupted collections can leave verified archives for retry.
 Snapshots are published after the selected archives and consumer contracts
 verify. Use a fresh directory to distribute only the current selection.
+
+### Assemble a smaller mirror from existing media
+
+Use `--from-mirror` to collect just the files required by the selected locks
+in a fresh destination. Repeat it to combine separate CI artifacts. One
+input can supply an index and another can supply the matching archive.
+No SDK or network access is required.
+
+```sh
+objc3c-package mirror --lock-file dependencies.lock.json --mirror-dir ./selected \
+  --from-mirror ./previous --from-mirror ./worker --plan
+objc3c-package mirror --lock-file dependencies.lock.json --mirror-dir ./selected \
+  --from-mirror ./previous --from-mirror ./worker --jobs 4
+objc3c-package mirror --lock-file dependencies.lock.json --mirror-dir ./selected --offline
+```
+
+The destination takes priority, followed by the input directories in command
+order. The first matching file must verify. A damaged file stops collection
+even when another copy is available. The builder copies independent bytes,
+checks each staged archive against its lock and publishes the required
+snapshots after validating the consumers. You can move or delete the input
+mirrors afterwards. Keep the destination separate from every input. Existing
+unrelated destination files are left alone.
+
+With `--from-mirror`, a plan labels archives `cached`, `copy` or `missing`.
+All pinned indexes must be available to resolve the locks. Collection fails
+if any required media is missing. Add `--allow-downloads` to both the plan
+and collection commands to fill gaps from the locked registry. The plan
+then fetches missing indexes and labels missing archives `download` without
+fetching them. The separate `--offline` command above verifies the completed
+destination on its own.
+
+For a collection with local inputs, `copy_bytes` and `download_bytes` count
+archive traffic. `copy_index_bytes` and `download_index_bytes` count snapshot
+traffic. Shared files count once. The plan's `missing_index_bytes` includes
+both local and remote snapshots absent from the destination.

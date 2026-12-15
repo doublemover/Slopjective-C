@@ -380,7 +380,12 @@ def inspect_archive(archive, expected, entry):
 
 def download_archive(index_url, archive, expected, entry):
     url = urljoin(index_url, 'archives/' + entry['archive_sha256'] + '.zip')
-    with archive.open('xb') as target, registry_response(url, 'archive') as response:
+    with registry_response(url, 'archive') as response:
+        return receive_archive(response, archive, expected, entry)
+
+
+def receive_archive(response, archive, expected, entry):
+    with archive.open('xb') as target:
         received = 0
         while chunk := response.read(1024 * 1024):
             received += len(chunk)
@@ -805,11 +810,20 @@ def build(sdk: Path, lock_file: Path, store: Path, application: Path, output: Pa
                                 registry_lock=packages.RegistryBuild(lock_file, resolution, report_path))
 
 
-def mirror_locks(lock_files, directory, *, offline=False, jobs=1, plan_only=False):
+def mirror_locks(lock_files, directory, *, offline=False, jobs=1, plan_only=False, seeds=(), allow_downloads=False):
     """Collect only pinned media, independently of the host architecture and SDK."""
     if not lock_files or type(jobs) is not int or jobs < 1:
         raise ValueError('mirror requires registry locks and a positive integer worker count')
     directory = directory.resolve()
+    if offline and seeds:
+        raise ValueError('--offline verifies only the destination, omit it to copy from local mirrors')
+    if allow_downloads and not seeds:
+        raise ValueError('--allow-downloads requires --from-mirror')
+    seeds = tuple(dict.fromkeys(path.resolve(strict=True) for path in seeds))
+    packages.disjoint(directory, *seeds)
+    if any(not path.is_dir() for path in seeds):
+        raise ValueError('expected a directory for each input mirror')
+    local_only = bool(seeds) and not allow_downloads
     inputs, locks, sources, transfers = {}, {}, {}, {}
     consumers = []
     for path in lock_files:
@@ -829,9 +843,14 @@ def mirror_locks(lock_files, directory, *, offline=False, jobs=1, plan_only=Fals
         sources.setdefault(value['index_sha256'], value['index_url'])
 
     def resolve(pin):
-        cached = existing_index(directory / f'index-{pin}.json')
-        data, index = pinned_index(sources[pin], pin, cached=cached, offline=offline)
-        return data, index, cached is not None
+        name = f'index-{pin}.json'
+        for root in (directory, *seeds):
+            cached = existing_index(root / name)
+            if cached is not None:
+                data, index = pinned_index(sources[pin], pin, cached=cached)
+                return data, index, 'cached' if root == directory else 'copy'
+        data, index = pinned_index(sources[pin], pin, offline=offline or local_only)
+        return data, index, 'download'
 
     snapshots = dict(zip(sources, parallel_map(resolve, sources, jobs), strict=True))
     owners = {}
@@ -857,18 +876,36 @@ def mirror_locks(lock_files, directory, *, offline=False, jobs=1, plan_only=Fals
         url, expected, entry = transfers[sha]
         archive = mirror_archive(directory, entry)
         if archive.exists() or archive.is_symlink() or (offline and not plan_only):
-            return inspect_archive(archive, expected, entry), 0
-        if plan_only:
-            return None, entry['archive_bytes']
+            return inspect_archive(archive, expected, entry), 'cached'
+        for root in seeds:
+            source = mirror_archive(root, entry)
+            if source.exists() or source.is_symlink():
+                if source.is_symlink() or not source.is_file():
+                    raise ValueError('missing or invalid registry archive: ' + str(source))
+                if plan_only:
+                    return inspect_archive(source, expected, entry), 'copy'
+                break
+        else:
+            source = None
+            if plan_only:
+                return None, 'missing' if local_only else 'download'
+            if local_only:
+                raise ValueError('missing registry archive in local mirrors: ' + sha)
         archive.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=archive.parent) as temporary:
             staged = Path(temporary) / 'package.zip'
-            inspection = download_archive(url, staged, expected, entry)
+            if source is None:
+                inspection = download_archive(url, staged, expected, entry)
+            else:
+                # Publish independent bytes. A later edit to the source mirror
+                # must never change a verified destination archive.
+                with source.open('rb') as stream:
+                    inspection = receive_archive(stream, staged, expected, entry)
             try:
                 os.link(staged, archive)
             except FileExistsError:
                 inspection = inspect_archive(archive, expected, entry)
-        return inspection, entry['archive_bytes']
+        return inspection, 'copy' if source is not None else 'download'
 
     names = sorted(transfers)
     collected = dict(zip(names, parallel_map(collect, names, jobs), strict=True))
@@ -887,17 +924,25 @@ def mirror_locks(lock_files, directory, *, offline=False, jobs=1, plan_only=Fals
         raise ValueError('registry lock changed during mirroring')
     inventory = {'locks': sorted(locks), 'indexes': sorted(snapshots), 'archives': names,
                  'archive_bytes': sum(entry['archive_bytes'] for _, _, entry in transfers.values()),
-                 'download_bytes': sum(size for _, size in collected.values())}
+                 'download_bytes': sum(transfers[sha][2]['archive_bytes'] for sha in names
+                                       if collected[sha][1] == 'download')}
+    if seeds:
+        inventory.update(
+            copied_indexes=sorted(pin for pin, (_, _, action) in snapshots.items() if action == 'copy'),
+            copied_archives=[sha for sha in names if collected[sha][1] == 'copy'],
+            copy_bytes=sum(transfers[sha][2]['archive_bytes'] for sha in names if collected[sha][1] == 'copy'),
+            copy_index_bytes=sum(len(data) for data, _, action in snapshots.values() if action == 'copy'),
+            download_index_bytes=sum(len(data) for data, _, action in snapshots.values() if action == 'download'))
     if plan_only:
         media = []
         for sha in names:
             _, expected, entry = transfers[sha]
-            media.append({'action': 'download' if collected[sha][0] is None else 'cached',
+            media.append({'action': collected[sha][1],
                           'content_sha256': expected, 'locks': sorted(owners[sha]), **entry})
         return {'schema': 'objc3c.registry-mirror-plan.v1', 'status': 'PLANNED', **inventory,
-                'missing_indexes': sorted(pin for pin, (_, _, cached) in snapshots.items() if not cached),
+                'missing_indexes': sorted(pin for pin, (_, _, action) in snapshots.items() if action != 'cached'),
                 'index_bytes': sum(len(data) for data, _, _ in snapshots.values()),
-                'missing_index_bytes': sum(len(data) for data, _, cached in snapshots.values() if not cached),
+                'missing_index_bytes': sum(len(data) for data, _, action in snapshots.values() if action != 'cached'),
                 'pending_contracts': sorted(pending), 'media': media}
     if not offline:
         for data, _, _ in snapshots.values():

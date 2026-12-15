@@ -353,12 +353,31 @@ def qualify_locked_build(sdk: Path, root: Path, application: Path, providers: li
     verified = registry_command(sdk, root, *collect, str(moved), '--offline')
     if verified != {**media, 'download_bytes': 0}:
         raise ValueError('relocated registry mirror failed offline verification')
+    # Reassemble split worker artifacts without a registry, then remove both
+    # inputs before testing a fresh restore from the selected media alone.
+    shard = root / 'archive shard'
+    (shard / 'archives').mkdir(parents=True)
+    archive = moved / 'archives' / (media['archives'][0] + '.zip')
+    archive.rename(shard / 'archives' / archive.name)
+    compact = root / 'compact mirror'
+    assemble = [*collect, str(compact), '--from-mirror', str(shard), '--from-mirror', str(moved)]
+    selection = registry_command(sdk, root, *assemble, '--plan')
+    if (compact.exists() or selection['pending_contracts'] or selection['copy_bytes'] != media['archive_bytes']
+            or selection['copy_index_bytes'] != inventory['index_bytes'] or selection['download_bytes']
+            or selection['download_index_bytes'] or any(row['action'] != 'copy' for row in selection['media'])):
+        raise ValueError('offline mirror assembly plan lost selected media or wrote to disk')
+    assembled = registry_command(sdk, root, *assemble)
+    if (assembled['copied_archives'] != media['archives'] or assembled['copied_indexes'] != media['indexes']
+            or assembled['copy_bytes'] + assembled['copy_index_bytes'] != size):
+        raise ValueError('offline mirror assembly differed from the planned transfer')
+    shutil.rmtree(moved)
+    shutil.rmtree(shard)
     mirror_store = root / 'empty store'
     hydrated = registry_command(sdk, root, 'restore', '--lock-file', str(lock_file), '--store', str(mirror_store),
-                                '--mirror-dir', str(moved), '--jobs', '2')
+                                '--mirror-dir', str(compact), '--jobs', '2')
     if hydrated['providers'] != restored['providers'] or any(row['cache_hit'] for row in hydrated['packages']):
         raise ValueError('offline mirror did not populate a fresh store')
-    shutil.rmtree(moved)
+    shutil.rmtree(compact)
     shutil.rmtree(store)
     relocated = root / 'moved providers'
     mirror_store.rename(relocated)
