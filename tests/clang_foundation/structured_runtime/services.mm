@@ -4,11 +4,15 @@
 #include "objc3_keypath.h"
 #include "objc3_text.h"
 
+#include <atomic>
+#include <barrier>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <thread>
 
+extern "C" id (*objc_msg_lookup(id, SEL))(id, SEL, ...);
 extern "C" Class objc_getClass(const char *);
 extern "C" id class_createInstance(Class, size_t);
 extern "C" id object_dispose(id);
@@ -40,7 +44,73 @@ __attribute__((objc_root_class))
 - (void)dealloc { ++destroyed_objects; object_dispose(self); }
 @end
 
+// Each service route runs in a fresh process. Do not send a message to
+// these classes before the workers race their first lookup.
+static std::atomic<unsigned> initialization_order{0};
+
+__attribute__((objc_root_class))
+@interface PublicationParent
++ (int)publicationValue;
+@end
+@implementation PublicationParent
++ (void)initialize {
+  assert(self == objc_getClass("PublicationParent"));
+  assert(initialization_order.fetch_add(1, std::memory_order_relaxed) == 0);
+}
++ (int)publicationValue { return 40; }
+@end
+
+@interface PublicationChild : PublicationParent
+@end
+@implementation PublicationChild
++ (void)initialize {
+  assert(self == objc_getClass("PublicationChild"));
+  assert(initialization_order.fetch_add(1, std::memory_order_relaxed) == 1);
+}
++ (int)publicationValue {
+  assert(initialization_order.load(std::memory_order_relaxed) == 2);
+  return [super publicationValue] + 2;
+}
+@end
+
+__attribute__((objc_root_class))
+@interface PublicationPlain
++ (int)publicationValue;
+@end
+@implementation PublicationPlain
++ (int)publicationValue { return 7; }
+@end
+
 namespace {
+void concurrent_initialization() {
+  constexpr unsigned workers = 8;
+  std::barrier start(workers);
+  std::thread threads[workers];
+  const SEL selector = @selector(publicationValue);
+  const Class child = objc_getClass("PublicationChild");
+  const Class plain = objc_getClass("PublicationPlain");
+  assert(child && plain && initialization_order.load() == 0);
+  for (unsigned index = 0; index < workers; ++index) {
+    threads[index] = std::thread([&, index] {
+      for (Class receiver : {child, plain}) {
+        start.arrive_and_wait();
+        for (unsigned pass = 0; pass < 64; ++pass) {
+          int value;
+          if ((index + pass) % 2) {
+            auto send = reinterpret_cast<int (*)(id, SEL)>(objc_msg_lookup(receiver, selector));
+            value = send(receiver, selector);
+          } else {
+            value = [receiver publicationValue];
+          }
+          assert(value == (receiver == child ? 42 : 7));
+        }
+      }
+    });
+  }
+  for (auto &thread : threads) thread.join();
+  assert(initialization_order.load() == 2);
+}
+
 void text() {
   const char sample[] = {'a', static_cast<char>(0xc3), static_cast<char>(0xa9)};
   objc3_text_v2_t value = nullptr, slice = nullptr;
@@ -175,7 +245,8 @@ void native_ownership() {
 constexpr struct {
   const char *name;
   void (*run)();
-} routes[] = {{"text", text}, {"collections", collections}, {"keypath-kvc", keypath}, {"native-ownership", native_ownership}};
+} routes[] = {{"text", text}, {"collections", collections}, {"keypath-kvc", keypath}, {"native-ownership", native_ownership},
+              {"concurrent-initialization", concurrent_initialization}};
 } // namespace
 
 int main(int argc, const char *argv[]) {

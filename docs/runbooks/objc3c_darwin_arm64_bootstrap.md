@@ -146,8 +146,8 @@ Both the installed consumer and the plugin resolve the same owned runtime.
 The receipt binds the native result and exact `nm` imports from the consumer,
 child dylib and parent dylib. The Linux C control exercises category-before-class
 registration, selector precedence, conformance, duplicate rejection and ARC
-ownership of canonical protocol references. Native Apple Silicon qualification
-of the expanded witness is pending.
+ownership of canonical protocol references. The expanded installed witness passed
+[on both Apple Silicon Xcode rows](https://github.com/doublemover/Slopjective-C/actions/runs/49448606861).
 
 The one- and two-argument fixtures use separate parent and child dylibs. Class
 and instance overrides pass signed arguments through `super`. The two-argument
@@ -313,8 +313,9 @@ the exact key on the native runner before restore. It verifies the key and the
 compiler and license bytes before using the cache. The retained producer seal
 ties those bytes to the SDK archive and app receipt for the selected row.
 Cache reuse rebuilds the runtime, qualifies a fresh relocated SDK, and runs
-the pinned xsComic consumer in its own job. The next native run will exercise
-the new producer receipt and cache key.
+the pinned xsComic consumer in its own job. Both Xcode rows passed the
+[cold producer run](https://github.com/doublemover/Slopjective-C/actions/runs/48879794522)
+and [subsequent reuse](https://github.com/doublemover/Slopjective-C/actions/runs/49448606861).
 
 ### Instance lifetime and the next ABI boundary
 

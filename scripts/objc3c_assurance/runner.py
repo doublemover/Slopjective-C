@@ -21,7 +21,7 @@ from scripts.objc3c_toolchain.qualify_installed import qualify_installed
 from .evidence import SCHEMA, validate_evidence_sizes, artifact, digest, junit, lit, package_execution
 from .plan import foundation_receipts, from_checkout, selected_suites
 from .execution import checked_command, execute_ctest, execute_suites
-from .upstream import UPSTREAM, execute_upstream
+from .upstream import execute_upstream
 
 
 
@@ -277,6 +277,8 @@ def run(repo: Path, plan: dict, output: Path, *, shard: str | None = None,
             result = json.loads((directory / 'structured/qualification.json').read_text())
             if result['status'] != 'PASS' or len(result['executions']) != 4:
                 raise ValueError('actual ASan/UBSan and TSan O0/O2 executions are incomplete')
+            from scripts.objc3c_toolchain.qualify_structured_sanitizers import verify_service_executions
+            verify_service_executions(result)
             return result['executions']
         if name == 'upstream':
             return execute_upstream(repo, directory, command)
