@@ -46,6 +46,8 @@ objc3_service_status task_group_await_next(
     objc3_service_status *out_status, objc3_task_t **out_task);
 
 #if defined(OBJC3_RUNTIME_SERVICE_TESTING)
+// Only the calling thread's next successful membership insertion pauses.
+void task_group_test_before_observers(void (*hook)(void *), void *context);
 using TaskGroupFailurePropagationHook = void (*)(void *context);
 void task_group_test_set_failure_propagation_hook(
     TaskGroupFailurePropagationHook hook, void *context);

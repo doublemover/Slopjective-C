@@ -1082,15 +1082,15 @@ void test_nested_group_failure_after_parent_release_is_safe() {
   objc3_executor_release(executor);
 }
 
-struct FailurePropagationGate {
+struct GroupTestGate {
   std::mutex mutex;
   std::condition_variable condition;
   bool entered{false};
   bool proceed{false};
 };
 
-void pause_first_failure_propagation(void *opaque) {
-  auto *gate = static_cast<FailurePropagationGate *>(opaque);
+void pause_group_operation(void *opaque) {
+  auto *gate = static_cast<GroupTestGate *>(opaque);
   std::unique_lock<std::mutex> lock(gate->mutex);
   gate->entered = true;
   gate->condition.notify_all();
@@ -1266,9 +1266,9 @@ void test_concurrent_group_failures_publish_after_ancestor_cancellation() {
   assert(task_group_add_task(root, root_sibling) == OBJC3_SERVICE_OK);
   assert(task_group_close(root) == OBJC3_SERVICE_OK);
 
-  FailurePropagationGate gate;
+  GroupTestGate gate;
   task_group_test_set_failure_propagation_hook(
-      pause_first_failure_propagation, &gate);
+      pause_group_operation, &gate);
   auto complete_error = [](objc3_task_t *task, int code) {
     objc3_error_t *error = nullptr;
     assert(objc3_error_create(&code, &int_ops, &error) == OBJC3_SERVICE_OK);
@@ -1804,16 +1804,24 @@ void test_shared_join_membership_and_independent_retirement() {
   assert(objc3_task_start(&options, &child) == OBJC3_SERVICE_OK);
   // Hold observer installation open after the nested membership becomes
   // visible. Only the first join sees this provisional registration.
-  std::unique_lock<std::mutex> pause(child->mutex);
+  GroupTestGate registration;
   std::thread add([&] {
+    task_group_test_before_observers(pause_group_operation, &registration);
     assert(task_group_add_task(nested, child) == OBJC3_SERVICE_OK);
   });
-  while (!task_group_contains_target(nested, child->await_target))
-    std::this_thread::yield();
+  {
+    std::unique_lock<std::mutex> lock(registration.mutex);
+    registration.condition.wait(lock, [&] { return registration.entered; });
+  }
+  assert(task_group_contains_target(nested, child->await_target));
   assert(task_group_close(group) == OBJC3_SERVICE_OK);
   uint32_t work = 0;
   assert(objc3_executor_pump(executor, 1, &work) == OBJC3_SERVICE_OK && work == 1);
-  pause.unlock();
+  {
+    std::lock_guard<std::mutex> lock(registration.mutex);
+    registration.proceed = true;
+  }
+  registration.condition.notify_all();
   add.join();
   auto drain = [](objc3_executor_t *queue, uint32_t expected) {
     uint32_t work = 0;

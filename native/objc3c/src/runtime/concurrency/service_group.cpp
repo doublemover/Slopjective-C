@@ -184,6 +184,8 @@ namespace {
 
 struct ObserverContext { TaskGroup *group; objc3_task_t *task; };
 #if defined(OBJC3_RUNTIME_SERVICE_TESTING)
+thread_local void (*before_observers)(void *) = nullptr;
+thread_local void *before_observers_context = nullptr;
 std::atomic<TaskGroupFailurePropagationHook> failure_propagation_test_hook{nullptr};
 std::atomic<void *> failure_propagation_test_context{nullptr};
 #endif
@@ -698,6 +700,11 @@ TaskGroup *task_group_retain(TaskGroup *group) {
 }
 
 #if defined(OBJC3_RUNTIME_SERVICE_TESTING)
+void task_group_test_before_observers(void (*hook)(void *), void *context) {
+  before_observers = hook;
+  before_observers_context = context;
+}
+
 void task_group_test_set_failure_propagation_hook(
     TaskGroupFailurePropagationHook hook, void *context) {
   failure_propagation_test_context.store(context, std::memory_order_release);
@@ -854,6 +861,12 @@ objc3_service_status task_group_add_task(TaskGroup *group, objc3_task_t *task,
     delete observer;
     return insertion;
   }
+#if defined(OBJC3_RUNTIME_SERVICE_TESTING)
+  // Membership is visible, but the observer is still provisional. Run
+  // outside both locks so a concurrent join can inspect the closed tree.
+  if (auto hook = std::exchange(before_observers, nullptr))
+    hook(std::exchange(before_observers_context, nullptr));
+#endif
   if (cancelled) objc3_task_request_cancel(task);
   const objc3_service_status status =
       objc3_task_add_group_observers(task, task_completed, observer,
