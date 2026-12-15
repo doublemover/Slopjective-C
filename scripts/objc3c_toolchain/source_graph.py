@@ -1789,6 +1789,10 @@ def add_build_arguments(parser):
                         help='export the recorded compiler diagnostics and checked fixes as SARIF 2.1.0')
     action.add_argument('--editor-diagnostics', type=Path, metavar='BUILD_DIR',
                         help='export UTF-16 LSP diagnostics and quick fixes for workspace files')
+    action.add_argument('--fix-patch', type=Path, metavar='BUILD_DIR',
+                        help='write checked compiler fixes to stdout as a Git patch')
+    parser.add_argument('--fix-only', nargs=2, action='append', metavar=('UNIT', 'INDEX'),
+                        help='include one diagnostic in --fix-patch, repeatable')
     action.add_argument('--preview-fixes', type=Path, metavar='BUILD_DIR',
                         help='show source-checked compiler edits without modifying files')
     action.add_argument('--test-plan', action='store_true', help='list tests and uncovered applications offline')
@@ -1826,7 +1830,9 @@ def run_workspace(args):
         raise ValueError('--weights-from requires --test-plan')
     affected = args.changed or args.changed_module or args.changed_since is not None or args.working_tree
     plan = None
-    recorded = args.preview_fixes or args.sarif or args.editor_diagnostics
+    if args.fix_only and not args.fix_patch:
+        raise ValueError('--fix-only requires --fix-patch')
+    recorded = args.fix_patch or args.preview_fixes or args.sarif or args.editor_diagnostics
     if args.from_plan and (affected or args.failed_from or args.case or recorded or args.test_plan):
         raise ValueError('--from-plan replaces test selectors and requires a matrix, worker or report check')
     if args.check_dependencies:
@@ -1843,6 +1849,8 @@ def run_workspace(args):
         else:
             import workspace_diagnostics
         report, _ = _read_manifest(recorded / 'build-diagnostics.json')
+        if args.fix_patch:
+            return workspace_diagnostics.fix_patch(args.workspace, report, args.fix_only)
         if args.preview_fixes:
             return workspace_diagnostics.preview(args.workspace, report)
         return workspace_diagnostics.export(args.workspace, report, sarif=bool(args.sarif))
@@ -1928,6 +1936,9 @@ def main():
         result = run_workspace(args)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'package build failed: {error}\n')
+    if args.fix_patch:
+        sys.stdout.buffer.write(result)
+        return
     print(json.dumps(result))
     if args.check_dependencies and result['status'] != 'PASS':
         raise SystemExit(1)

@@ -253,3 +253,79 @@ def test_standalone_exports_warm_warning_and_header_repair_without_sdk(files, tm
     assert warning['severity'] == 2 and 'relatedInformation' not in warning
     assert 'source changed' in warning['data']['fixUnavailable'] and not editor['codeActions']
     assert not (tmp_path / '__pycache__').exists()
+
+
+def test_patch_roundtrip_shared_edits_and_physical_paths(files):
+    from scripts.objc3c_toolchain.workspace_diagnostics import fix_patch
+    workspace, source = files
+    header = source.with_name('shared "file"\twith spaces.h')
+    header.write_bytes(b'one\rtwo\r\nthree')
+    shared = edit(header, 4, 7, '2')
+    record = report(workspace, [shared, edit(source, 8, 8, 'b'), edit(source, 8, 8, 'a', True)],
+                    [shared, edit(source, 9, 11, 'π')])
+    original = source.read_bytes()
+    patch = fix_patch(workspace, record)
+    assert patch.count(b'diff --git ') == 2
+    assert patch.count(b'\\ No newline at end of file') == 2
+    assert source.read_bytes() == original
+    assert header.read_bytes() == b'one\rtwo\r\nthree'
+    subprocess.run(['git', 'apply', '--check'], cwd=workspace.parent, input=patch, check=True)
+    subprocess.run(['git', 'apply'], cwd=workspace.parent, input=patch, check=True)
+    assert source.read_bytes() == 'π\r\n🍐abaπ'.encode()
+    assert header.read_bytes() == b'one\r2\r\nthree'
+    subprocess.run(['git', 'apply', '--reverse'], cwd=workspace.parent, input=patch, check=True)
+    assert source.read_bytes() == original
+
+
+def test_fix_patch_offline_selection_and_no_partial_stdout(files, tmp_path):
+    workspace, source = files
+    record = report(workspace, [edit(source, 8, 9, 'α')], [edit(source, 8, 9, 'β')],
+                    [edit(source, 10, 10, ';')])
+    path = tmp_path / 'build-diagnostics.json'
+    path.write_text(json.dumps(record))
+    script = Path(__file__).resolve().parents[2] / 'scripts/objc3c_toolchain/source_graph.py'
+
+    def run(*args):
+        return subprocess.run([sys.executable, script, '--workspace', workspace, '--fix-patch', tmp_path,
+                               *args], cwd=tmp_path, capture_output=True)
+
+    failed = run()
+    assert failed.returncode and not failed.stdout and b'conflicting' in failed.stderr
+    missing = run('--fix-only', 'Module', '0', '--fix-only', 'Module', '4')
+    assert missing.returncode and not missing.stdout and b'unavailable' in missing.stderr
+    record['units']['Module']['native']['diagnostics'][0]['edits'][0]['source_sha256'] = '0' * 64
+    path.write_text(json.dumps(record))
+    for args in [(), ('--fix-only', 'Module', '0')]:
+        stale = run(*args)
+        assert stale.returncode and not stale.stdout and b'unavailable' in stale.stderr
+    chosen = run('--fix-only', 'Module', '1', '--fix-only', 'Module', '2')
+    assert chosen.returncode == 0, chosen.stderr
+    subprocess.run(['git', 'apply'], cwd=workspace.parent, input=chosen.stdout, check=True)
+    assert source.read_bytes() == 'π\r\n🍐βB;\n'.encode()
+
+
+@pytest.mark.parametrize('text,reason', [('a', 'unchanged'), ('\x00', 'NUL')])
+def test_patch_rejects_empty_or_binary_change(files, text, reason):
+    from scripts.objc3c_toolchain.workspace_diagnostics import fix_patch
+    workspace, source = files
+    with pytest.raises(ValueError, match=reason):
+        fix_patch(workspace, report(workspace, [edit(source, 8, 9, text)]))
+
+
+def test_repository_cli_patch_applies_to_nested_workspace(files, tmp_path):
+    workspace, source = files
+    empty = source.with_name('empty.h')
+    empty.touch()
+    source.write_bytes(b'line\n' * 30)
+    record = report(workspace, [edit(empty, 0, 0, 'π'), edit(source, 0, 1, 'L'), edit(source, 145, 149, 'last')])
+    (tmp_path / 'build-diagnostics.json').write_text(json.dumps(record))
+    subprocess.run(['git', 'init', '-q'], cwd=tmp_path, check=True)
+    command = [sys.executable, '-m', 'scripts.objc3c_toolchain', 'build-packages', '--workspace', workspace]
+    repo = Path(__file__).resolve().parents[2]
+    patch = subprocess.check_output([*command, '--fix-patch', tmp_path], cwd=repo)
+    subprocess.run(['git', 'apply', '--directory=' + workspace.parent.name], cwd=tmp_path, input=patch, check=True)
+    assert source.read_bytes() == b'Line\n' + b'line\n' * 28 + b'last\n'
+    assert empty.read_bytes() == 'π'.encode()
+    invalid = subprocess.run([*command, '--preview-fixes', tmp_path, '--fix-only', 'Module', '0'],
+                             cwd=repo, capture_output=True)
+    assert invalid.returncode and not invalid.stdout and b'--fix-only requires --fix-patch' in invalid.stderr

@@ -227,14 +227,16 @@ def qualify_case(sdk: Path, output: Path, language: str, standard: str, ownershi
             data = json.loads(manifest.read_text())
             original_source = manifest.parent / data['source']
             source = original_source.with_suffix(suffix)
-            if source != original_source: original_source.rename(source)
+            if source != original_source:
+                original_source.rename(source)
             data.update(ownership=ownership, provider_ownership=ownership, language=language, standard=standard, source=source.name)
             manifest.write_text(json.dumps(data))
         workspace = sources / 'workspace.json'
         data = json.loads(workspace.read_text())
         original_source = sources / data['application']['root'] / data['application']['source']
         source = original_source.with_suffix(suffix)
-        if source != original_source: original_source.rename(source)
+        if source != original_source:
+            original_source.rename(source)
         data['application'].update(ownership=ownership, language=language, standard=standard, source=source.name)
         workspace.write_text(json.dumps(data))
         build = sources / 'build' / case_prefix
@@ -606,6 +608,15 @@ def qualify_parallel(sdk: Path, output: Path) -> dict:
             raise ValueError('SARIF repair does not match the provider and UTF-16 insertion point')
         write_json(output / 'parallel-failure.sarif', sarif)
         write_json(output / 'parallel-repair.json', actions)
+        patch_command = [*preview[:-2], '--fix-patch', str(build)]
+        patch = subprocess.check_output(patch_command, cwd=root)
+        if (not patch.startswith(b'diff --git a/right/module.m b/right/module.m\n')
+                or not patch.endswith(f'-{broken}\n+{broken};\n'.encode())
+                or patch != subprocess.check_output([*patch_command, '--fix-only', 'fixture.Right',
+                                                      str(actions[0]['index'])], cwd=root)
+                or right.read_bytes() != valid_source + b'\n' + broken.encode() + b'\n'):
+            raise ValueError('compiler patch did not preserve the physical provider repair')
+        (output / 'parallel-repair.patch').write_bytes(patch)
         if report_path.exists() or installation_path.exists() or any(path.stat().st_mtime_ns for path in blocked_paths):
             raise ValueError('a failed ready provider allowed dependent work, linking or a successful build record')
         retained = next(row['artifacts'] for row in edited['installation']['packages']
@@ -615,6 +626,9 @@ def qualify_parallel(sdk: Path, output: Path) -> dict:
                 raise ValueError('a rejected provider replaced a previously verified product')
 
         right.write_bytes(valid_source)
+        stale_patch = subprocess.run(patch_command, cwd=root, capture_output=True)
+        if stale_patch.returncode != 1 or stale_patch.stdout or b'unavailable compiler fixes' not in stale_patch.stderr:
+            raise ValueError('stale workspace repair did not reject the entire patch')
         stale = fixes()
         if stale['actions'] or not any(item['unit'] == 'fixture.Right' for item in stale['skipped']):
             raise ValueError('stale compiler edit survived a source change')

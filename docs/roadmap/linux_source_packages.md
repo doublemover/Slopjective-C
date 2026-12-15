@@ -444,6 +444,35 @@ and `combined` is null. Individual actions remain available. Before applying
 any operation, compare every buffer's exact bytes against its `source_sha256`
 entry. Rebuild after editing to refresh the suggestions.
 
+### Review a compiler patch with Git
+
+Run these commands from the repository root. Patch paths start at the
+workspace manifest's directory. For a nested workspace, pass that directory
+to Git as shown here. Omit `--directory` for a workspace at the root.
+
+```sh
+objc3c-build --workspace showcase/parcel-quotes/workspace.json \
+  --fix-patch out/quotes > out/quotes.patch
+git apply --directory=showcase/parcel-quotes --check out/quotes.patch
+git apply --directory=showcase/parcel-quotes --stat out/quotes.patch
+```
+
+Read the patch before applying it. To accept the changes, repeat the Git
+command without `--check` or `--stat`, then rebuild. Patch generation reads
+the recorded diagnostics and current files offline. It never writes to
+the workspace. Git checks hunk context when applying a patch. Regenerate
+the patch after any edit to repeat the full source digest checks.
+
+By default, every suggested fix must be available and the edits must agree.
+An unavailable edit, a conflict or an empty patch causes a nonzero exit with
+no patch on stdout. To choose among alternatives, get the `unit` and zero-based
+`index` from an action in `--preview-fixes` and append `--fix-only UNIT INDEX`
+to the patch command. Repeat the option to select several diagnostics.
+Each selection includes all of that diagnostic's edits across files. Shared
+edits appear once. Patch output preserves untouched bytes, including CRLF
+line endings and missing final newlines. Files containing NUL bytes cannot
+be exported as text patches.
+
 ## Export compiler diagnostics to editors and CI
 
 Read the same compilation record offline after a successful or failed build.

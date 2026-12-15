@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import defaultdict, deque
+import difflib
 import hashlib
 import json
 from pathlib import Path
@@ -23,7 +24,8 @@ class Source:
             raise ValueError('edit splits a CRLF line ending')
         line = bisect_right(self.starts, offset) - 1
         prefix = self.data[self.starts[line]:offset].decode('utf-8')
-        return {'line': line, 'character': len(prefix.encode('utf-16-le')) // 2}
+        character = len(prefix.encode('utf-16-le')) // 2
+        return {'line': line, 'character': character}
 
 
 def raw_bytes(value):
@@ -32,7 +34,7 @@ def raw_bytes(value):
     return bytes.fromhex(value)
 
 
-def file_edits(source, edits):
+def file_edits(source, edits, *, include_offsets=False):
     # Coalesce same-position insertions before handing them to an editor.
     # The LSP client must never have to guess Clang's insertion order.
     inserts, replacements = defaultdict(deque), []
@@ -67,8 +69,10 @@ def file_edits(source, edits):
     for start, end, text in sorted(merged):
         if start < previous:
             raise ValueError('insertion inside a native replacement')
-        result.append({'range': {'start': source.position(start), 'end': source.position(end)},
-                       'newText': text})
+        change = {'range': {'start': source.position(start), 'end': source.position(end)}, 'newText': text}
+        if include_offsets:
+            change['offsets'] = (start, end)
+        result.append(change)
         previous = end
     return result
 
@@ -106,7 +110,7 @@ def preview(workspace: Path, report: dict) -> dict:
     return _preview(workspace, report, {})
 
 
-def _preview(workspace, report, sources):
+def _preview(workspace, report, sources, *, include_offsets=False):
     workspace = workspace.resolve(strict=True)
     if (not isinstance(report, dict) or report.get('schema') != 'objc3c.workspace-diagnostics.v1'
             or report.get('workspace') != str(workspace) or not isinstance(report.get('units'), dict)):
@@ -141,7 +145,7 @@ def _preview(workspace, report, sources):
                 for path, edits in files.items():
                     if path not in sources:
                         sources[path] = Source(path)
-                    changes[path.as_uri()] = file_edits(sources[path], edits)
+                    changes[path.as_uri()] = file_edits(sources[path], edits, include_offsets=include_offsets)
                     guards[path.as_uri()] = sources[path].sha256
             except (OSError, ValueError, RuntimeError) as error:
                 skipped.append({**info, 'reason': str(error)})
@@ -150,6 +154,69 @@ def _preview(workspace, report, sources):
     combined, conflicts = combine(actions)
     return {'schema': 'objc3c.workspace-fixes.v1', 'position_encoding': 'utf-16',
             'actions': actions, 'skipped': skipped, 'combined': combined, 'conflicts': conflicts}
+
+
+def patch_path(prefix, relative):
+    # Git's quoted path format uses octal escapes for individual bytes.
+    raw = (prefix + '/' + relative).encode()
+    if all(33 <= byte <= 126 and byte not in (34, 92) for byte in raw):
+        return raw
+    return b'"' + b''.join(bytes([byte]) if 32 <= byte <= 126 and byte not in (34, 92)
+                           else b'\\%03o' % byte for byte in raw) + b'"'
+
+
+def patch_lines(data):
+    # Only LF delimits lines in a Git patch. Preserve CR and missing final LF.
+    lines = data.split(b'\n')
+    return [line + b'\n' for line in lines[:-1]] + ([lines[-1]] if lines[-1] else [])
+
+
+def fix_patch(workspace, report, selection=()):
+    """Render complete checked diagnostics from one immutable source snapshot."""
+    sources = {}
+    result = _preview(workspace, report, sources, include_offsets=True)
+    actions = result['actions']
+    if selection:
+        keys = {(unit, index) for unit, index in selection}
+        actions = [row for row in actions if (row['unit'], str(row['index'])) in keys]
+        if len(actions) != len(keys):
+            raise ValueError('unknown or unavailable fix, inspect --preview-fixes')
+        combined, conflicts = combine(actions)
+    else:
+        if result['skipped']:
+            raise ValueError('unavailable compiler fixes, inspect --preview-fixes or select --fix-only')
+        combined, conflicts = result['combined'], result['conflicts']
+    if conflicts:
+        raise ValueError('conflicting compiler fixes, select --fix-only for ' + ', '.join(conflicts))
+    if not combined:
+        raise ValueError('no compiler fixes to export')
+
+    root = workspace.resolve(strict=True).parent
+    files = {path.as_uri(): (path, source) for path, source in sources.items()}
+    patch = bytearray()
+    for uri, edits in combined['edit']['changes'].items():
+        path, source = files[uri]
+        chunks, cursor = [], 0
+        for edit in edits:
+            start, end = edit['offsets']
+            chunks.extend((source.data[cursor:start], edit['newText'].encode()))
+            cursor = end
+        updated = b''.join([*chunks, source.data[cursor:]])
+        if updated == source.data:
+            continue
+        if b'\0' in source.data or b'\0' in updated:
+            raise ValueError('cannot represent NUL bytes in a text patch')
+        relative = path.relative_to(root).as_posix()
+        before, after = patch_path('a', relative), patch_path('b', relative)
+        patch.extend(b'diff --git ' + before + b' ' + after + b'\n')
+        for line in difflib.diff_bytes(difflib.unified_diff, patch_lines(source.data),
+                                       patch_lines(updated), before, after):
+            patch.extend(line)
+            if not line.endswith(b'\n'):
+                patch.extend(b'\n\\ No newline at end of file\n')
+    if not patch:
+        raise ValueError('compiler fixes would leave all files unchanged')
+    return bytes(patch)
 
 
 def checked_location(root, hashes, location, sources):
