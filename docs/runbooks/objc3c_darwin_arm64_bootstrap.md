@@ -139,6 +139,14 @@ both orders, checks a live instance before and after the category attaches,
 then calls the saved methods after application handles close. A separate
 process checks that conflicting category selectors are rejected across images.
 
+The installed qualification runs `/usr/bin/codesign --verify --strict` on
+the runtime dylib, both linked clients and both late-loaded dylibs. It binds
+each signature check to the image digest and records the size of its
+`LC_CODE_SIGNATURE`. The independent verifier checks the install name
+(`LC_ID_DYLIB`), imports (`LC_LOAD_DYLIB`) and ordered `LC_RPATH` values
+against those images. A valid local signature provides integrity evidence.
+Developer ID distribution and notarization require separate review.
+
 The installed late-load witness compares the parent and child protocol and
 category addresses with their Mach-O owners. The child image's `@protocol`
 lookup returns the parent's canonical definition after duplicate registration.
