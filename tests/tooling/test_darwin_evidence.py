@@ -337,3 +337,38 @@ def test_sealed_package_requires_all_verified_installer_rejections(defect):
     else:
         with pytest.raises(ValueError, match='Darwin installer'):
             evidence.installer_controls(qualified, archive)
+
+
+@pytest.mark.parametrize(('runtime', 'sanitizers', 'native', 'app', 'mode'), [
+    ('false', 'false', 'success', 'skipped', 'bootstrap'),
+    ('true', 'false', 'success', 'success', 'package'),
+    ('true', 'true', 'success', 'success', 'package-sanitizers'),
+    ('true', 'false', 'success', 'abandoned', None),
+    ('true', 'false', 'success', 'skipped', None),
+    ('true', 'true', 'success', 'failure', None),
+    ('true', 'false', 'failure', 'success', None),
+    ('false', 'true', 'success', 'success', None),
+])
+def test_darwin_workflow_requires_selected_consumer(tmp_path, runtime, sanitizers, native, app, mode):
+    import subprocess
+    import textwrap
+
+    workflow = (evidence.ROOT / '.github/workflows/darwin-native-qualification.yml').read_text()
+    producer, verify = workflow.split('\n  verify:\n')
+    assert producer.count('runs-on: macos-') == 1
+    assert 'consumer_outcome: ${{ steps.consumer.outcome }}' in producer
+    assert 'XSCOMIC_OUTCOME: ${{ needs.bootstrap.outputs.consumer_outcome }}' in verify
+    for artifact in ('darwin-arm64-bootstrap', 'xscomic-darwin-core'):
+        assert artifact + '-${{ github.run_id }}-${{ needs.bootstrap.outputs.producer_attempt }}' in verify
+    script = textwrap.dedent(verify.split('run: |\n', 1)[1].split('\n      - ', 1)[0])
+    output = tmp_path / 'env'
+    result = subprocess.run(['bash', '-eo', 'pipefail', '-c', script], env={
+        'GITHUB_ENV': str(output), 'RUNTIME_SELECTED': runtime, 'SANITIZERS_SELECTED': sanitizers,
+        'NATIVE_OUTCOME': native, 'XSCOMIC_OUTCOME': app,
+    }, check=False)
+    if mode is None:
+        assert result.returncode != 0
+        assert not output.exists()
+    else:
+        assert result.returncode == 0
+        assert output.read_text() == f'DARWIN_EVIDENCE_MODE={mode}\n'

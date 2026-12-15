@@ -225,8 +225,11 @@ compile-time protocols alongside owned allocation and initialization.
 The carrier witness calls a native C function returning a plain `Optional`
 and sends owned `Optional` arguments and results. It checks nil sends,
 active payload ownership, and automatic destruction of an ivar-held
-payload. The Apple Silicon workflow then installs that run's SDK archive
-on a separate runner and builds and executes the pinned xsComic
+payload. Each Xcode row keeps its Apple Silicon runner through the app tests.
+After uploading the SDK evidence, the workflow moves the bootstrap tools,
+compiler cache and first SDK installation out of their original paths.
+It verifies the archive against the producer receipt, installs it in a fresh
+directory and builds and executes the pinned xsComic
 Objective-C 3 core suite. Its artifact retains the source commit, installed
 SDK receipt, compiler version, Mach-O executable, loader paths, and results.
 
@@ -321,7 +324,9 @@ the exact key on the native runner before restore. It verifies the key and the
 compiler and license bytes before using the cache. The retained producer seal
 ties those bytes to the SDK archive and app receipt for the selected row.
 Cache reuse rebuilds the runtime, qualifies a fresh relocated SDK, and runs
-the pinned xsComic consumer in its own job. Both Xcode rows passed the
+the pinned xsComic consumer. A separate Linux job checks both artifacts
+from the native job's attempt, even when only verification is retried.
+Both Xcode rows passed the
 [cold producer run](https://github.com/doublemover/Slopjective-C/actions/runs/48879794522)
 and [subsequent reuse](https://github.com/doublemover/Slopjective-C/actions/runs/49448606861).
 
